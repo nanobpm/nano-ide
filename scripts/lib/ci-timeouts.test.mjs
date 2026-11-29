@@ -1,0 +1,89 @@
+// Run: node --test "scripts/lib/**/*.test.mjs"
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { jobsMissingTimeout, testScriptsMissingTimeout } from "./ci-timeouts.mjs";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+
+test("jobsMissingTimeout flags jobs without timeout-minutes", () => {
+	const yml = [
+		"name: X",
+		"jobs:",
+		"  a:",
+		"    runs-on: ubuntu-latest",
+		"    timeout-minutes: 5",
+		"    steps:",
+		"      - run: echo timeout-minutes: 1",
+		"  b:",
+		"    runs-on: ubuntu-latest",
+		"    steps:",
+		"      - run: echo",
+		"",
+	].join("\n");
+	assert.deepEqual(jobsMissingTimeout(yml), ["b"]);
+});
+
+test("testScriptsMissingTimeout flags node --test without --test-timeout", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			ok: "node --test --test-timeout=60000 --test-force-exit x",
+			noForce: "node --test --test-timeout=60000 x",
+			bad: "node --test --experimental-strip-types x",
+			other: "tsc",
+		}),
+		["noForce", "bad"],
+	);
+});
+
+test("every workflow job declares timeout-minutes", () => {
+	const dir = join(root, ".github/workflows");
+	for (const f of readdirSync(dir).filter((n) => /\.ya?ml$/.test(n))) {
+		assert.deepEqual(jobsMissingTimeout(readFileSync(join(dir, f), "utf8")), [], `${f}: jobs missing timeout-minutes`);
+	}
+});
+
+test("every node --test script passes --test-timeout and --test-force-exit", () => {
+	const pkgs = [join(root, "package.json")];
+	const walk = (d, depth) => {
+		for (const e of readdirSync(d, { withFileTypes: true })) {
+			if (!e.isDirectory() || e.name === "node_modules" || e.name === "dist" || e.name.startsWith(".")) continue;
+			const p = join(d, e.name);
+			if (existsSync(join(p, "package.json"))) pkgs.push(join(p, "package.json"));
+			if (depth > 0) walk(p, depth - 1);
+		}
+	};
+	walk(join(root, "packages"), 1);
+	for (const p of pkgs) {
+		const { scripts } = JSON.parse(readFileSync(p, "utf8"));
+		assert.deepEqual(testScriptsMissingTimeout(scripts), [], `${p}: scripts missing --test-timeout/--test-force-exit`);
+	}
+});
+
+test("a hanging test with a leaked handle fails within --test-timeout, named", () => {
+	const dir = mkdtempSync(join(tmpdir(), "hang-"));
+	try {
+		const file = join(dir, "hang.test.mjs");
+		writeFileSync(
+			file,
+			'import { test } from "node:test";\ntest("deliberately hanging test", () => new Promise(() => { setInterval(() => {}, 1000); }));\n',
+		);
+		const started = Date.now();
+		const r = spawnSync(process.execPath, ["--test", "--test-timeout=500", "--test-force-exit", "--test-reporter=spec", file], {
+			encoding: "utf8",
+			timeout: 30000,
+			env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT")),
+		});
+		assert.notEqual(r.status, 0, "hanging test must fail");
+		assert.equal(r.signal, null, "runner must exit on its own, not be killed");
+		assert.ok(Date.now() - started < 30000);
+		assert.match(r.stdout, /deliberately hanging test/);
+		assert.match(r.stdout, /timed out after 500ms/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

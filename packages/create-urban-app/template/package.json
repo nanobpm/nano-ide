@@ -16,7 +16,7 @@
 		"start": "urban run",
 		"dev": "urban dev",
 		"deploy": "urban deploy",
-		"test": "node --test --experimental-strip-types \"tests/**/*.test.ts\""
+		"test": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"tests/**/*.test.ts\""
 	},
 	"dependencies": {
 		"@nanobpm/urban": "^0.77.2"

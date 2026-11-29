@@ -38,6 +38,7 @@ concurrency:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       # Prefer a GitHub App token so the release PR's events trigger ci.yml
       # (required for auto-merge). Falls back to GITHUB_TOKEN when the App

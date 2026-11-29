@@ -16,7 +16,7 @@
 		"start": "node --experimental-strip-types main.ts",
 		"dev": "node --watch --experimental-strip-types main.ts",
 		"greet": "node --experimental-strip-types scripts/greet.ts",
-		"test": "node --test --experimental-strip-types \"tests/**/*.test.ts\""
+		"test": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"tests/**/*.test.ts\""
 	},
 	"dependencies": {
 		"@nanobpm/urban": "^0.77.2"

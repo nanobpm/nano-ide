@@ -42,8 +42,8 @@
     "build": "npm run gen:nodes && tsc -p tsconfig.json",
     "typecheck": "npm run gen:nodes && tsc -p tsconfig.json --noEmit && tsc -p tsconfig.types.json",
     "test": "npm run build && npm run test:ci",
-    "test:ci": "node --experimental-strip-types --test test/*.test.ts",
-    "test:integration": "node --experimental-strip-types --test test/integration.test.ts",
+    "test:ci": "node --experimental-strip-types --test --test-timeout=60000 --test-force-exit test/*.test.ts",
+    "test:integration": "node --experimental-strip-types --test --test-timeout=60000 --test-force-exit test/integration.test.ts",
     "prepack": "npm run build"
   },
   "devDependencies": {

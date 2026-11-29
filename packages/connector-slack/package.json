@@ -32,7 +32,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test --experimental-strip-types"
+    "test": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types"
   },
   "devDependencies": {
     "@types/node": "^22.0.0"

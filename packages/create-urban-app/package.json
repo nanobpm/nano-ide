@@ -46,7 +46,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test --experimental-strip-types \"src/**/*.test.ts\""
+    "test": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/**/*.test.ts\""
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.10",

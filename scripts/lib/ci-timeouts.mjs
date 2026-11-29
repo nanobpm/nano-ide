@@ -60,7 +60,8 @@ export function testScriptsMissingTimeout(scripts) {
 }
 
 /**
- * Split a shell command on unquoted `&&`, `||`, `;` and `|`; separators inside
+ * Split a shell command on unquoted `&&`, `||`, `;`, `|`, `&` (background) and
+ * newlines (redirections like `2>&1` / `&>` are not separators); separators inside
  * single or double quotes (e.g. `--test-name-pattern="a|b"`) are kept.
  * @param {string} cmd
  * @returns {string[]}
@@ -83,7 +84,12 @@ export function splitShellSegments(cmd) {
 		} else if (ch === '"' || ch === "'") {
 			quote = ch;
 			current += ch;
-		} else if (ch === ";" || ch === "|" || (ch === "&" && cmd[i + 1] === "&")) {
+		} else if (
+			ch === ";" ||
+			ch === "|" ||
+			ch === "\n" ||
+			(ch === "&" && cmd[i - 1] !== ">" && cmd[i + 1] !== ">")
+		) {
 			if ((ch === "|" || ch === "&") && cmd[i + 1] === ch) i++;
 			segments.push(current);
 			current = "";

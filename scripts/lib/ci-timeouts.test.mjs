@@ -136,3 +136,11 @@ test("testScriptsMissingTimeout does not split on separators inside quotes", () 
 	const bad = "node --test --test-timeout=1 --test-force-exit \"a|b\" | node --test y";
 	assert.deepEqual(testScriptsMissingTimeout({ bad }), ["bad"]);
 });
+
+test("testScriptsMissingTimeout splits on background '&' and newlines, not redirections", () => {
+	const bg = "node --test a.test.mjs & node --test --test-timeout=1 --test-force-exit b.test.mjs";
+	const nl = "node --test a.test.mjs\nnode --test --test-timeout=1 --test-force-exit b.test.mjs";
+	assert.deepEqual(testScriptsMissingTimeout({ bg, nl }), ["bg", "nl"]);
+	const redir = "node --test --test-timeout=1 --test-force-exit x.test.mjs 2>&1 &> out.log";
+	assert.deepEqual(testScriptsMissingTimeout({ redir }), []);
+});

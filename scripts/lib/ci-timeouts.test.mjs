@@ -250,3 +250,93 @@ test("command-line flags override NODE_OPTIONS, last occurrence wins for every g
 		laterGoodTimeout: "node --test --test-timeout=abc --test-force-exit --test-timeout=1 a.test.mjs",
 	}).sort(), ["argvBadTimeoutOverEnv", "argvNegatesEnv", "laterBadTimeout"]);
 });
+
+test("testScriptsMissingTimeout resolves flag precedence across NODE_OPTIONS and argv", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			ok: "node --test --test-timeout=60000 --test-force-exit x",
+			laterZero: "node --test --test-timeout=60000 --test-force-exit --test-timeout=0 x",
+			laterInf: "node --test --test-timeout=60000 --test-force-exit --test-timeout=Infinity x",
+			spacedZero: "node --test --test-timeout=60000 --test-timeout 0 --test-force-exit x",
+			argvOverridesEnv: "NODE_OPTIONS='--test-timeout=60000' node --test --test-timeout=0 --test-force-exit x",
+			envBoundedArgvOk: "NODE_OPTIONS='--test-timeout=0' node --test --test-timeout=60000 --test-force-exit x",
+			envOnly: "NODE_OPTIONS='--test-timeout=60000 --test-force-exit' node --test x",
+			negatedForce: "node --test --test-timeout=60000 --test-force-exit --no-test-force-exit x",
+		}),
+		["laterZero", "laterInf", "spacedZero", "argvOverridesEnv", "negatedForce"],
+	);
+});
+
+test("shell redirections are not node argv and do not stop the option scan", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			ok: "node --test --test-timeout=60000 --test-force-exit 2>/dev/null x",
+			redirThenZero: "node --test --test-timeout=60000 --test-force-exit 2>/dev/null --test-timeout=0 x",
+			spacedRedir: "node --test --test-timeout=60000 --test-force-exit > out.log --test-timeout=0 x",
+			ampRedir: "node --test --test-timeout=60000 --test-force-exit &>/dev/null --no-test-force-exit x",
+			dupRedir: "node --test --test-timeout=60000 --test-force-exit 2>&1 --test-timeout=0 x",
+			spacedDup: "node --test --test-timeout=60000 --test-force-exit 2>& 1 --test-timeout=0 x",
+			quotedDup: 'node --test --test-timeout=60000 --test-force-exit 2>&"1" --test-timeout=0 x',
+			closeFd: "node --test --test-timeout=60000 --test-force-exit 2>&- --test-timeout=0 x",
+			// A quoted '>' is a literal word (a positional), not a redirection.
+			quotedLiteral: "node --test --test-timeout=60000 --test-force-exit '>' --test-timeout=0",
+		}),
+		["redirThenZero", "spacedRedir", "ampRedir", "dupRedir", "spacedDup", "quotedDup", "closeFd"],
+	);
+});
+
+test("only the last NODE_OPTIONS assignment is in effect", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			laterEmpty: "NODE_OPTIONS='--test-timeout=60000 --test-force-exit' NODE_OPTIONS='' node --test x",
+			laterPartial: "NODE_OPTIONS='--test-timeout=60000 --test-force-exit' NODE_OPTIONS='--test-timeout=60000' node --test x",
+			laterFull: "NODE_OPTIONS='' NODE_OPTIONS='--test-timeout=60000 --test-force-exit' node --test x",
+		}),
+		["laterEmpty", "laterPartial"],
+	);
+});
+
+test("underscore option-name aliases are normalized to dashes", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			underscoreOk: "node --test --test_timeout=60000 --test_force_exit x",
+			underscoreInf: "node --test --test-timeout=60000 --test_timeout=Infinity --test-force-exit x",
+			underscoreSpaced: "node --test --test-timeout=60000 --test_timeout 0 --test-force-exit x",
+			underscoreNegated: "node --test --test-timeout=60000 --test-force-exit --no_test_force_exit x",
+			envUnderscore: "NODE_OPTIONS='--test_timeout=0' node --test --test-force-exit --test-timeout=60000 x",
+			valueKept: "node --test --test-name-pattern=a_b --test-timeout=60000 --test-force-exit x",
+		}),
+		["underscoreInf", "underscoreSpaced", "underscoreNegated"],
+	);
+});
+
+test("NODE_OPTIONS is tokenized like Node, not the shell (no redirection stripping)", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			envRedirText: "NODE_OPTIONS='--test-timeout=60000 --test-force-exit --title=a> --test-timeout=0' node --test x.test.mjs",
+			envQuoted: "NODE_OPTIONS='--test-force-exit --title=\"a b\" --test-timeout=60000' node --test x",
+		}),
+		["envRedirText"],
+	);
+});
+
+test(">| and <& redirections are not command separators", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			clobber: "node --test --test-timeout=60000 --test-force-exit >| /dev/null --test-timeout=0 x",
+			dupIn: "node --test --test-timeout=60000 --test-force-exit <&0 --test-timeout=0 x",
+			escapedPipe: "echo \\> | node --test x",
+		}),
+		["clobber", "dupIn", "escapedPipe"],
+	);
+});
+
+test("backslash-newline continuations do not stop the option scan", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			continued: "node --test --test-timeout=60000 --test-force-exit \\\n --test-timeout=0 x",
+			continuedOk: "node --test \\\n --test-timeout=60000 \\\n --test-force-exit x",
+		}),
+		["continued"],
+	);
+});

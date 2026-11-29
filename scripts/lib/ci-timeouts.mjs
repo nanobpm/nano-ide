@@ -72,14 +72,17 @@ export function testScriptsMissingTimeout(scripts) {
 		if (!argv.includes("--test")) return false;
 		// Node applies NODE_OPTIONS first and the command line overrides it, so flags are
 		// ordered NODE_OPTIONS then argv and every option is resolved last-occurrence-wins.
-		const flags = [];
-		for (const w of words.slice(0, nodeAt)) {
-			if (w.startsWith("NODE_OPTIONS=")) flags.push(...nodeOptionWords(shellWords(w.slice("NODE_OPTIONS=".length))));
-		}
-		flags.push(...argv);
+		// Only the last NODE_OPTIONS assignment is in effect, and Node (not the shell)
+		// tokenizes its value, so shell redirection syntax inside it is plain text.
+		const envAssign = words.slice(0, nodeAt).findLast((w) => w.startsWith("NODE_OPTIONS="));
+		const flags = [
+			...(envAssign === undefined ? [] : nodeOptionWords(nodeOptionsWords(envAssign.slice("NODE_OPTIONS=".length)))),
+			...argv,
+		];
+		// 0 (and Infinity) disable the per-test timeout, so only a positive integer bounds it.
 		const timeout = flags.reduce((ok, w, i) => {
-			if (w.startsWith("--test-timeout=")) return /^--test-timeout=\d+$/.test(w);
-			if (w === "--test-timeout") return /^\d+$/.test(flags[i + 1] ?? "");
+			if (w.startsWith("--test-timeout=")) return /^--test-timeout=0*[1-9]\d*$/.test(w);
+			if (w === "--test-timeout") return /^0*[1-9]\d*$/.test(flags[i + 1] ?? "");
 			return ok;
 		}, false);
 		// Last occurrence wins, so a later negation (--no-test-force-exit, --test-force-exit=false)
@@ -121,7 +124,7 @@ const VALUE_OPTIONS = new Set([
 export function nodeOptionWords(words) {
 	const out = [];
 	for (let i = 0; i < words.length; i++) {
-		const w = words[i];
+		const w = normalizeOptionName(words[i]);
 		if (w === "--" || !w.startsWith("-") || w === "-") break;
 		out.push(w);
 		if (VALUE_OPTIONS.has(w)) {
@@ -135,8 +138,51 @@ export function nodeOptionWords(words) {
 }
 
 /**
+ * Node accepts `_` for `-` in option names (`--test_timeout`), so normalize the name
+ * part (before any `=`) of a `--` option; the value is left untouched.
+ * @param {string} w
+ * @returns {string}
+ */
+function normalizeOptionName(w) {
+	if (!w.startsWith("--") || w === "--") return w;
+	const eq = w.indexOf("=");
+	return eq < 0 ? w.replaceAll("_", "-") : w.slice(0, eq).replaceAll("_", "-") + w.slice(eq);
+}
+
+/**
+ * Tokenize a NODE_OPTIONS value the way Node does: split on whitespace, with double
+ * quotes grouping (and `\` escaping inside them); no shell syntax is recognised.
+ * @param {string} value
+ * @returns {string[]}
+ */
+export function nodeOptionsWords(value) {
+	const out = [];
+	let current = "";
+	let inWord = false;
+	let quoted = false;
+	for (let i = 0; i < value.length; i++) {
+		const ch = value[i];
+		if (quoted) {
+			if (ch === "\\" && i + 1 < value.length) current += value[++i];
+			else if (ch === '"') quoted = false;
+			else current += ch;
+		} else if (/\s/.test(ch)) {
+			if (inWord) out.push(current);
+			current = "";
+			inWord = false;
+		} else {
+			inWord = true;
+			if (ch === '"') quoted = true;
+			else current += ch;
+		}
+	}
+	if (inWord) out.push(current);
+	return out;
+}
+
+/**
  * Split a shell command on unquoted `&&`, `||`, `;`, `|`, `&` (background) and
- * newlines (redirections like `2>&1` / `&>` are not separators); separators inside
+ * newlines (redirections like `2>&1`, `&>`, `<&0`, `>|` are not separators); separators inside
  * single or double quotes (e.g. `--test-name-pattern="a|b"`) are kept.
  * @param {string} cmd
  * @returns {string[]}
@@ -161,9 +207,9 @@ export function splitShellSegments(cmd) {
 			current += ch;
 		} else if (
 			ch === ";" ||
-			ch === "|" ||
+			(ch === "|" && cmd[i - 1] !== ">") ||
 			ch === "\n" ||
-			(ch === "&" && cmd[i - 1] !== ">" && cmd[i + 1] !== ">")
+			(ch === "&" && cmd[i - 1] !== ">" && cmd[i - 1] !== "<" && cmd[i + 1] !== ">")
 		) {
 			if ((ch === "|" || ch === "&") && cmd[i + 1] === ch) i++;
 			segments.push(current);
@@ -212,8 +258,12 @@ function shellTokens(cmd) {
 		const ch = cmd[i];
 		if (quote) {
 			if (ch === quote) quote = "";
+			else if (ch === "\\" && quote === '"' && cmd[i + 1] === "\n") i++;
 			else if (ch === "\\" && quote === '"' && i + 1 < cmd.length) current += cmd[++i];
 			else current += ch;
+		} else if (ch === "\\" && cmd[i + 1] === "\n") {
+			// Backslash-newline is a line continuation: removed, joining the lines.
+			i++;
 		} else if (/\s/.test(ch) || ch === "(" || ch === ")") {
 			end();
 		} else if (ch === ">" || ch === "<") {

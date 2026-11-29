@@ -21,6 +21,8 @@ export function jobsMissingTimeout(text) {
 		if (current !== null && !hasTimeout) missing.push(current);
 	};
 	for (const line of text.split(/\r?\n/)) {
+		// Comments and blank lines never open or close a YAML block.
+		if (/^\s*(#|$)/.test(line)) continue;
 		if (/^\S/.test(line)) {
 			if (inJobs) flush();
 			current = null;
@@ -47,7 +49,12 @@ export function jobsMissingTimeout(text) {
  * @returns {string[]}
  */
 export function testScriptsMissingTimeout(scripts) {
+	// Each shell command segment (split on &&, ||, ;, |) is checked on its own,
+	// so flags on one invocation cannot vouch for another.
+	const unbounded = (segment) =>
+		/\bnode\b.*--test(?:\s|$)/.test(segment) &&
+		!(/--test-timeout[= ]\d+/.test(segment) && /--test-force-exit\b/.test(segment));
 	return Object.entries(scripts ?? {})
-		.filter(([, cmd]) => /\bnode\b[^&|;]*--test\b/.test(cmd) && !(/--test-timeout[= ]\d+/.test(cmd) && /--test-force-exit\b/.test(cmd)))
+		.filter(([, cmd]) => String(cmd).split(/&&|\|\||;|\|/).some(unbounded))
 		.map(([name]) => name);
 }

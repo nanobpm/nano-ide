@@ -40,6 +40,35 @@ test("testScriptsMissingTimeout flags node --test without --test-timeout", () =>
 	);
 });
 
+test("jobsMissingTimeout is not fooled by comments or blank lines inside jobs", () => {
+	const yml = [
+		"jobs:",
+		"  a:",
+		"    timeout-minutes: 5",
+		"# column-zero comment",
+		"",
+		"  b:",
+		"    runs-on: ubuntu-latest",
+		"  # indented comment",
+		"    # timeout-minutes: 5",
+		"",
+	].join("\n");
+	assert.deepEqual(jobsMissingTimeout(yml), ["b"]);
+});
+
+test("testScriptsMissingTimeout checks every node --test invocation separately", () => {
+	assert.deepEqual(
+		testScriptsMissingTimeout({
+			ok: "node --test --test-timeout=60000 --test-force-exit a && node --test --test-timeout=1 --test-force-exit b",
+			secondBare: "node --test --test-timeout=60000 --test-force-exit a && node --test b",
+			firstBare: "node --test a; node --test --test-timeout=60000 --test-force-exit b",
+			splitFlags: "node --test --test-timeout=60000 a || node --test --test-force-exit b",
+			piped: "node --test a | tee x --test-timeout=1 --test-force-exit",
+		}),
+		["secondBare", "firstBare", "splitFlags", "piped"],
+	);
+});
+
 test("every workflow job declares timeout-minutes", () => {
 	const dir = join(root, ".github/workflows");
 	for (const f of readdirSync(dir).filter((n) => /\.ya?ml$/.test(n))) {

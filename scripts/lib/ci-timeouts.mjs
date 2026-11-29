@@ -176,20 +176,20 @@ export function shellWords(cmd) {
  * Tokenize a shell command segment, recording whether each word contained any
  * quoted or escaped character (a literal word can never be shell syntax).
  * Unquoted `(` and `)` are subshell/grouping operators, so they delimit words.
+ * An unquoted redirection operator (`>`, `>>`, `<`, `<<`, `>&`, `<&`, `>|`, with an
+ * optional all-digit or `&` fd prefix) also delimits words and becomes its own
+ * `op` token, whether or not whitespace surrounds it (`node --test>log`).
  * @param {string} cmd
- * `head` is the word's unquoted leading text (up to the first quote/escape),
- * so a redirection operator stays visible even when its target is quoted.
- * @returns {{text: string, literal: boolean, head: string}[]}
+ * @returns {{text: string, literal: boolean, op: boolean}[]}
  */
 function shellTokens(cmd) {
 	const words = [];
 	let current = "";
 	let inWord = false;
 	let literal = false;
-	let head = "";
 	let quote = "";
 	const end = () => {
-		if (inWord) words.push({ text: current, literal, head: literal ? head : current });
+		if (inWord) words.push({ text: current, literal, op: false });
 		current = "";
 		inWord = false;
 		literal = false;
@@ -202,14 +202,25 @@ function shellTokens(cmd) {
 			else current += ch;
 		} else if (/\s/.test(ch) || ch === "(" || ch === ")") {
 			end();
+		} else if (ch === ">" || ch === "<") {
+			// An unquoted all-digit (or `&`) word directly before the operator is its fd.
+			let op = "";
+			if (inWord && !literal && /^(\d+|&)$/.test(current)) {
+				op = current;
+				current = "";
+				inWord = false;
+			}
+			end();
+			op += ch;
+			const next = cmd[i + 1];
+			if (next === ch || next === "&" || (ch === ">" && next === "|")) op += cmd[++i];
+			words.push({ text: op, literal: false, op: true });
 		} else {
 			inWord = true;
 			if (ch === '"' || ch === "'") {
-				if (!literal) head = current;
 				quote = ch;
 				literal = true;
 			} else if (ch === "\\" && i + 1 < cmd.length) {
-				if (!literal) head = current;
 				current += cmd[++i];
 				literal = true;
 			} else current += ch;
@@ -222,7 +233,7 @@ function shellTokens(cmd) {
 /**
  * The argv words of a command segment, with unquoted shell syntax removed:
  * grouping (`(`, `)`, `{`, `}`) and redirections (`2>&1`, `>out`, `> out`,
- * `&>log`, `<in`) are not arguments the program sees.
+ * `&>log`, `<in`, `--test>log`) are not arguments the program sees.
  * @param {string} cmd
  * @returns {string[]}
  */
@@ -230,15 +241,12 @@ export function commandWords(cmd) {
 	const tokens = shellTokens(cmd);
 	const out = [];
 	for (let i = 0; i < tokens.length; i++) {
-		const { text, literal, head } = tokens[i];
-		if (!literal && (text === "{" || text === "}")) continue;
-		// Match the operator against the unquoted head only: `>"x"` is a
-		// redirection with a quoted target, while `">x"` is a literal argument.
-		const redir = /^(\d*|&)(>>?|<<?|>&|<&|>\|)(.*)$/.exec(head);
-		if (redir) {
-			if (redir[3] === "" && !literal) i++; // target is the next word
+		const { text, literal, op } = tokens[i];
+		if (op) {
+			i++; // the redirection target (quoted or not) is the next word
 			continue;
 		}
+		if (!literal && (text === "{" || text === "}")) continue;
 		out.push(text);
 	}
 	return out;

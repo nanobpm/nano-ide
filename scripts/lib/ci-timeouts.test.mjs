@@ -205,6 +205,10 @@ test("grouping and redirections are shell syntax, not argv (review r4733170137)"
 		redirSingleQuotedTarget: "node 2>'--test-force-exit' --test x.test.mjs",
 		redirEscapedTarget: "node >\\--test-timeout=1 --test x.test.mjs",
 		redirPartQuotedTarget: 'node >"--test"-timeout=1 --test x.test.mjs',
+		glued: "node --test>out.log x.test.mjs",
+		gluedTarget: "node --test --test-force-exit>--test-timeout=1 x.test.mjs",
+		gluedFd: "node --test --test-force-exit 2>--test-timeout=1 x.test.mjs",
+		gluedInput: "node --test --test-force-exit<--test-timeout=1 x.test.mjs",
 	};
 	const bounded = {
 		sub: `(node --test ${B} x.test.mjs)`,
@@ -214,6 +218,10 @@ test("grouping and redirections are shell syntax, not argv (review r4733170137)"
 		quotedRedirArg: `node --test ${B} ">x" x.test.mjs`,
 		redirQuotedTarget: `node 2>'out.log' --test ${B} x.test.mjs`,
 		quotedParen: `node --test --test-name-pattern="(a)" ${B} x.test.mjs`,
+		gluedOk: `node --test ${B}>out.log 2>&1`,
+		gluedTimeoutDigit: "node --test --test-force-exit --test-timeout=1>x x.test.mjs",
+		gluedNode: `node>out.log --test ${B} x.test.mjs`,
+		quotedGt: `node --test --test-name-pattern="a>b" ${B} x.test.mjs`,
 	};
 	assert.deepEqual(testScriptsMissingTimeout(unbounded).sort(), Object.keys(unbounded).sort());
 	assert.deepEqual(testScriptsMissingTimeout(bounded), []);

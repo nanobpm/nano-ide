@@ -127,3 +127,12 @@ test("jobsMissingTimeout rejects a timeout-minutes whose value is only a comment
 	assert.deepEqual(jobsMissingTimeout("jobs:\n  a:\n    timeout-minutes:\n"), ["a"]);
 	assert.deepEqual(jobsMissingTimeout("jobs:\n  a:\n    timeout-minutes: 10 # ok\n"), []);
 });
+
+test("testScriptsMissingTimeout does not split on separators inside quotes", () => {
+	const ok = "node --test --test-timeout=60000 --test-force-exit --test-name-pattern=\"a|b;c&&d\" x.test.mjs";
+	const ok2 = "node --test --test-name-pattern='a||b' --test-timeout=60000 --test-force-exit x.test.mjs";
+	assert.deepEqual(testScriptsMissingTimeout({ ok, ok2 }), []);
+	// Separators outside quotes still split per invocation.
+	const bad = "node --test --test-timeout=1 --test-force-exit \"a|b\" | node --test y";
+	assert.deepEqual(testScriptsMissingTimeout({ bad }), ["bad"]);
+});

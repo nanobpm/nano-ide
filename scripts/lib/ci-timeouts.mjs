@@ -49,12 +49,48 @@ export function jobsMissingTimeout(text) {
  * @returns {string[]}
  */
 export function testScriptsMissingTimeout(scripts) {
-	// Each shell command segment (split on &&, ||, ;, |) is checked on its own,
+	// Each shell command segment (split on unquoted &&, ||, ;, |) is checked on its own,
 	// so flags on one invocation cannot vouch for another.
 	const unbounded = (segment) =>
 		/\bnode\b.*--test(?:\s|$)/.test(segment) &&
 		!(/--test-timeout[= ]\d+/.test(segment) && /--test-force-exit\b/.test(segment));
 	return Object.entries(scripts ?? {})
-		.filter(([, cmd]) => String(cmd).split(/&&|\|\||;|\|/).some(unbounded))
+		.filter(([, cmd]) => splitShellSegments(String(cmd)).some(unbounded))
 		.map(([name]) => name);
+}
+
+/**
+ * Split a shell command on unquoted `&&`, `||`, `;` and `|`; separators inside
+ * single or double quotes (e.g. `--test-name-pattern="a|b"`) are kept.
+ * @param {string} cmd
+ * @returns {string[]}
+ */
+export function splitShellSegments(cmd) {
+	const segments = [];
+	let current = "";
+	let quote = "";
+	for (let i = 0; i < cmd.length; i++) {
+		const ch = cmd[i];
+		if (quote) {
+			if (ch === "\\" && quote === '"' && i + 1 < cmd.length) {
+				current += ch + cmd[++i];
+				continue;
+			}
+			if (ch === quote) quote = "";
+			current += ch;
+		} else if (ch === "\\" && i + 1 < cmd.length) {
+			current += ch + cmd[++i];
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+			current += ch;
+		} else if (ch === ";" || ch === "|" || (ch === "&" && cmd[i + 1] === "&")) {
+			if ((ch === "|" || ch === "&") && cmd[i + 1] === ch) i++;
+			segments.push(current);
+			current = "";
+		} else {
+			current += ch;
+		}
+	}
+	segments.push(current);
+	return segments;
 }

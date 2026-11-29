@@ -26,14 +26,14 @@ export function jobsMissingTimeout(text) {
 		if (/^\S/.test(line)) {
 			if (inJobs) flush();
 			current = null;
-			inJobs = /^jobs:\s*$/.test(line);
+			inJobs = /^jobs:\s*(#.*)?$/.test(line);
 			continue;
 		}
 		if (!inJobs) continue;
-		const job = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line);
+		const job = /^ {2}(["']?)([A-Za-z0-9_.-]+)\1:\s*(#.*)?$/.exec(line);
 		if (job) {
 			flush();
-			current = job[1];
+			current = job[2];
 			hasTimeout = false;
 		} else if (/^ {4}timeout-minutes:\s*\S/.test(line)) {
 			hasTimeout = true;

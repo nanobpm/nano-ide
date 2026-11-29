@@ -116,3 +116,8 @@ test("a hanging test with a leaked handle fails within --test-timeout, named", (
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("jobsMissingTimeout honours trailing YAML comments on jobs: and job keys", () => {
+	const yaml = ["jobs: # CI jobs", "  build: # Build and test", "    runs-on: ubuntu-latest", "  lint:   # Lint", "    timeout-minutes: 5 # cap", "  'quoted':", "    runs-on: x"].join("\n");
+	assert.deepEqual(jobsMissingTimeout(yaml), ["build", "quoted"]);
+});

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.18](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-agent-client-0.1.17...@nanobpm/urban-agent-client-0.1.18) (2026-11-29)
+
+
+### Bug Fixes
+
+* **urban-agent-client:** send auth headers on the agentic WebSocket upgrade ([#656](https://github.com/nanobpm/nano-ide/issues/656)) ([d340852](https://github.com/nanobpm/nano-ide/commit/d340852e8c781713fccae9dbf5bd8ae775228360))
+
 ## [0.1.17](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-agent-client-0.1.16...@nanobpm/urban-agent-client-0.1.17) (2026-11-09)
 
 

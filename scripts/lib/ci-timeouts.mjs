@@ -7,14 +7,18 @@
 
 /**
  * Return the ids of jobs in a workflow YAML text that lack a job-level
- * `timeout-minutes`. Line-based: job ids are the 2-space-indented keys under
- * the top-level `jobs:` block, and job-level keys are 4-space-indented.
+ * `timeout-minutes`. Line-based, with indentation derived from the text (not
+ * assumed): job ids are the keys at the indent of the first line under the
+ * top-level `jobs:` block, and job-level keys sit at the indent of the first
+ * line under each job.
  * @param {string} text
  * @returns {string[]}
  */
 export function jobsMissingTimeout(text) {
 	const missing = [];
 	let inJobs = false;
+	let jobIndent = -1;
+	let keyIndent = -1;
 	let current = null;
 	let hasTimeout = false;
 	const flush = () => {
@@ -27,16 +31,22 @@ export function jobsMissingTimeout(text) {
 			if (inJobs) flush();
 			current = null;
 			inJobs = /^jobs:\s*(#.*)?$/.test(line);
+			jobIndent = -1;
 			continue;
 		}
 		if (!inJobs) continue;
-		const job = /^ {2}(["']?)([A-Za-z0-9_.-]+)\1:\s*(#.*)?$/.exec(line);
-		if (job) {
+		const indent = /^ */.exec(line)[0].length;
+		if (jobIndent < 0) jobIndent = indent;
+		if (indent === jobIndent) {
 			flush();
-			current = job[2];
+			const job = /^ *(["']?)([A-Za-z0-9_.-]+)\1:\s*(#.*)?$/.exec(line);
+			// An unrecognised job header still counts as a job (fail closed).
+			current = job ? job[2] : line.trim();
 			hasTimeout = false;
-		} else if (/^ {4}timeout-minutes:\s*[^\s#]/.test(line)) {
-			hasTimeout = true;
+			keyIndent = -1;
+		} else if (current !== null && indent > jobIndent) {
+			if (keyIndent < 0) keyIndent = indent;
+			if (indent === keyIndent && /^ *timeout-minutes:\s*[^\s#]/.test(line)) hasTimeout = true;
 		}
 	}
 	if (inJobs) flush();

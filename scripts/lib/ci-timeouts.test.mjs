@@ -176,3 +176,12 @@ test("words after the first positional are script argv, not node options", () =>
 	};
 	assert.deepEqual(testScriptsMissingTimeout(scripts), Object.keys(scripts));
 });
+
+test("jobsMissingTimeout derives indentation instead of assuming 2/4 spaces", () => {
+	// 4-space jobs: the old fixed-indent parser saw no jobs here and passed.
+	assert.deepEqual(jobsMissingTimeout("jobs:\n    a:\n        runs-on: x\n    b:\n        timeout-minutes: 5\n"), ["a"]);
+	// 1-space jobs, 3-space keys.
+	assert.deepEqual(jobsMissingTimeout("jobs:\n a:\n   runs-on: x\n b:\n   timeout-minutes: 5\n"), ["a"]);
+	// A step-level timeout-minutes (deeper than the job keys) does not count.
+	assert.deepEqual(jobsMissingTimeout("jobs:\n    a:\n        steps:\n            - run: x\n              timeout-minutes: 5\n"), ["a"]);
+});

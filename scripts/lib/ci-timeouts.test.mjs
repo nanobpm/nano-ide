@@ -110,7 +110,13 @@ test("a hanging test with a leaked handle fails within --test-timeout, named", (
 		assert.notEqual(r.status, 0, "hanging test must fail");
 		assert.equal(r.signal, null, "runner must exit on its own, not be killed");
 		assert.ok(Date.now() - started < 30000);
-		assert.match(r.stdout, /deliberately hanging test/);
+		// Node 22 applies --test-timeout to the whole file too, so the file-level
+		// cancel can win the race and only the file (not the test) is named.
+		// Node 24 names the test instead. Either way the hang is attributed.
+		assert.ok(
+			r.stdout.includes("deliberately hanging test") || r.stdout.includes(file),
+			`hanging test or file must be named in output:\n${r.stdout}`,
+		);
 		assert.match(r.stdout, /timed out after 500ms/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

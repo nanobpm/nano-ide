@@ -57,11 +57,12 @@ export function testScriptsMissingTimeout(scripts) {
 	const unbounded = (segment) => {
 		const words = shellWords(segment);
 		const nodeAt = words.findIndex((w) => /(^|\/)node$/.test(w));
-		if (nodeAt < 0 || !words.slice(nodeAt + 1).includes("--test")) return false;
-		const flags = [];
-		for (const [i, w] of words.entries()) {
-			if (i > nodeAt) flags.push(w);
-			else if (w.startsWith("NODE_OPTIONS=")) flags.push(...shellWords(w.slice("NODE_OPTIONS=".length)));
+		if (nodeAt < 0) return false;
+		const argv = nodeOptionWords(words.slice(nodeAt + 1));
+		if (!argv.includes("--test")) return false;
+		const flags = [...argv];
+		for (const w of words.slice(0, nodeAt)) {
+			if (w.startsWith("NODE_OPTIONS=")) flags.push(...nodeOptionWords(shellWords(w.slice("NODE_OPTIONS=".length))));
 		}
 		const timeout = flags.some((w, i) => /^--test-timeout=\d+$/.test(w) || (w === "--test-timeout" && /^\d+$/.test(flags[i + 1] ?? "")));
 		return !(timeout && flags.includes("--test-force-exit"));
@@ -69,6 +70,44 @@ export function testScriptsMissingTimeout(scripts) {
 	return Object.entries(scripts ?? {})
 		.filter(([, cmd]) => splitShellSegments(String(cmd)).some(unbounded))
 		.map(([name]) => name);
+}
+
+// Node options that consume the following argv word as their value when given without `=`.
+const VALUE_OPTIONS = new Set([
+	"--test-name-pattern", "--test-skip-pattern", "--test-reporter", "--test-reporter-destination",
+	"--test-concurrency", "--test-shard", "--test-isolation", "--test-global-setup",
+	"--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches",
+	"--test-coverage-functions", "--test-coverage-lines", "--title", "-r", "--require",
+	"--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file",
+	"--env-file-if-exists", "--input-type", "--eval", "-e", "--print", "-p",
+	"--stack-size", "--max-old-space-size", "--watch-path", "--inspect-port", "--disable-warning",
+	"--localstorage-file", "--experimental-config-file", "--diagnostic-dir", "--redirect-warnings",
+	"--unhandled-rejections", "--dns-result-order", "--secure-heap", "--secure-heap-min",
+]);
+
+/**
+ * Keep only the words Node parses as its own options: values of known value-taking
+ * options are kept as values (so `--test-name-pattern --test-timeout=1` keeps the
+ * pattern, not a timeout, adjacent), and scanning stops at the first positional or `--`
+ * (everything after that is script/test-file argv, not node options).
+ * Values are replaced by a non-flag placeholder so they can never match a flag.
+ * @param {string[]} words
+ * @returns {string[]}
+ */
+export function nodeOptionWords(words) {
+	const out = [];
+	for (let i = 0; i < words.length; i++) {
+		const w = words[i];
+		if (w === "--" || !w.startsWith("-") || w === "-") break;
+		out.push(w);
+		if (VALUE_OPTIONS.has(w)) {
+			i++;
+			out.push("<value>");
+		} else if (w === "--test-timeout" && i + 1 < words.length) {
+			out.push(words[++i]);
+		}
+	}
+	return out;
 }
 
 /**

@@ -156,3 +156,23 @@ test("flag text inside a quoted option value is not taken as a real flag", () =>
 	});
 	assert.deepEqual(r, ["quotedPattern", "quotedSingle", "quotedNodeOptions"]);
 });
+
+test("a space-separated option value is not taken as a real flag", () => {
+	const scripts = {};
+	for (const opt of ["--test-name-pattern", "--test-skip-pattern", "--title", "-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file"]) {
+		scripts[opt] = `node --test --test-force-exit ${opt} --test-timeout=1 x.test.mjs`;
+	}
+	scripts.nodeOptions = "NODE_OPTIONS='--test-force-exit --require --test-timeout=1' node --test x.test.mjs";
+	scripts.timeoutValueIsOption = "node --test --test-force-exit --test-timeout --test-name-pattern x.test.mjs";
+	assert.deepEqual(testScriptsMissingTimeout(scripts), Object.keys(scripts));
+	assert.deepEqual(testScriptsMissingTimeout({ ok: "node --test --test-name-pattern foo --test-timeout 60000 --test-force-exit x.test.mjs" }), []);
+});
+
+test("words after the first positional are script argv, not node options", () => {
+	const scripts = {
+		afterFile: "node --test x.test.mjs --test-timeout=1 --test-force-exit",
+		afterDashDash: "node --test -- --test-timeout=1 --test-force-exit",
+		mixed: "node --test --test-force-exit x.test.mjs --test-timeout=60000",
+	};
+	assert.deepEqual(testScriptsMissingTimeout(scripts), Object.keys(scripts));
+});

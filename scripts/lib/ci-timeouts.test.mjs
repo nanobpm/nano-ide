@@ -121,3 +121,9 @@ test("jobsMissingTimeout honours trailing YAML comments on jobs: and job keys", 
 	const yaml = ["jobs: # CI jobs", "  build: # Build and test", "    runs-on: ubuntu-latest", "  lint:   # Lint", "    timeout-minutes: 5 # cap", "  'quoted':", "    runs-on: x"].join("\n");
 	assert.deepEqual(jobsMissingTimeout(yaml), ["build", "quoted"]);
 });
+
+test("jobsMissingTimeout rejects a timeout-minutes whose value is only a comment", () => {
+	assert.deepEqual(jobsMissingTimeout("jobs:\n  a:\n    timeout-minutes: # todo\n"), ["a"]);
+	assert.deepEqual(jobsMissingTimeout("jobs:\n  a:\n    timeout-minutes:\n"), ["a"]);
+	assert.deepEqual(jobsMissingTimeout("jobs:\n  a:\n    timeout-minutes: 10 # ok\n"), []);
+});

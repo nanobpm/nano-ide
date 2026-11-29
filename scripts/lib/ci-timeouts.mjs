@@ -35,7 +35,7 @@ export function jobsMissingTimeout(text) {
 			flush();
 			current = job[2];
 			hasTimeout = false;
-		} else if (/^ {4}timeout-minutes:\s*\S/.test(line)) {
+		} else if (/^ {4}timeout-minutes:\s*[^\s#]/.test(line)) {
 			hasTimeout = true;
 		}
 	}

@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { test } from "node:test";
+import { AgenticClient } from "./client.ts";
 import { createWebsocketTransport, websocketTransport } from "./transport.ts";
 import type { TransportCloseInfo, TransportFactory } from "./transport.ts";
 
@@ -15,7 +16,12 @@ const EXPECTED_AUTH = "Basic dXNlcjpwYXNz";
  * the request carries the expected `Authorization`, and completes the
  * handshake (101) when it does. Records every upgrade's Authorization header.
  */
-async function startAuthStub(): Promise<{ url: string; seen: (string | undefined)[]; stop: () => Promise<void> }> {
+async function startAuthStub(): Promise<{
+  url: string;
+  seen: (string | undefined)[];
+  drop: () => void;
+  stop: () => Promise<void>;
+}> {
   const seen: (string | undefined)[] = [];
   const sockets = new Set<Duplex>();
   const server = createServer((_req, res) => {
@@ -43,6 +49,10 @@ async function startAuthStub(): Promise<{ url: string; seen: (string | undefined
   return {
     url: `ws://127.0.0.1:${port}/console/app-view/Workforce/agentic`,
     seen,
+    drop: () => {
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+    },
     stop: () =>
       new Promise<void>((resolve) => {
         // Upgraded sockets are detached from the HTTP server; destroy them explicitly.
@@ -142,4 +152,56 @@ test("a socket constructor throw after an async header provider reports an error
   assert.equal(closed.reason, "connect failed");
   assert.equal(errors.length, 1);
   assert.match(errors[0]?.message ?? "", /failed to open/);
+});
+
+test("AgenticClient forwards options.headers to the default transport and re-invokes the provider on auto-reconnect", async () => {
+  const stub = await startAuthStub();
+  let calls = 0;
+  const client = new AgenticClient({
+    url: stub.url,
+    headers: () => {
+      calls += 1;
+      return { Authorization: EXPECTED_AUTH };
+    },
+    schedule: (fn) => setImmediate(fn),
+  });
+  try {
+    let opens = 0;
+    const reopened = new Promise<void>((resolve) => {
+      client.onOpen(() => {
+        opens += 1;
+        if (opens === 1) stub.drop();
+        if (opens === 2) resolve();
+      });
+    });
+    client.connect();
+    await reopened;
+    assert.equal(calls, 2);
+    assert.deepEqual(stub.seen, [EXPECTED_AUTH, EXPECTED_AUTH]);
+  } finally {
+    client.close();
+    await stub.stop();
+  }
+});
+
+test("AgenticClient with a custom transport never invokes the header provider", () => {
+  let calls = 0;
+  let factoryCalls = 0;
+  const transport: TransportFactory = () => {
+    factoryCalls += 1;
+    return { send: () => {}, close: () => {} };
+  };
+  const client = new AgenticClient({
+    url: "ws://unused",
+    transport,
+    headers: () => {
+      calls += 1;
+      return { Authorization: EXPECTED_AUTH };
+    },
+    reconnect: { enabled: false },
+  });
+  client.connect();
+  client.close();
+  assert.equal(factoryCalls, 1);
+  assert.equal(calls, 0);
 });

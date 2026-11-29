@@ -75,7 +75,14 @@ export function testScriptsMissingTimeout(scripts) {
 			if (w.startsWith("NODE_OPTIONS=")) flags.push(...nodeOptionWords(shellWords(w.slice("NODE_OPTIONS=".length))));
 		}
 		const timeout = flags.some((w, i) => /^--test-timeout=\d+$/.test(w) || (w === "--test-timeout" && /^\d+$/.test(flags[i + 1] ?? "")));
-		return !(timeout && flags.includes("--test-force-exit"));
+		// Last occurrence wins, so a later negation (--no-test-force-exit, --test-force-exit=false)
+		// disables forced exit even when the plain flag appears earlier.
+		const forceExit = flags.reduce((on, w) => {
+			if (w === "--test-force-exit" || w === "--test-force-exit=true") return true;
+			if (w === "--no-test-force-exit" || w.startsWith("--test-force-exit=")) return false;
+			return on;
+		}, false);
+		return !(timeout && forceExit);
 	};
 	return Object.entries(scripts ?? {})
 		.filter(([, cmd]) => splitShellSegments(String(cmd)).some(unbounded))

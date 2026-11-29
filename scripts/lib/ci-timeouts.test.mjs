@@ -230,3 +230,13 @@ test("grouping and redirections are shell syntax, not argv (review r4733170137)"
 	assert.deepEqual(testScriptsMissingTimeout(unbounded).sort(), Object.keys(unbounded).sort());
 	assert.deepEqual(testScriptsMissingTimeout(bounded), []);
 });
+
+test("a later negation of --test-force-exit disables forced exit", () => {
+	const ok = "node --test --test-timeout=1 --test-force-exit a.test.mjs";
+	assert.deepEqual(testScriptsMissingTimeout({
+		a: "node --test --test-timeout=1 --test-force-exit --no-test-force-exit a.test.mjs",
+		b: "node --test --test-timeout=1 --test-force-exit=false a.test.mjs",
+		c: "NODE_OPTIONS=--no-test-force-exit " + ok.replace("--test-force-exit ", "") ,
+		d: ok,
+	}), ["a", "b", "c"]);
+});

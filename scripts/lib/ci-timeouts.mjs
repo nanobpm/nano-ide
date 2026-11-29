@@ -65,7 +65,7 @@ export function testScriptsMissingTimeout(scripts) {
 	// NODE_OPTIONS=... assignment) count as flags, so flag text inside a quoted option
 	// value (e.g. --test-name-pattern="--test-timeout=1") is never taken as a timeout.
 	const unbounded = (segment) => {
-		const words = shellWords(segment);
+		const words = commandWords(segment);
 		const nodeAt = words.findIndex((w) => /(^|\/)node$/.test(w));
 		if (nodeAt < 0) return false;
 		const argv = nodeOptionWords(words.slice(nodeAt + 1));
@@ -169,27 +169,70 @@ export function splitShellSegments(cmd) {
  * @returns {string[]}
  */
 export function shellWords(cmd) {
+	return shellTokens(cmd).map((t) => t.text);
+}
+
+/**
+ * Tokenize a shell command segment, recording whether each word contained any
+ * quoted or escaped character (a literal word can never be shell syntax).
+ * Unquoted `(` and `)` are subshell/grouping operators, so they delimit words.
+ * @param {string} cmd
+ * @returns {{text: string, literal: boolean}[]}
+ */
+function shellTokens(cmd) {
 	const words = [];
 	let current = "";
 	let inWord = false;
+	let literal = false;
 	let quote = "";
+	const end = () => {
+		if (inWord) words.push({ text: current, literal });
+		current = "";
+		inWord = false;
+		literal = false;
+	};
 	for (let i = 0; i < cmd.length; i++) {
 		const ch = cmd[i];
 		if (quote) {
 			if (ch === quote) quote = "";
 			else if (ch === "\\" && quote === '"' && i + 1 < cmd.length) current += cmd[++i];
 			else current += ch;
-		} else if (/\s/.test(ch)) {
-			if (inWord) words.push(current);
-			current = "";
-			inWord = false;
+		} else if (/\s/.test(ch) || ch === "(" || ch === ")") {
+			end();
 		} else {
 			inWord = true;
-			if (ch === '"' || ch === "'") quote = ch;
-			else if (ch === "\\" && i + 1 < cmd.length) current += cmd[++i];
-			else current += ch;
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+				literal = true;
+			} else if (ch === "\\" && i + 1 < cmd.length) {
+				current += cmd[++i];
+				literal = true;
+			} else current += ch;
 		}
 	}
-	if (inWord) words.push(current);
+	end();
 	return words;
+}
+
+/**
+ * The argv words of a command segment, with unquoted shell syntax removed:
+ * grouping (`(`, `)`, `{`, `}`) and redirections (`2>&1`, `>out`, `> out`,
+ * `&>log`, `<in`) are not arguments the program sees.
+ * @param {string} cmd
+ * @returns {string[]}
+ */
+export function commandWords(cmd) {
+	const tokens = shellTokens(cmd);
+	const out = [];
+	for (let i = 0; i < tokens.length; i++) {
+		const { text, literal } = tokens[i];
+		if (!literal && (text === "{" || text === "}")) continue;
+		const redir = literal ? null : /^(\d*|&)(>>?|<<?|>&|<&|>\|)(.*)$/.exec(text);
+		if (redir) {
+			if (redir[3] === "") i++; // target is the next word
+			continue;
+		}
+		out.push(text);
+	}
+	return out;
 }

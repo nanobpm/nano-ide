@@ -191,3 +191,24 @@ test("jobsMissingTimeout derives indentation instead of assuming 2/4 spaces", ()
 	// A step-level timeout-minutes (deeper than the job keys) does not count.
 	assert.deepEqual(jobsMissingTimeout("jobs:\n    a:\n        steps:\n            - run: x\n              timeout-minutes: 5\n"), ["a"]);
 });
+
+test("grouping and redirections are shell syntax, not argv (review r4733170137)", () => {
+	const B = "--test-timeout=60000 --test-force-exit";
+	const unbounded = {
+		sub: "(node --test x.test.mjs)",
+		subSpaced: "( node --test x.test.mjs )",
+		brace: "{ node --test x.test.mjs; }",
+		redirFd: "node 2>&1 --test x.test.mjs",
+		redirSpaced: "node > out.log --test x.test.mjs",
+		redirAll: "node &>log --test x.test.mjs",
+	};
+	const bounded = {
+		sub: `(node --test ${B} x.test.mjs)`,
+		brace: `{ node --test ${B} x.test.mjs; }`,
+		redirFd: `node 2>&1 --test ${B} x.test.mjs`,
+		redirSpaced: `node > out.log --test ${B} x.test.mjs`,
+		quotedParen: `node --test --test-name-pattern="(a)" ${B} x.test.mjs`,
+	};
+	assert.deepEqual(testScriptsMissingTimeout(unbounded).sort(), Object.keys(unbounded).sort());
+	assert.deepEqual(testScriptsMissingTimeout(bounded), []);
+});

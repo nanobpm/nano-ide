@@ -44,12 +44,15 @@ export type {
 export { OutboundRing, compareFrameOrder } from "./ring.ts";
 export type { EnqueueResult, OutboundRingOptions } from "./ring.ts";
 
-export { websocketTransport, normaliseIncoming } from "./transport.ts";
+export { createWebsocketTransport, websocketTransport, normaliseIncoming } from "./transport.ts";
 export type {
   Transport,
   TransportCloseInfo,
   TransportFactory,
+  TransportHeaders,
+  TransportHeadersProvider,
   TransportHooks,
+  WebsocketTransportOptions,
 } from "./transport.ts";
 
 // Re-export the S0 contract surface a worker needs so consumers can build and

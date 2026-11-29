@@ -121,7 +121,15 @@ export function createWebsocketTransport(options: WebsocketTransportOptions = {}
               hooks.onClose({ reason: "closed before connect", local: true });
               return;
             }
-            open(resolved);
+            try {
+              open(resolved);
+            } catch (error: unknown) {
+              // Asynchronous path: nobody can catch a throw here, so surface a
+              // constructor failure (e.g. an invalid URL) through the hooks
+              // rather than as an unhandled rejection.
+              hooks.onError(new Error("agentic channel failed to open", { cause: error }));
+              hooks.onClose({ reason: "connect failed", local: localClose });
+            }
           },
           (error: unknown) => {
             hooks.onError(new Error("agentic channel header provider failed", { cause: error }));

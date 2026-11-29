@@ -128,3 +128,18 @@ test("a failing header provider reports an error and a close instead of throwing
   assert.equal(errors.length, 1);
   assert.match(errors[0]?.message ?? "", /header provider failed/);
 });
+
+test("a socket constructor throw after an async header provider reports an error and a close", async () => {
+  const errors: Error[] = [];
+  const closed = await new Promise<TransportCloseInfo>((resolve) => {
+    createWebsocketTransport({ headers: async () => ({ authorization: "Bearer x" }) })("http://[bad", {
+      onOpen: () => {},
+      onFrame: () => {},
+      onError: (e) => errors.push(e),
+      onClose: resolve,
+    });
+  });
+  assert.equal(closed.reason, "connect failed");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]?.message ?? "", /failed to open/);
+});

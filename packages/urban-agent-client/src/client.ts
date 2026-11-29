@@ -17,7 +17,8 @@ import type {
   RelayProducePayload,
   ServePayload,
 } from "./protocol.ts";
-import { websocketTransport } from "./transport.ts";
+import { createWebsocketTransport } from "./transport.ts";
+import type { TransportHeaders, TransportHeadersProvider } from "./transport.ts";
 import type { Transport, TransportCloseInfo, TransportFactory } from "./transport.ts";
 
 /**
@@ -78,6 +79,12 @@ export interface AgenticClientOptions {
   readonly capability?: Capability;
   /** Transport factory; defaults to a binary WebSocket. Injected in tests. */
   readonly transport?: TransportFactory;
+  /**
+   * Upgrade headers for the default WebSocket transport (e.g. the engine's
+   * `Authorization`), or a provider re-invoked on every reconnect so an OAuth
+   * token can refresh. Ignored when a custom `transport` is supplied.
+   */
+  readonly headers?: TransportHeaders | TransportHeadersProvider;
   /** Outbound buffer size in frames (hub-down tolerance). Default 1024. */
   readonly bufferCapacity?: number;
   /** Auto-heartbeat period in ms; 0/undefined disables the timer (call {@link AgenticClient.heartbeat} manually). */
@@ -165,7 +172,7 @@ export class AgenticClient {
     this.url = options.url;
     this.instance = options.instance ?? crypto.randomUUID();
     this.capability = options.capability;
-    this.transportFactory = options.transport ?? websocketTransport;
+    this.transportFactory = options.transport ?? createWebsocketTransport({ headers: options.headers });
     this.ring = new OutboundRing({ capacity: options.bufferCapacity ?? DEFAULT_BUFFER_CAPACITY });
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 0;
     this.serveTimeoutMs = options.serveTimeoutMs ?? DEFAULT_SERVE_TIMEOUT_MS;

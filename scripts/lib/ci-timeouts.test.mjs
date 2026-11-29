@@ -240,3 +240,13 @@ test("a later negation of --test-force-exit disables forced exit", () => {
 		d: ok,
 	}), ["a", "b", "c"]);
 });
+
+test("command-line flags override NODE_OPTIONS, last occurrence wins for every guarded flag", () => {
+	assert.deepEqual(testScriptsMissingTimeout({
+		argvNegatesEnv: "NODE_OPTIONS=--test-force-exit node --test --test-timeout=1 --no-test-force-exit a.test.mjs",
+		argvEnablesOverEnvNegation: "NODE_OPTIONS=--no-test-force-exit node --test --test-timeout=1 --test-force-exit a.test.mjs",
+		laterBadTimeout: "node --test --test-timeout=1 --test-force-exit --test-timeout=abc a.test.mjs",
+		argvBadTimeoutOverEnv: "NODE_OPTIONS=--test-timeout=1 node --test --test-force-exit --test-timeout=abc a.test.mjs",
+		laterGoodTimeout: "node --test --test-timeout=abc --test-force-exit --test-timeout=1 a.test.mjs",
+	}).sort(), ["argvBadTimeoutOverEnv", "argvNegatesEnv", "laterBadTimeout"]);
+});

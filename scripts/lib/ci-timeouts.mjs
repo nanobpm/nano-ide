@@ -70,11 +70,18 @@ export function testScriptsMissingTimeout(scripts) {
 		if (nodeAt < 0) return false;
 		const argv = nodeOptionWords(words.slice(nodeAt + 1));
 		if (!argv.includes("--test")) return false;
-		const flags = [...argv];
+		// Node applies NODE_OPTIONS first and the command line overrides it, so flags are
+		// ordered NODE_OPTIONS then argv and every option is resolved last-occurrence-wins.
+		const flags = [];
 		for (const w of words.slice(0, nodeAt)) {
 			if (w.startsWith("NODE_OPTIONS=")) flags.push(...nodeOptionWords(shellWords(w.slice("NODE_OPTIONS=".length))));
 		}
-		const timeout = flags.some((w, i) => /^--test-timeout=\d+$/.test(w) || (w === "--test-timeout" && /^\d+$/.test(flags[i + 1] ?? "")));
+		flags.push(...argv);
+		const timeout = flags.reduce((ok, w, i) => {
+			if (w.startsWith("--test-timeout=")) return /^--test-timeout=\d+$/.test(w);
+			if (w === "--test-timeout") return /^\d+$/.test(flags[i + 1] ?? "");
+			return ok;
+		}, false);
 		// Last occurrence wins, so a later negation (--no-test-force-exit, --test-force-exit=false)
 		// disables forced exit even when the plain flag appears earlier.
 		const forceExit = flags.reduce((on, w) => {

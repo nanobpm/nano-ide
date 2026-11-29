@@ -201,12 +201,18 @@ test("grouping and redirections are shell syntax, not argv (review r4733170137)"
 		redirFd: "node 2>&1 --test x.test.mjs",
 		redirSpaced: "node > out.log --test x.test.mjs",
 		redirAll: "node &>log --test x.test.mjs",
+		redirQuotedTarget: 'node >"--test-timeout=1" --test x.test.mjs',
+		redirSingleQuotedTarget: "node 2>'--test-force-exit' --test x.test.mjs",
+		redirEscapedTarget: "node >\\--test-timeout=1 --test x.test.mjs",
+		redirPartQuotedTarget: 'node >"--test"-timeout=1 --test x.test.mjs',
 	};
 	const bounded = {
 		sub: `(node --test ${B} x.test.mjs)`,
 		brace: `{ node --test ${B} x.test.mjs; }`,
 		redirFd: `node 2>&1 --test ${B} x.test.mjs`,
 		redirSpaced: `node > out.log --test ${B} x.test.mjs`,
+		quotedRedirArg: `node --test ${B} ">x" x.test.mjs`,
+		redirQuotedTarget: `node 2>'out.log' --test ${B} x.test.mjs`,
 		quotedParen: `node --test --test-name-pattern="(a)" ${B} x.test.mjs`,
 	};
 	assert.deepEqual(testScriptsMissingTimeout(unbounded).sort(), Object.keys(unbounded).sort());

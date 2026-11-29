@@ -177,16 +177,19 @@ export function shellWords(cmd) {
  * quoted or escaped character (a literal word can never be shell syntax).
  * Unquoted `(` and `)` are subshell/grouping operators, so they delimit words.
  * @param {string} cmd
- * @returns {{text: string, literal: boolean}[]}
+ * `head` is the word's unquoted leading text (up to the first quote/escape),
+ * so a redirection operator stays visible even when its target is quoted.
+ * @returns {{text: string, literal: boolean, head: string}[]}
  */
 function shellTokens(cmd) {
 	const words = [];
 	let current = "";
 	let inWord = false;
 	let literal = false;
+	let head = "";
 	let quote = "";
 	const end = () => {
-		if (inWord) words.push({ text: current, literal });
+		if (inWord) words.push({ text: current, literal, head: literal ? head : current });
 		current = "";
 		inWord = false;
 		literal = false;
@@ -202,9 +205,11 @@ function shellTokens(cmd) {
 		} else {
 			inWord = true;
 			if (ch === '"' || ch === "'") {
+				if (!literal) head = current;
 				quote = ch;
 				literal = true;
 			} else if (ch === "\\" && i + 1 < cmd.length) {
+				if (!literal) head = current;
 				current += cmd[++i];
 				literal = true;
 			} else current += ch;
@@ -225,11 +230,13 @@ export function commandWords(cmd) {
 	const tokens = shellTokens(cmd);
 	const out = [];
 	for (let i = 0; i < tokens.length; i++) {
-		const { text, literal } = tokens[i];
+		const { text, literal, head } = tokens[i];
 		if (!literal && (text === "{" || text === "}")) continue;
-		const redir = literal ? null : /^(\d*|&)(>>?|<<?|>&|<&|>\|)(.*)$/.exec(text);
+		// Match the operator against the unquoted head only: `>"x"` is a
+		// redirection with a quoted target, while `">x"` is a literal argument.
+		const redir = /^(\d*|&)(>>?|<<?|>&|<&|>\|)(.*)$/.exec(head);
 		if (redir) {
-			if (redir[3] === "") i++; // target is the next word
+			if (redir[3] === "" && !literal) i++; // target is the next word
 			continue;
 		}
 		out.push(text);

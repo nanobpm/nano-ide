@@ -82,7 +82,7 @@ function attempt(factory: TransportFactory, url: string): Promise<"open" | "clos
   });
 }
 
-test("the upgrade is refused (401) without Authorization and accepted (101) with static headers", async () => {
+test("the upgrade is refused (401) without Authorization and accepted (101) with static headers", { timeout: 10_000 }, async () => {
   const stub = await startAuthStub();
   try {
     assert.equal(await attempt(websocketTransport, stub.url), "closed");
@@ -98,7 +98,7 @@ test("the upgrade is refused (401) without Authorization and accepted (101) with
   }
 });
 
-test("a header provider is re-resolved on every (re)connect attempt", async () => {
+test("a header provider is re-resolved on every (re)connect attempt", { timeout: 10_000 }, async () => {
   const stub = await startAuthStub();
   try {
     let calls = 0;
@@ -120,7 +120,7 @@ test("a header provider is re-resolved on every (re)connect attempt", async () =
   }
 });
 
-test("a failing header provider reports an error and a close instead of throwing", async () => {
+test("a failing header provider reports an error and a close instead of throwing", { timeout: 10_000 }, async () => {
   const errors: Error[] = [];
   const closed = await new Promise<TransportCloseInfo>((resolve) => {
     createWebsocketTransport({
@@ -139,7 +139,7 @@ test("a failing header provider reports an error and a close instead of throwing
   assert.match(errors[0]?.message ?? "", /header provider failed/);
 });
 
-test("a socket constructor throw after an async header provider reports an error and a close", async () => {
+test("a socket constructor throw after an async header provider reports an error and a close", { timeout: 10_000 }, async () => {
   const errors: Error[] = [];
   const closed = await new Promise<TransportCloseInfo>((resolve) => {
     createWebsocketTransport({ headers: async () => ({ authorization: "Bearer x" }) })("http://[bad", {
@@ -154,7 +154,7 @@ test("a socket constructor throw after an async header provider reports an error
   assert.match(errors[0]?.message ?? "", /failed to open/);
 });
 
-test("AgenticClient forwards options.headers to the default transport and re-invokes the provider on auto-reconnect", async () => {
+test("AgenticClient forwards options.headers to the default transport and re-invokes the provider on auto-reconnect", { timeout: 10_000 }, async () => {
   const stub = await startAuthStub();
   let calls = 0;
   const client = new AgenticClient({
@@ -184,7 +184,7 @@ test("AgenticClient forwards options.headers to the default transport and re-inv
   }
 });
 
-test("AgenticClient with a custom transport never invokes the header provider", () => {
+test("AgenticClient with a custom transport never invokes the header provider", { timeout: 10_000 }, () => {
   let calls = 0;
   let factoryCalls = 0;
   const transport: TransportFactory = () => {

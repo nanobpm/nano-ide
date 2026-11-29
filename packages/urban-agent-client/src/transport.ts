@@ -97,15 +97,29 @@ export function createWebsocketTransport(options: WebsocketTransportOptions = {}
           : Reflect.construct(WebSocket, [url, { headers: resolved }]);
       socket = s;
       s.binaryType = "arraybuffer";
-      s.addEventListener("open", () => hooks.onOpen());
+      // Node 22's undici WebSocket fires `error` but never `close` after a
+      // refused upgrade (e.g. 401). Report the close once ourselves when the
+      // socket errors before opening, and ignore any later duplicate close.
+      let opened = false;
+      let closeReported = false;
+      s.addEventListener("open", () => {
+        opened = true;
+        hooks.onOpen();
+      });
       s.addEventListener("message", (event) => deliverIncoming(event.data, hooks));
       s.addEventListener("error", (event) => {
         // Preserve the underlying error event as the cause so callers (tests,
         // operational logs) can inspect the transport-level failure rather than
         // only seeing a generic message.
         hooks.onError(new Error("agentic channel transport error", { cause: event }));
+        if (!opened && !closeReported) {
+          closeReported = true;
+          hooks.onClose({ reason: "connect failed", local: localClose });
+        }
       });
       s.addEventListener("close", (event) => {
+        if (closeReported) return;
+        closeReported = true;
         hooks.onClose({ code: event.code, reason: event.reason, local: localClose });
       });
     };

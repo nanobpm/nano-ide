@@ -176,7 +176,7 @@ export function shellWords(cmd) {
  * Tokenize a shell command segment, recording whether each word contained any
  * quoted or escaped character (a literal word can never be shell syntax).
  * Unquoted `(` and `)` are subshell/grouping operators, so they delimit words.
- * An unquoted redirection operator (`>`, `>>`, `<`, `<<`, `>&`, `<&`, `>|`, with an
+ * An unquoted redirection operator (`>`, `>>`, `<`, `<<`, `<<<`, `>&`, `<&`, `>|`, with an
  * optional all-digit or `&` fd prefix) also delimits words and becomes its own
  * `op` token, whether or not whitespace surrounds it (`node --test>log`).
  * @param {string} cmd
@@ -214,6 +214,8 @@ function shellTokens(cmd) {
 			op += ch;
 			const next = cmd[i + 1];
 			if (next === ch || next === "&" || (ch === ">" && next === "|")) op += cmd[++i];
+			// `<<<` (here-string) is a single operator, not `<<` followed by `<`.
+			if (op.endsWith("<<") && cmd[i + 1] === "<") op += cmd[++i];
 			words.push({ text: op, literal: false, op: true });
 		} else {
 			inWord = true;
@@ -243,7 +245,10 @@ export function commandWords(cmd) {
 	for (let i = 0; i < tokens.length; i++) {
 		const { text, literal, op } = tokens[i];
 		if (op) {
-			i++; // the redirection target (quoted or not) is the next word
+			// The redirection target (quoted or not) is the next non-operator word;
+			// never let an adjacent operator token stand in for it.
+			while (i + 1 < tokens.length && tokens[i + 1].op) i++;
+			i++;
 			continue;
 		}
 		if (!literal && (text === "{" || text === "}")) continue;

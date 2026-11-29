@@ -340,3 +340,18 @@ test("backslash-newline continuations do not stop the option scan", () => {
 		["continued"],
 	);
 });
+
+test("escaped > / < before | or & are literals, so the separator still splits (review r4733571447)", () => {
+	const ok = "node --test --test-timeout=60000 --test-force-exit";
+	for (const cmd of [`${ok} \\>| node --test x.test.mjs`, `${ok} \\<& node --test x.test.mjs`]) {
+		assert.deepEqual(testScriptsMissingTimeout({ test: cmd }), ["test"], cmd);
+	}
+	// Unescaped forms remain redirections, not separators.
+	assert.deepEqual(testScriptsMissingTimeout({ test: `${ok} >| /dev/null x.test.mjs` }), []);
+	assert.deepEqual(testScriptsMissingTimeout({ test: `${ok} <&0 x.test.mjs` }), []);
+});
+
+test("NODE_OPTIONS splits on ASCII spaces only, like Node (review r4733584600)", () => {
+	const cmd = "NODE_OPTIONS='--title=prefix\t--test-timeout=60000 --test-force-exit' node --test x.test.mjs";
+	assert.deepEqual(testScriptsMissingTimeout({ test: cmd }), ["test"]);
+});

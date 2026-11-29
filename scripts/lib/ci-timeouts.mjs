@@ -150,7 +150,8 @@ function normalizeOptionName(w) {
 }
 
 /**
- * Tokenize a NODE_OPTIONS value the way Node does: split on whitespace, with double
+ * Tokenize a NODE_OPTIONS value the way Node does: split on ASCII spaces only (a tab or
+ * newline stays inside the word), with double
  * quotes grouping (and `\` escaping inside them); no shell syntax is recognised.
  * @param {string} value
  * @returns {string[]}
@@ -166,7 +167,7 @@ export function nodeOptionsWords(value) {
 			if (ch === "\\" && i + 1 < value.length) current += value[++i];
 			else if (ch === '"') quoted = false;
 			else current += ch;
-		} else if (/\s/.test(ch)) {
+		} else if (ch === " ") {
 			if (inWord) out.push(current);
 			current = "";
 			inWord = false;
@@ -191,8 +192,14 @@ export function splitShellSegments(cmd) {
 	const segments = [];
 	let current = "";
 	let quote = "";
+	// The previous character was an unquoted, unescaped `>` or `<` (a redirection
+	// operator), so a following `|`/`&` belongs to it (`>|`, `<&`); an escaped `\>` is
+	// a literal and must not suppress the separator.
+	let prevRedir = "";
 	for (let i = 0; i < cmd.length; i++) {
 		const ch = cmd[i];
+		const prev = prevRedir;
+		prevRedir = "";
 		if (quote) {
 			if (ch === "\\" && quote === '"' && i + 1 < cmd.length) {
 				current += ch + cmd[++i];
@@ -207,14 +214,15 @@ export function splitShellSegments(cmd) {
 			current += ch;
 		} else if (
 			ch === ";" ||
-			(ch === "|" && cmd[i - 1] !== ">") ||
+			(ch === "|" && prev !== ">") ||
 			ch === "\n" ||
-			(ch === "&" && cmd[i - 1] !== ">" && cmd[i - 1] !== "<" && cmd[i + 1] !== ">")
+			(ch === "&" && prev !== ">" && prev !== "<" && cmd[i + 1] !== ">")
 		) {
 			if ((ch === "|" || ch === "&") && cmd[i + 1] === ch) i++;
 			segments.push(current);
 			current = "";
 		} else {
+			if (ch === ">" || ch === "<") prevRedir = ch;
 			current += ch;
 		}
 	}

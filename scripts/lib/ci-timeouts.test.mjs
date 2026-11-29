@@ -144,3 +144,15 @@ test("testScriptsMissingTimeout splits on background '&' and newlines, not redir
 	const redir = "node --test --test-timeout=1 --test-force-exit x.test.mjs 2>&1 &> out.log";
 	assert.deepEqual(testScriptsMissingTimeout({ redir }), []);
 });
+
+test("flag text inside a quoted option value is not taken as a real flag", () => {
+	const r = testScriptsMissingTimeout({
+		quotedPattern: "node --test --test-force-exit --test-name-pattern=\"--test-timeout=1\" x.test.mjs",
+		quotedSingle: "node --test '--test-name-pattern=--test-timeout=1 --test-force-exit' x.test.mjs",
+		quotedNodeOptions: "NODE_OPTIONS=\"--title='--test-timeout=1' --test-force-exit\" node --test x.test.mjs",
+		nodeOptionsOk: "NODE_OPTIONS=\"--test-timeout=60000 --test-force-exit\" node --test x.test.mjs",
+		spaced: "node --test --test-timeout 60000 --test-force-exit x.test.mjs",
+		quotedFlags: "node --test \"--test-timeout=60000\" '--test-force-exit' x.test.mjs",
+	});
+	assert.deepEqual(r, ["quotedPattern", "quotedSingle", "quotedNodeOptions"]);
+});

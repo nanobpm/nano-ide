@@ -49,11 +49,23 @@ export function jobsMissingTimeout(text) {
  * @returns {string[]}
  */
 export function testScriptsMissingTimeout(scripts) {
-	// Each shell command segment (split on unquoted &&, ||, ;, |) is checked on its own,
-	// so flags on one invocation cannot vouch for another.
-	const unbounded = (segment) =>
-		/\bnode\b.*--test(?:\s|$)/.test(segment) &&
-		!(/--test-timeout[= ]\d+/.test(segment) && /--test-force-exit\b/.test(segment));
+	// Each shell command segment (split on unquoted &&, ||, ;, |, &, newline) is checked on
+	// its own, so flags on one invocation cannot vouch for another. Segments are tokenized
+	// into shell words (quotes respected), and only whole argv words (or words of a
+	// NODE_OPTIONS=... assignment) count as flags, so flag text inside a quoted option
+	// value (e.g. --test-name-pattern="--test-timeout=1") is never taken as a timeout.
+	const unbounded = (segment) => {
+		const words = shellWords(segment);
+		const nodeAt = words.findIndex((w) => /(^|\/)node$/.test(w));
+		if (nodeAt < 0 || !words.slice(nodeAt + 1).includes("--test")) return false;
+		const flags = [];
+		for (const [i, w] of words.entries()) {
+			if (i > nodeAt) flags.push(w);
+			else if (w.startsWith("NODE_OPTIONS=")) flags.push(...shellWords(w.slice("NODE_OPTIONS=".length)));
+		}
+		const timeout = flags.some((w, i) => /^--test-timeout=\d+$/.test(w) || (w === "--test-timeout" && /^\d+$/.test(flags[i + 1] ?? "")));
+		return !(timeout && flags.includes("--test-force-exit"));
+	};
 	return Object.entries(scripts ?? {})
 		.filter(([, cmd]) => splitShellSegments(String(cmd)).some(unbounded))
 		.map(([name]) => name);
@@ -99,4 +111,36 @@ export function splitShellSegments(cmd) {
 	}
 	segments.push(current);
 	return segments;
+}
+
+/**
+ * Tokenize one shell command segment into words: split on unquoted whitespace,
+ * strip quotes and backslash escapes (no expansion is performed).
+ * @param {string} cmd
+ * @returns {string[]}
+ */
+export function shellWords(cmd) {
+	const words = [];
+	let current = "";
+	let inWord = false;
+	let quote = "";
+	for (let i = 0; i < cmd.length; i++) {
+		const ch = cmd[i];
+		if (quote) {
+			if (ch === quote) quote = "";
+			else if (ch === "\\" && quote === '"' && i + 1 < cmd.length) current += cmd[++i];
+			else current += ch;
+		} else if (/\s/.test(ch)) {
+			if (inWord) words.push(current);
+			current = "";
+			inWord = false;
+		} else {
+			inWord = true;
+			if (ch === '"' || ch === "'") quote = ch;
+			else if (ch === "\\" && i + 1 < cmd.length) current += cmd[++i];
+			else current += ch;
+		}
+	}
+	if (inWord) words.push(current);
+	return words;
 }

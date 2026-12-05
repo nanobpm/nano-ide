@@ -164,12 +164,15 @@ jobs:
       - name: Restore C# SDK (fills the doc-XML cache)
         run: dotnet restore packages/lang-csharp/templates/csharp-starter
 
-      # Python — install the SDK so introspection can import it.
+      # Python — install the SDK so introspection can import it. Pinned EXACTLY:
+      # a floating range let SDK patch releases (9.1.1+) drift the derived
+      # manifest and fail this check on unrelated PRs. Bump deliberately and
+      # regenerate with `npm run gen:intellisense`.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - name: Install Python SDK
-        run: pip install "camunda-orchestration-sdk>=9,<10"
+        run: pip install "camunda-orchestration-sdk==9.1.0"
 
       # Rust — nightly is required for rustdoc JSON (-Z unstable-options). The
       # generator builds --locked against the template's committed Cargo.lock, so

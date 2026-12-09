@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.101.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.101.1...@nanobpm/urban-0.101.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **urban:** adopt @nanobpm/engine-wasm ^0.19.0 ([#669](https://github.com/nanobpm/nano-ide/issues/669)) ([5e5738c](https://github.com/nanobpm/nano-ide/commit/5e5738ceeb791a8b1d0299a43cde6db3ba3c0693))
+
 ## [0.101.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.101.0...@nanobpm/urban-0.101.1) (2026-11-27)
 
 

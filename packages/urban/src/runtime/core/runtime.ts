@@ -3,7 +3,7 @@
 // this the same way; a host may mount a subset via `mount` flags (e.g. the console mounts
 // its own surfaces but reuses deploy + workers + datasource).
 
-import type { AppApi, Mounted } from "./context.ts";
+import type { AppApi, Mounted, RuntimeContext } from "./context.ts";
 import type { EngineClient, HostContext, HttpServer } from "./host.ts";
 import type { EngineSdkClient } from "../engine/sdk.ts";
 import { loadManifest, resolveBindMode, bindModeToHost, type AppManifest } from "./manifest.ts";
@@ -20,6 +20,7 @@ import { mountTriggers } from "./modules/triggers.ts";
 import { mountInstanceTracking } from "./modules/instance-tracking.ts";
 import { defaultScheduler, schedulerClock, type SchedulerDeps } from "./modules/scheduler.ts";
 import { mountSecurity, type SecurityPolicy } from "./modules/security.ts";
+import { createAuth, readOidcConfig } from "./modules/auth.ts";
 import { EventBus } from "./events.ts";
 import { createUrbanEvents, mountExtensions, type UrbanEvents, type UrbanExtension } from "./extensions.ts";
 
@@ -150,7 +151,7 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
     security: opts.mount?.security ?? true,
     instanceTracking: opts.mount?.instanceTracking ?? true,
   };
-  const ctx = { manifest, host, engine, root };
+  const ctx: RuntimeContext = { manifest, host, engine, root };
 
   // One app-level structured logger over the host sink, shared by the entrypoint (exposed as
   // `app.log`) and the per-invocation `AppApi.log` (workers/route delegates `child()` it with their
@@ -224,6 +225,7 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
     httpPort = undefined;
     data = undefined;
     security = undefined;
+    ctx.auth = undefined;
     started = false;
     // Terminal lifecycle notification, then unwind the whole dispose ladder LIFO:
     // every extension listener/effect (and the lifecycle channel itself) is torn
@@ -256,7 +258,19 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
       started = true;
       events.lifecycle.emit({ app: manifest.id, phase: "starting" });
       try {
-        if (flags.security) security = mountSecurity(ctx);
+        if (flags.security) {
+          security = mountSecurity(ctx);
+          // OIDC relying party (ADR 0069): only when an issuer is configured (zero-config ⇒ off).
+          const oidc = readOidcConfig(manifest, (n) => host.env(n));
+          if (oidc) {
+            if (oidc.sessionSecretEphemeral) {
+              host.log("warn", "URBAN_SESSION_SECRET is not set — using an ephemeral session key (sessions end on restart)", {});
+            }
+            ctx.auth = createAuth(oidc, { log: (l, m, f) => host.log(l, m, f) });
+            describe.auth = ctx.auth.describe();
+            host.log("info", "OIDC auth enabled", { issuer: oidc.issuer, requireLogin: oidc.requireLogin });
+          }
+        }
         if (flags.deploy) describe.deploy = await deployModels(ctx);
 
         data = flags.data ? await provisionData(ctx) : new DataLayer(new Map(), undefined, {});
@@ -299,7 +313,32 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
         let hasUiSurfaces = false;
         if (flags.surfaces) {
           const s = mountSurfaces(ctx, api);
-          routes.push(...s.routes);
+          const auth = ctx.auth;
+          if (auth) {
+            // The `/app/auth/*` routes first, then every surface route behind the auth gate —
+            // EXCEPT the OpenAPI dispatcher (`api:` routes), which gates per operation (an op
+            // guarded by its own ADR 0059 hook secret, or carrying `x-urban-required-role`).
+            routes.push(...auth.routes());
+            for (const r of s.routes) {
+              if (r.source?.startsWith("api:")) {
+                routes.push(r);
+                continue;
+              }
+              routes.push({
+                ...r,
+                handler: async (req) => {
+                  const decision = await auth.authorize(req);
+                  if (decision.ok) return r.handler(req);
+                  // The pages surface's root catch-all (`/` prefix static serve) must DECLINE, not
+                  // deny: it sits before `/healthz` and the app's trigger routes, which carry their
+                  // own auth (hook secrets) and must stay reachable. A denied asset becomes a 404.
+                  return r.prefix && r.path === "/" ? undefined : decision.response;
+                },
+              });
+            }
+          } else {
+            routes.push(...s.routes);
+          }
           hasUiSurfaces = s.routes.length > 0;
           describe.surfaces = s.describe();
         }

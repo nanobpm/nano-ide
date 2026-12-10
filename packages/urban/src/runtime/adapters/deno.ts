@@ -256,7 +256,9 @@ function startDenoServer(
       } finally {
         scoped.settle();
       }
-      return new Response(res.body ?? "", { status: res.status ?? 200, headers: res.headers });
+      const headers = new Headers(res.headers);
+      for (const c of res.cookies ?? []) headers.append("set-cookie", c);
+      return new Response(res.body ?? "", { status: res.status ?? 200, headers });
     });
   });
 }

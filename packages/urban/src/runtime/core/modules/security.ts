@@ -1,6 +1,6 @@
 // security — parse the manifest `security` block into a policy the runtime can consult
-// (ADR 0028). Provider login (OIDC/password) is out of scope for this slice; what we
-// materialize is the declarative role→action/surface/data rule set plus a `local` mode
+// (ADR 0028). OIDC provider login + the verified caller live in `auth.ts` (ADR 0069); what we
+// materialize here is the declarative role→action/surface/data rule set plus a `local` mode
 // fallback, so hosts can enforce access consistently. Enforcement middleware can layer on
 // this policy later.
 

@@ -15,6 +15,7 @@
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { errorMessage } from "../guards.ts";
 import type { HttpRequest, HttpResponse } from "../host.ts";
+import { ANONYMOUS_CALLER, type Caller } from "./auth.ts";
 import { MODULE_EXTENSION_CANDIDATES } from "../module-path.ts";
 import { html, json, normalizeRoutePath, type Route } from "../router.ts";
 import { resolveAppPath } from "./datasource.ts";
@@ -182,6 +183,9 @@ export interface DefaultContract {
  *  validated) path params, query, and JSON body. */
 export interface OperationInput<Req extends OperationContract = DefaultContract> {
   req: HttpRequest;
+  /** The verified caller (ADR 0069): from the OIDC session cookie or bearer token, else
+   *  `ANONYMOUS_CALLER`. Take identity from here — never from the request body. */
+  caller: Caller;
   params: Req["params"];
   query: Req["query"];
   body: Req["body"];
@@ -570,6 +574,18 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
       return json({ error: authz.error ?? "unauthorized" }, authz.status ?? 401);
     }
 
+    // OIDC caller + role gate (ADR 0069). An op guarded by its own ADR 0059 scheme (a hook secret
+    // a machine presents) does not additionally require a login; a role gate always does.
+    let caller: Caller = ANONYMOUS_CALLER;
+    if (ctx.auth) {
+      const decision = await ctx.auth.authorize(req, {
+        requireLogin: op.security.length > 0 ? false : undefined,
+        requiredRoles: op.requiredRoles,
+      });
+      if (!decision.ok) return decision.response;
+      caller = decision.caller;
+    }
+
     // Path params from the capture groups; query as a single-or-array map.
     const captures = match.pattern.exec(req.path) ?? [];
     const params: Record<string, string> = {};
@@ -716,7 +732,7 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
     };
     try {
       const result = await handler(
-        { req, params: coercedParams, query: coercedQuery, body: handlerBody },
+        { req, caller, params: coercedParams, query: coercedQuery, body: handlerBody },
         requestApp,
       );
       if (!result) return { status: 204 };

@@ -290,6 +290,7 @@ async function startNodeServer(
       if (nres.destroyed) return;
       nres.statusCode = res.status ?? 200;
       for (const [k, v] of Object.entries(res.headers ?? {})) nres.setHeader(k, v);
+      if (res.cookies && res.cookies.length > 0) nres.setHeader("set-cookie", res.cookies);
       nres.end(res.body ?? "");
     } catch (err) {
       nres.statusCode = 500;

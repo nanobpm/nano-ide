@@ -1,0 +1,116 @@
+# ADR 0069 — App-side auth: Urban as an OIDC relying party on the engine's issuer
+
+Status: Accepted
+Date: 2026-12-10
+Relates to: ADR 0028 (the manifest `security` block), ADR 0058/0059 (one HTTP surface, OpenAPI
+operations and their apiKey hook secrets), ADR 0067 (runtime-served MCP surface).
+Repo: nanobpm/nano-ide (`packages/urban`). Issue: https://github.com/nanobpm/nano-ide/issues/673.
+First consumer: nanobpm/nano-workforce (multi-player Workforce,
+https://github.com/nanobpm/nano-workforce/issues/1189).
+
+## Context
+
+An Urban app serves its own HTTP port. The Nano console's App-View proxy only forwards to it and
+injects no auth ("the app authenticates itself"). Until now Urban had no notion of a caller: an
+operation delegate got `{ req, params, query, body }`, the only auth was ADR 0059's
+apiKey/shared-secret check, and apps took "who did this" from the request body (nwf's escalation
+answer defaulted `body.operator` to `"operator"`). Anyone who can reach the port can claim any
+identity.
+
+## Decision
+
+**Urban is an OIDC relying party on the same issuer the engine trusts** (e.g. Dex or Keycloak with
+a GitHub connector). The app's caller is therefore the same principal the engine authorizes: no
+second identity system, no GitHub OAuth app per Urban app.
+
+Implementation: `packages/urban/src/runtime/core/modules/auth.ts` (host-agnostic: WebCrypto +
+`fetch`, no `node:*`).
+
+### Configuration (disabled by default)
+
+The manifest's existing ADR 0028 `security` block carries it — `mode: "oidc"` and a
+`providers[]` entry of `type: "oidc"` — overlaid by env:
+
+| manifest (`security.providers[type=oidc]`) | env override               | default                                  |
+| ------------------------------------------ | -------------------------- | ---------------------------------------- |
+| `issuer`                                   | `URBAN_OIDC_ISSUER`        | — (required to enable)                   |
+| `clientId`                                 | `URBAN_OIDC_CLIENT_ID`     | — (required to enable)                   |
+| `clientSecret` (an `${ENV}` template)      | `URBAN_OIDC_CLIENT_SECRET` | none (public client, PKCE only)          |
+| `audience`                                 | `URBAN_OIDC_AUDIENCE`      | `[clientId]`                             |
+| `scopes`                                   | `URBAN_OIDC_SCOPES`        | `openid profile email groups`            |
+| `redirectUri`                              | `URBAN_OIDC_REDIRECT_URI`  | derived from the (forwarded) request     |
+| —                                          | `URBAN_SESSION_SECRET`     | ephemeral random key (warned at boot)    |
+| `claims.{username,groups,login}`           | —                          | `preferred_username`, `groups`, username |
+| `groupRoles` (group → role or role list)   | —                          | `{}`                                     |
+| `requireLogin`                             | —                          | `true`                                   |
+| `sessionTtlSeconds`                        | —                          | 8 h                                      |
+
+With no issuer and no client id configured, the module is not mounted: every caller is
+`anonymous`, nothing is gated, and behaviour is byte-for-byte unchanged (zero-config). A manifest
+that **declares** OIDC (`mode: "oidc"` or an oidc provider) but lacks the issuer or client id fails
+at `start()` — fail closed rather than silently serve an app its author meant to protect. Secrets
+are never logged or echoed (`inspect()` reports only `sessionSecret: "configured" | "ephemeral"`).
+
+### Credentials
+
+1. **Bearer** — `Authorization: Bearer <jwt>` is verified against the issuer's JWKS (from OpenID
+   discovery): signature (RS/PS/ES 256–512, EdDSA; never `none` or `HS*`), `iss`, `aud`, `exp`,
+   `nbf`, 60 s skew. The JWKS is cached (10 min) and an unknown `kid` triggers one refetch,
+   rate-limited (30 s) — key rotation without an issuer round-trip per request. An **invalid**
+   bearer is a 401, never a silent fallback to anonymous. This covers machine callers (CLI,
+   workers, MCP via client-credentials) and requests through the console proxy, which forwards
+   `Authorization`/`Cookie` unchanged.
+2. **Browser session** — authorization code + PKCE (S256) with `state` and `nonce`:
+   `GET /app/auth/login` → issuer → `GET /app/auth/callback` (code exchange, ID-token verification)
+   → a session cookie `urban_session`: HMAC-SHA256-signed, `HttpOnly; Secure; SameSite=Lax;
+   Path=/`, holding a bounded claim subset and a CSRF token. `POST /app/auth/logout` clears it and
+   returns the issuer's `end_session_endpoint`; `GET /app/auth/me` returns the caller.
+   **CSRF**: a cookie-authenticated request with a state-changing method must echo the readable
+   `urban_csrf` cookie in the `x-urban-csrf` header (double submit) — else 403. Bearer requests are
+   exempt (a browser never attaches them ambiently).
+
+All redirects are path-relative to the app mount root so they survive the console proxy prefix
+(`/console/app-view/<name>/…`) the app never sees; cookies are `Path=/` for the same reason.
+`returnTo` accepts only app-absolute paths (no scheme, no `//host`, no CR/LF).
+
+### `caller` in handler context
+
+```ts
+interface Caller {
+  kind: "user" | "client" | "anonymous";
+  username?: string; clientId?: string; login?: string; subject?: string;
+  groups: string[]; roles: string[]; claims: Record<string, unknown>;
+}
+```
+
+A token carrying the username claim is a `user`; one without it (client credentials) is a
+`client` (`client_id` / `azp` / `sub`). `roles` are derived from `groups` via `groupRoles`.
+Operation delegates get `input.caller`, action handlers get `input.caller`, and MCP tool calls —
+which are reconstructed into the operation's HTTP request with the MCP connection's headers
+forwarded — resolve the same caller through the same dispatcher. **An app never reads identity
+from the body again.**
+
+### Gating
+
+* Every surface route (pages, actions, docs, MCP, `/app/agent`) is behind the gate when
+  `requireLogin` is on: 401 (Camunda-shaped `application/problem+json`, `title: "UNAUTHORIZED"`)
+  for data requests, a 302 to login for HTML navigations. The page runtime wraps `fetch` to send
+  the CSRF header and to navigate to login on a 401, and shows the signed-in user with a sign-out
+  button.
+* The OpenAPI dispatcher gates **per operation**: an op guarded by its own ADR 0059 scheme (a hook
+  secret a machine presents) needs no login; `x-urban-required-role: <role> | [roles]` requires
+  any of the roles (or groups) — 401 when anonymous, 403 (`title: "FORBIDDEN"`) when lacking.
+  With auth disabled the role gate is not enforced (zero-config allows everything).
+* Never gated: `/healthz`, `/app/auth/*`, and trigger routes (they carry their own hook secrets).
+  The pages root catch-all declines rather than denies so it cannot shadow them.
+
+## Consequences
+
+* Apps get a verified identity with one manifest block and a client registration at the issuer.
+* Session cookies are signed, not encrypted: they hold only non-secret claims. Without
+  `URBAN_SESSION_SECRET` sessions end on restart and do not work across replicas.
+* `HttpResponse` gained `cookies?: string[]` (one `Set-Cookie` per entry) — a header map cannot
+  carry repeated headers; both host adapters emit it.
+* Out of scope: local username/password (`mode: "local"`), refresh tokens (sessions are bounded
+  by `sessionTtlSeconds`; the user logs in again), and enforcing ADR 0028 `rules.surfaces/actions`
+  (the role model here is the substrate for that).

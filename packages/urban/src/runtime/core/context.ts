@@ -1,6 +1,7 @@
 import type { AppManifest } from "./manifest.ts";
 import type { EngineClient, HostContext } from "./host.ts";
 import type { EngineSdkClient } from "../engine/sdk.ts";
+import type { AuthService } from "./modules/auth.ts";
 
 /** Everything a runtime module needs. Passed to each module's mount function. */
 export interface RuntimeContext {
@@ -9,6 +10,9 @@ export interface RuntimeContext {
   engine: EngineClient;
   /** App root directory (paths in the manifest are relative to this). */
   root: string;
+  /** The OIDC relying party (ADR 0069), present only when an issuer is configured. Absent ⇒ auth
+   *  disabled: every caller is anonymous and nothing is gated. */
+  auth?: AuthService;
 }
 
 /** A mounted module returns a disposer so the runtime can tear it down cleanly. */

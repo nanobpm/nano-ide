@@ -185,7 +185,7 @@ export function readOidcConfig(manifest: AppManifest, env: (name: string) => str
     clientSecret,
     audience: strList(e(AUTH_ENV.audience)) ?? strList(p.audience) ?? [clientId],
     scopes: strList(e(AUTH_ENV.scopes)) ?? strList(p.scopes) ?? DEFAULT_SCOPES,
-    redirectUri: e(AUTH_ENV.redirectUri) ?? str(p.redirectUri),
+    redirectUri: checkedRedirectUri(e(AUTH_ENV.redirectUri) ?? str(p.redirectUri)),
     claims: {
       username,
       groups: str(claimsRaw.groups) ?? DEFAULT_CLAIMS.groups,
@@ -198,6 +198,21 @@ export function readOidcConfig(manifest: AppManifest, env: (name: string) => str
     sessionTtlSeconds: ttl,
     ...(cookiePath ? { cookiePath } : {}),
   };
+}
+
+/** A configured callback URL must be an absolute http(s) URL with no credentials or fragment. */
+function checkedRedirectUri(v: string | undefined): string | undefined {
+  if (v === undefined) return undefined;
+  let u: URL | undefined;
+  try {
+    u = new URL(v);
+  } catch {
+    u = undefined;
+  }
+  if (!u || (u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password || u.hash || v.includes("#") || !/^https?:\/\/[^/\\]/i.test(v)) {
+    throw new Error(`invalid OIDC redirect URI ${JSON.stringify(v)} (${AUTH_ENV.redirectUri} / security.providers[].redirectUri): must be an absolute http(s) URL without credentials or a fragment`);
+  }
+  return v;
 }
 
 // ————————————————————————————————————————————————————————————————— encoding
@@ -264,6 +279,19 @@ const ALGS: Record<string, AlgSpec> = {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** Default deadline for every issuer round-trip (discovery, JWKS, token exchange). */
+export const DEFAULT_ISSUER_FETCH_TIMEOUT_MS = 10_000;
+
+/** Wrap `fetchFn` so every call carries an abort deadline: a hung issuer must fail the request
+ *  (401/502) instead of holding it open forever. A caller-supplied `signal` is combined with it. */
+export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchLike {
+  return (input, init = {}) => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
+    return fetchFn(input, { ...init, signal });
+  };
+}
+
 interface Discovery {
   authorization_endpoint: string;
   token_endpoint: string;
@@ -284,6 +312,8 @@ export interface OidcClientOptions {
   jwksMaxAgeMs?: number;
   /** Allowed clock skew in seconds for `exp`/`nbf`/`iat` (default 60). */
   clockSkewSec?: number;
+  /** Deadline in ms for each issuer fetch (default {@link DEFAULT_ISSUER_FETCH_TIMEOUT_MS}). */
+  fetchTimeoutMs?: number;
 }
 
 /** The issuer-facing half of the relying party: discovery + a rotating JWKS cache + JWT checks. */
@@ -305,7 +335,7 @@ export class OidcClient {
   constructor(opts: OidcClientOptions) {
     this.issuer = opts.issuer.replace(/\/+$/, "");
     this.audience = opts.audience;
-    this.fetchFn = opts.fetch ?? ((input, init) => fetch(input, init));
+    this.fetchFn = withFetchDeadline(opts.fetch ?? ((input, init) => fetch(input, init)), opts.fetchTimeoutMs ?? DEFAULT_ISSUER_FETCH_TIMEOUT_MS);
     this.now = opts.now ?? Date.now;
     this.cooldownMs = opts.jwksRefreshCooldownMs ?? 30_000;
     this.maxAgeMs = opts.jwksMaxAgeMs ?? 10 * 60_000;
@@ -359,13 +389,11 @@ export class OidcClient {
     return this.jwksInflight;
   }
 
-  private static pick(keys: Record<string, unknown>[], kid: string | undefined, kty: string): Record<string, unknown> | undefined {
-    const usable = keys.filter((k) => k.kty === kty && (k.use === undefined || k.use === "sig"));
-    if (kid !== undefined) return usable.find((k) => k.kid === kid);
-    return usable.length === 1 ? usable[0] : undefined;
+  private static pick(keys: Record<string, unknown>[], kid: string, kty: string): Record<string, unknown> | undefined {
+    return keys.find((k) => k.kid === kid && k.kty === kty && (k.use === undefined || k.use === "sig"));
   }
 
-  private async keyFor(kid: string | undefined, kty: string): Promise<Record<string, unknown>> {
+  private async keyFor(kid: string, kty: string): Promise<Record<string, unknown>> {
     const jwks = this.jwks;
     const fresh = jwks !== undefined && this.now() - jwks.fetchedAt < this.maxAgeMs;
     // The cooldown runs from the last fetch ATTEMPT (success or failure), so neither a stream of junk
@@ -400,7 +428,9 @@ export class OidcClient {
     const alg = typeof header.alg === "string" ? header.alg : "";
     const spec = Object.hasOwn(ALGS, alg) ? ALGS[alg] : undefined;
     if (!spec) throw new AuthError(`unsupported JWT alg "${alg}"`);
-    const kid = typeof header.kid === "string" ? header.kid : undefined;
+    // Fail closed on a missing kid: never select a key implicitly (the issuer always names it).
+    const kid = typeof header.kid === "string" && header.kid.length > 0 ? header.kid : undefined;
+    if (kid === undefined) throw new AuthError("JWT has no kid");
     const jwk = await this.keyFor(kid, spec.kty);
     if (typeof jwk.alg === "string" && jwk.alg !== alg) throw new AuthError("JWT alg does not match the key");
     let key: CryptoKey;
@@ -544,7 +574,7 @@ export function relativeToRoot(reqPath: string, target: string): string {
 /** Accept only app-absolute paths (`/…`, re-based onto the mount root on redirect) as a post-login
  *  destination — never a scheme, a protocol-relative `//host`, or a header-splitting value. */
 export function safeReturnTo(v: string | null | undefined): string | undefined {
-  if (!v || !v.startsWith("/") || v.startsWith("//") || v.includes("\\") || /[\r\n]/.test(v)) return undefined;
+  if (!v || !v.startsWith("/") || v.startsWith("//") || v.includes("\\") || /[\x00-\x1f\x7f]/.test(v)) return undefined;
   // A `.`/`..` segment (raw or percent-encoded) would climb out of the app's proxy mount once the
   // path is re-based relative to the callback (`/../Other/` → another app). Only the path part
   // matters; the query/fragment are not resolved as segments.
@@ -622,16 +652,20 @@ export interface CreateAuthOptions {
   now?: () => number;
   log?: (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
   jwksRefreshCooldownMs?: number;
+  /** Deadline in ms for each issuer fetch (default {@link DEFAULT_ISSUER_FETCH_TIMEOUT_MS}). */
+  fetchTimeoutMs?: number;
 }
 
 export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): AuthService {
   const now = opts.now ?? Date.now;
-  const fetchFn: FetchLike = opts.fetch ?? ((input, init) => fetch(input, init));
+  const rawFetch: FetchLike = opts.fetch ?? ((input, init) => fetch(input, init));
+  const fetchFn = withFetchDeadline(rawFetch, opts.fetchTimeoutMs ?? DEFAULT_ISSUER_FETCH_TIMEOUT_MS);
   const log = opts.log ?? (() => {});
   const oidc = new OidcClient({
     issuer: config.issuer,
     audience: config.audience,
-    fetch: fetchFn,
+    fetch: rawFetch, // OidcClient applies the same deadline itself
+    fetchTimeoutMs: opts.fetchTimeoutMs,
     now,
     jwksRefreshCooldownMs: opts.jwksRefreshCooldownMs,
   });
@@ -726,12 +760,23 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     return { ok: true, caller: r.caller };
   };
 
-  /** The callback URL: configured, else derived from the (forwarded) request origin + prefix. */
-  const redirectUriFor = (req: HttpRequest): string => {
+  /** The callback URL: configured, else derived from the (forwarded) request origin + prefix;
+   *  `undefined` when a forwarded/Host header is malformed: the callback URL is derived from
+   *  request headers, so each part is validated (scheme, a bare host[:port], an absolute path
+   *  prefix) rather than concatenated — a hostile value must not shape the URL. */
+  const redirectUriFor = (req: HttpRequest): string | undefined => {
     if (config.redirectUri) return config.redirectUri;
-    const proto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || "http";
+    const proto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() || "http";
     const host = req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || req.headers.get("host") || "localhost";
-    const prefix = (req.headers.get("x-forwarded-prefix") ?? "").replace(/\/+$/, "");
+    const rawPrefix = req.headers.get("x-forwarded-prefix")?.split(",")[0]?.trim() ?? "";
+    if (proto !== "http" && proto !== "https") return undefined;
+    if (!/^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/.test(host)) return undefined;
+    let prefix = "";
+    if (rawPrefix !== "") {
+      const p = safeCookiePath(rawPrefix);
+      if (p === undefined || p.startsWith("//")) return undefined;
+      prefix = p === "/" ? "" : p;
+    }
     return `${proto}://${host}${prefix}${AUTH_BASE}/callback`;
   };
 
@@ -752,6 +797,7 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     const verifier = b64url(randomBytes(32));
     const challenge = b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(verifier))));
     const redirectUri = redirectUriFor(req);
+    if (redirectUri === undefined) return problem(400, "malformed Host / X-Forwarded-* header", req.path);
     const returnTo = safeReturnTo(req.query.get("returnTo"));
     const tx = await signValue(config.sessionSecret, {
       state,
@@ -794,7 +840,7 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
       const form = new URLSearchParams({
         grant_type: "authorization_code",
         code,
-        redirect_uri: typeof tx.redirectUri === "string" ? tx.redirectUri : redirectUriFor(req),
+        redirect_uri: typeof tx.redirectUri === "string" ? tx.redirectUri : (redirectUriFor(req) ?? ""),
         client_id: config.clientId,
         code_verifier: tx.verifier,
       });

@@ -295,10 +295,16 @@ test("OIDC e2e: cookies are scoped to the app's proxy mount (X-Forwarded-Prefix)
     const cookie = `${SESSION_COOKIE}=${jar[SESSION_COOKIE]}; ${CSRF_COOKIE}=${jar[CSRF_COOKIE]}`;
     const out = await fetch(`${base}/app/auth/logout`, { method: "POST", headers: { ...prefix, cookie, [CSRF_HEADER]: jar[CSRF_COOKIE] } });
     for (const line of out.headers.getSetCookie()) assert.ok(line.includes("Path=/console/app-view/Workforce;"), line);
-    // A hostile prefix (attribute injection) falls back to Path=/.
+    // A hostile prefix (attribute injection) is refused outright: it would shape both the cookie
+    // and the derived callback URL, so login fails closed and sets no cookie.
     const evil = await fetch(`${base}/app/auth/login`, { redirect: "manual", headers: { "x-forwarded-prefix": "/x; Domain=evil.example" } });
-    assert.ok(evil.headers.getSetCookie()[0].includes("Path=/;"));
-    assert.ok(!evil.headers.getSetCookie()[0].includes("evil.example"));
+    assert.equal(evil.status, 400);
+    assert.deepEqual(evil.headers.getSetCookie(), []);
+    // On logout (no callback URL involved) it still falls back to Path=/, never injected.
+    const evilOut = await fetch(`${base}/app/auth/logout`, { method: "POST", headers: { "x-forwarded-prefix": "/x; Domain=evil.example" } });
+    for (const line of evilOut.headers.getSetCookie()) {
+      assert.ok(line.includes("Path=/;") && !line.includes("evil.example"), line);
+    }
   } finally {
     await app.stop();
     await iss.close();
@@ -318,6 +324,73 @@ test("OIDC e2e: an identity too large for a session cookie fails loudly, never t
     assert.equal(cb.status, 400);
     assert.match((await cb.json()).detail, /too large/);
     assert.ok(!cb.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`)));
+  } finally {
+    await app.stop();
+    await iss.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/** Parse an MCP Streamable-HTTP response (JSON, or a single SSE `data:` event). */
+async function mcpBody(res: Response): Promise<Record<string, unknown>> {
+  const text = await res.text();
+  const data = text.trimStart().startsWith("{") ? text : (text.split("\n").find((l) => l.startsWith("data:")) ?? "data:{}").slice(5);
+  return JSON.parse(data);
+}
+
+test("OIDC e2e: MCP refuses a missing/invalid token and sees the SAME caller as the REST path", async () => {
+  const iss = await startMockIssuer({ clientId: CLIENT });
+  const { app, dir, base } = await makeApp(oidcSecurity(iss)).catch(async (e) => {
+    await iss.close();
+    throw e;
+  });
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const good = await signJwt(iss.signer, { iss: iss.url, aud: CLIENT, sub: "s", exp: now + 60, preferred_username: "ada", groups: ["acme:ops"] });
+    const mcp = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}/app/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+        body: JSON.stringify(body),
+      });
+    const init = { jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } };
+
+    // No credential, a bad one, the bare scheme, or a forged session cookie: refused before MCP runs.
+    const expired = await signJwt(iss.signer, { iss: iss.url, aud: CLIENT, sub: "s", exp: now - 3600 });
+    const wrongAud = await signJwt(iss.signer, { iss: iss.url, aud: "other", sub: "s", exp: now + 60 });
+    for (const [name, h] of [
+      ["none", {}],
+      ["garbage", { authorization: "Bearer not-a-jwt" }],
+      ["bare scheme", { authorization: "Bearer" }],
+      ["expired", { authorization: `Bearer ${expired}` }],
+      ["wrong aud", { authorization: `Bearer ${wrongAud}` }],
+      ["forged session", { cookie: `${SESSION_COOKIE}=eyJ4IjoxfQ.AAAA` }],
+    ] as const) {
+      const res = await mcp(init, h);
+      assert.equal(res.status, 401, name);
+      assert.equal(res.headers.get("mcp-session-id"), null, `${name}: no MCP session minted`);
+    }
+
+    // A valid token: the tool call's operation sees exactly the caller the REST route sees.
+    const auth = { authorization: `Bearer ${good}` };
+    const ini = await mcp(init, auth);
+    assert.equal(ini.status, 200, await ini.clone().text());
+    const sid = ini.headers.get("mcp-session-id") ?? "";
+    assert.ok(sid);
+    const session = { ...auth, "mcp-session-id": sid, "mcp-protocol-version": "2025-06-18" };
+    await mcp({ jsonrpc: "2.0", method: "notifications/initialized" }, session);
+    const call = await mcpBody(await mcp({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } }, session));
+    const result = call.result;
+    assert.ok(result && typeof result === "object" && "content" in result && Array.isArray(result.content), JSON.stringify(call));
+    const viaMcp = JSON.parse(result.content[0].text);
+    const viaRest = await (await fetch(`${base}/app/api/whoami`, { headers: auth })).json();
+    assert.deepEqual(viaMcp, viaRest);
+    assert.deepEqual(viaMcp, { kind: "user", username: "ada", clientId: null, roles: ["operator"] });
+
+    // The session id alone is not a credential: dropping the token mid-session is refused.
+    const { authorization: _drop, ...noAuth } = session;
+    const hijack = await mcp({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "whoami", arguments: {} } }, noAuth);
+    assert.equal(hijack.status, 401);
   } finally {
     await app.stop();
     await iss.close();

@@ -345,3 +345,224 @@ test("CSRF client: one shared snippet, inlined in every built-in HTML client", (
   assert.ok(CSRF_FETCH_JS.includes(CSRF_HEADER));
   assert.ok(AUTH_SHELL_JS.startsWith(CSRF_FETCH_JS), "the pages shell reuses the shared CSRF client");
 });
+
+// ——— hardening coverage (PR review: every authentication path fails closed)
+
+/** An issuer stand-in whose discovery/JWKS responses are scripted per test. */
+function scriptedIssuer(jwks: () => Promise<Response> | Response, discovery?: () => Promise<Response> | Response) {
+  const issuer = "https://issuer.example";
+  const calls = { discovery: 0, jwks: 0 };
+  const fetchFn = async (url: string, init?: RequestInit): Promise<Response> => {
+    if (url.endsWith("/.well-known/openid-configuration")) {
+      calls.discovery++;
+      if (discovery) return discovery();
+      return Response.json({ issuer, authorization_endpoint: `${issuer}/a`, token_endpoint: `${issuer}/t`, jwks_uri: `${issuer}/jwks` });
+    }
+    calls.jwks++;
+    void init;
+    return jwks();
+  };
+  return { issuer, calls, fetchFn };
+}
+
+/** A fetch that never answers unless its abort signal fires (a hung issuer). */
+const hangingFetch = (_url: string, init?: RequestInit): Promise<Response> =>
+  new Promise((_resolve, reject) => {
+    const signal = init?.signal;
+    if (!signal) return; // never settles — the test's own timeout would catch a missing deadline
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+
+test("JWT: exp/nbf honour exactly the configured clock skew, no more", async () => {
+  await withIssuer(async (iss) => {
+    const nowMs = 2_000_000_000_000;
+    const nowSec = nowMs / 1000;
+    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT], now: () => nowMs, clockSkewSec: 60 });
+    const ok = async (over: Record<string, unknown>) => c.verify(await signJwt(iss.signer, claims(iss, over)));
+    await ok({ exp: nowSec - 60 }); // expired, but inside the skew
+    await assert.rejects(ok({ exp: nowSec - 61 }), /expired/);
+    await ok({ exp: nowSec + 300, nbf: nowSec + 60 }); // not yet valid, but inside the skew
+    await assert.rejects(ok({ exp: nowSec + 300, nbf: nowSec + 61 }), /not yet valid/);
+    await assert.rejects(ok({ exp: String(nowSec + 300) }), /exp/, "a non-numeric exp is not an exp");
+  });
+});
+
+test("JWT: an unexpected alg, a missing kid, or a kid absent after one refetch is rejected", async () => {
+  await withIssuer(async (iss) => {
+    let now = Date.now();
+    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT], now: () => now, jwksRefreshCooldownMs: 1000 });
+    // The key is published as RS256: a token claiming another RSA alg must not verify with it.
+    await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss), { alg: "PS256" })), /alg does not match/);
+    for (const alg of ["none", "HS256", "HS512", "", "rs256", "RSA-OAEP"]) {
+      await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss), { alg })), /unsupported/, alg);
+    }
+    await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss), { alg: undefined })), /unsupported/, "no alg");
+    // A missing kid is refused even with a single published key (no implicit key selection).
+    await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss), { kid: undefined })), /kid/);
+    await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss), { kid: 7 })), /kid/, "non-string kid");
+    const fetchesBefore = iss.jwksFetches;
+    now += 1500;
+    await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss), { kid: "ghost" })), /signing key/);
+    assert.equal(iss.jwksFetches - fetchesBefore, 1, "exactly one refetch for an unknown kid");
+    await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss), { kid: "ghost" })), /signing key/);
+    assert.equal(iss.jwksFetches - fetchesBefore, 1, "and no more inside the cooldown");
+  });
+});
+
+test("JWT: a token signed by a key the issuer never published (same kid) fails the signature check", async () => {
+  await withIssuer(async (iss) => {
+    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    const good = await signJwt(iss.signer, claims(iss));
+    const [h, p] = good.split(".");
+    const tamperedPayload = Buffer.from(JSON.stringify(claims(iss, { preferred_username: "root" }))).toString("base64url");
+    await assert.rejects(c.verify(`${h}.${tamperedPayload}.${good.split(".")[2]}`), /signature/);
+    await assert.rejects(c.verify(`${h}.${p}.`), /signature/, "an empty signature");
+    await assert.rejects(c.verify(`${h}.${p}.!!`), /malformed/, "a non-base64url signature");
+  });
+});
+
+test("issuer failures (5xx, malformed JSON, timeout) never verify a token", async () => {
+  const key = await makeRsaKey("k1");
+  const cases: [string, ReturnType<typeof scriptedIssuer>][] = [
+    ["JWKS 5xx", scriptedIssuer(() => new Response("down", { status: 503 }))],
+    ["JWKS malformed JSON", scriptedIssuer(() => new Response("{not json", { status: 200 }))],
+    ["JWKS not a key set", scriptedIssuer(() => Response.json({ keys: "nope" }))],
+    ["discovery 5xx", scriptedIssuer(() => Response.json({ keys: [key.jwk] }), () => new Response("down", { status: 500 }))],
+    ["discovery malformed JSON", scriptedIssuer(() => Response.json({ keys: [key.jwk] }), () => new Response("<html>", { status: 200 }))],
+    ["discovery wrong issuer", scriptedIssuer(() => Response.json({ keys: [key.jwk] }), () => Response.json({ issuer: "https://evil.example", authorization_endpoint: "a", token_endpoint: "t", jwks_uri: "https://issuer.example/jwks" }))],
+  ];
+  for (const [name, s] of cases) {
+    const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn });
+    const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+    await assert.rejects(c.verify(token), Error, name);
+  }
+});
+
+test("issuer timeout: a hung discovery/JWKS fetch is aborted at the deadline, never hangs the request", async () => {
+  const key = await makeRsaKey("k1");
+  const issuer = "https://issuer.example";
+  const c = new OidcClient({ issuer, audience: [CLIENT], fetch: hangingFetch, fetchTimeoutMs: 50 });
+  const token = await signJwt(key, { iss: issuer, aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+  const started = Date.now();
+  await assert.rejects(c.verify(token));
+  assert.ok(Date.now() - started < 5000, "aborted at the deadline");
+});
+
+test("caller: an unreachable/broken issuer makes a bearer request 401 — never anonymous — and refetch is rate-limited", async () => {
+  const key = await makeRsaKey("k1");
+  for (const [name, s] of [
+    ["5xx", scriptedIssuer(() => new Response("down", { status: 502 }))],
+    ["malformed", scriptedIssuer(() => new Response("][", { status: 200 }))],
+    ["discovery down", scriptedIssuer(() => Response.json({ keys: [key.jwk] }), () => new Response("x", { status: 503 }))],
+  ] as const) {
+    let now = 1_000_000;
+    const auth = createAuth(config(s.issuer, { requireLogin: false }), { fetch: s.fetchFn, now: () => now, jwksRefreshCooldownMs: 1000 });
+    const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(now / 1000) + 60, preferred_username: "ada" });
+    const total = () => s.calls.jwks + s.calls.discovery;
+    let afterFirst = 0;
+    for (let i = 0; i < 5; i++) {
+      const d = await auth.authorize(req("GET", "/x", { authorization: `Bearer ${token}` }));
+      assert.equal(d.ok, false, name);
+      if (!d.ok) assert.equal(d.response.status, 401, name);
+      if (i === 0) afterFirst = total();
+    }
+    assert.ok(afterFirst > 0, `${name}: the issuer was tried`);
+    assert.equal(total(), afterFirst, `${name}: no further issuer attempt inside the cooldown`);
+    now += 1500;
+    const d = await auth.authorize(req("GET", "/x", { authorization: `Bearer ${token}` }));
+    assert.equal(d.ok ? 200 : d.response.status, 401, name);
+    assert.ok(total() > afterFirst && total() <= 2 * afterFirst, `${name}: retried once after the cooldown`);
+  }
+});
+
+test("caller: a hung issuer makes a bearer request 401 at the fetch deadline", async () => {
+  const key = await makeRsaKey("k1");
+  const issuer = "https://issuer.example";
+  const auth = createAuth(config(issuer, { requireLogin: false }), { fetch: hangingFetch, fetchTimeoutMs: 50 });
+  const token = await signJwt(key, { iss: issuer, aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+  const d = await auth.authorize(req("GET", "/x", { authorization: `Bearer ${token}` }));
+  assert.equal(d.ok ? 200 : d.response.status, 401);
+});
+
+test("login: a hung issuer yields 502 at the fetch deadline, never a hang", async () => {
+  const auth = createAuth(config("https://issuer.example"), { fetch: hangingFetch, fetchTimeoutMs: 50 });
+  const login = auth.routes().find((r) => r.path.endsWith("/login"));
+  assert.ok(login);
+  const res = await login.handler(req("GET", "/app/auth/login", { host: "app.example" }));
+  assert.equal(res?.status, 502);
+});
+
+test("returnTo: control characters (browsers strip tab/CR/LF → //host) and encoded slashes stay safe", () => {
+  for (const bad of ["/\t/evil.example", "/\n/evil.example", "/\x00x", "/a\x7fb", "/\\/evil"]) {
+    assert.equal(safeReturnTo(bad), undefined, JSON.stringify(bad));
+  }
+  // Percent-encoded slashes are NOT decoded by the browser in a path: `/%2F%2Fevil` stays same-origin.
+  const enc = safeReturnTo("/%2F%2Fevil.example");
+  assert.ok(enc === undefined || relativeToRoot("/app/auth/callback", enc).startsWith("../../"));
+  // Whatever is accepted is re-based as a RELATIVE path — it can never name another origin.
+  for (const ok of ["/", "/app/pages/x?y=//evil", "/a#//evil"]) {
+    const v = safeReturnTo(ok);
+    assert.ok(v !== undefined, ok);
+    const loc = relativeToRoot("/app/auth/callback", v);
+    assert.equal(new URL(loc, "https://app.example/app/auth/callback").origin, "https://app.example", ok);
+  }
+});
+
+test("login: a hostile returnTo is dropped from the login transaction (redirects back to the root)", async () => {
+  await withIssuer(async (iss) => {
+    const auth = createAuth(config(iss.url));
+    const login = auth.routes().find((r) => r.path.endsWith("/login"));
+    assert.ok(login);
+    for (const bad of ["//evil.example", "https://evil.example/", "/\\evil.example", "/%2e%2e/Other", "/\t/evil.example"]) {
+      const res = await login.handler(req("GET", "/app/auth/login", { host: "app.example" }, `returnTo=${encodeURIComponent(bad)}`));
+      assert.equal(res?.status, 302, bad);
+      const tx = (res?.cookies ?? []).find((c) => c.startsWith("urban_oidc_tx="));
+      assert.ok(tx, bad);
+      const payload = JSON.parse(Buffer.from(tx.split("=")[1].split(";")[0].split(".")[0], "base64url").toString());
+      assert.ok(payload.returnTo === undefined || payload.returnTo === "/", `${bad} → ${payload.returnTo}`);
+    }
+  });
+});
+
+test("redirectUri: a derived callback URL never takes a hostile host, scheme or prefix", async () => {
+  await withIssuer(async (iss) => {
+    const auth = createAuth(config(iss.url));
+    const login = auth.routes().find((r) => r.path.endsWith("/login"));
+    assert.ok(login);
+    const redirectOf = async (headers: Record<string, string>) => {
+      const res = await login.handler(req("GET", "/app/auth/login", headers));
+      if (res?.status !== 302) return { status: res?.status };
+      const loc = new URL(String(res.headers?.location));
+      return { status: 302, redirect: loc.searchParams.get("redirect_uri") ?? "" };
+    };
+    const good = await redirectOf({ host: "app.example", "x-forwarded-proto": "https", "x-forwarded-prefix": "/console/app-view/A" });
+    assert.equal(good.redirect, "https://app.example/console/app-view/A/app/auth/callback");
+    const hostile: Record<string, string>[] = [
+      { host: "app.example", "x-forwarded-proto": "javascript" },
+      { host: "evil.example/path?x=" },
+      { host: "app.example", "x-forwarded-host": "evil.example@app.example" },
+      { host: "app.example", "x-forwarded-host": "a b" },
+      { host: "app.example", "x-forwarded-prefix": "//evil.example" },
+      { host: "app.example", "x-forwarded-prefix": "/../../evil" },
+      { host: "app.example", "x-forwarded-prefix": "https://evil.example" },
+      { host: "app.example", "x-forwarded-prefix": "/a\\b" },
+    ];
+    for (const h of hostile) {
+      const r = await redirectOf(h);
+      assert.equal(r.status, 400, `${JSON.stringify(h)} → ${JSON.stringify(r)}`);
+    }
+  });
+});
+
+test("config: a configured redirectUri must be an absolute http(s) URL without credentials or fragment", () => {
+  const m = (redirectUri: string) => ({ schemaVersion: 1, id: "a", name: "a", security: { mode: "oidc", providers: [{ type: "oidc", issuer: "https://i", clientId: "c", redirectUri }] } });
+  const env = () => undefined;
+  const read = (u: string) => {
+    const manifest: AppManifest = JSON.parse(JSON.stringify(m(u)));
+    return readOidcConfig(manifest, env);
+  };
+  assert.equal(read("https://app.example/app/auth/callback")?.redirectUri, "https://app.example/app/auth/callback");
+  for (const bad of ["/app/auth/callback", "//evil.example/cb", "javascript:alert(1)", "https://u:p@app.example/cb", "https://app.example/cb#x", "ftp://app.example/cb"]) {
+    assert.throws(() => read(bad), /redirect/i, bad);
+  }
+});

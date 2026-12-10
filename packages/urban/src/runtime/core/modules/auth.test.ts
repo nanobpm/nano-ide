@@ -620,3 +620,63 @@ test("config: a configured redirectUri must be an absolute http(s) URL without c
     assert.throws(() => read(bad), /redirect/i, bad);
   }
 });
+
+// ——— round-2 review: transport security, stale JWKS on failed refresh, 401 challenge, sub
+
+test("issuer transport: a non-https issuer, discovered endpoint, or redirect hop is refused (loopback http allowed)", async () => {
+  assert.throws(() => new OidcClient({ issuer: "http://issuer.example", audience: [CLIENT] }), /https/);
+  assert.throws(() => new OidcClient({ issuer: "issuer.example", audience: [CLIENT] }), /absolute/);
+  for (const ok of ["https://i.example", "http://localhost:8080", "http://127.0.0.1:1", "http://[::1]:9"]) {
+    new OidcClient({ issuer: ok, audience: [CLIENT] });
+  }
+  const key = await makeRsaKey("k1");
+  const token = await signJwt(key, { iss: "https://issuer.example", aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+  for (const field of ["authorization_endpoint", "token_endpoint", "jwks_uri", "end_session_endpoint"]) {
+    const doc: Record<string, string> = {
+      issuer: "https://issuer.example",
+      authorization_endpoint: "https://issuer.example/a",
+      token_endpoint: "https://issuer.example/t",
+      jwks_uri: "https://issuer.example/jwks",
+      [field]: "http://issuer.example/x",
+    };
+    const s = scriptedIssuer(() => Response.json({ keys: [key.jwk] }), () => Response.json(doc));
+    const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn });
+    await assert.rejects(c.discover(), /https/, field);
+  }
+  // A redirect hop to plain http is refused BEFORE it is requested; a https hop is followed.
+  const requested: string[] = [];
+  const redirecting = async (url: string, init?: RequestInit): Promise<Response> => {
+    requested.push(`${init?.method ?? "GET"} ${url}`);
+    if (url === "https://i.example/to-http") return new Response(null, { status: 307, headers: { location: "http://i.example/t" } });
+    if (url === "https://i.example/to-https") return new Response(null, { status: 302, headers: { location: "/final" } });
+    return Response.json({ ok: true });
+  };
+  const f = withFetchDeadline(redirecting, 1000);
+  await assert.rejects(f("https://i.example/to-http", { method: "POST", body: "secret" }), /https/);
+  assert.ok(!requested.some((r) => r.includes("http://i.example")), "the insecure hop was never requested");
+  const ok = await f("https://i.example/to-https", { method: "POST", body: "x" });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(requested.slice(-1), ["GET https://i.example/final"]);
+  const loop = (url: string) => Promise.resolve(new Response(null, { status: 302, headers: { location: url } }));
+  await assert.rejects(withFetchDeadline(loop, 1000)("https://i.example/loop"), /too many/);
+});
+
+test("JWKS: a failed refresh after cache expiry keeps verifying with the last good key set", async () => {
+  const key = await makeRsaKey("k1");
+  let down = false;
+  const s = scriptedIssuer(() => (down ? new Response("down", { status: 503 }) : Response.json({ keys: [key.jwk] })));
+  let now = Date.now();
+  const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksRefreshCooldownMs: 100 });
+  const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(now / 1000) + 600 });
+  await c.verify(token);
+  down = true;
+  now += 5000; // cache expired AND cooldown elapsed: the refresh is attempted and fails
+  await c.verify(token);
+  assert.equal(s.calls.jwks, 2, "the refresh was attempted");
+});
+
+test("every 401 carries a Bearer WWW-Authenticate challenge; other statuses do not", async () => {
+  const { problem } = await import("./auth.ts");
+  assert.match(problem(401, "x", "/").headers?.["www-authenticate"] ?? "", /^Bearer /);
+  for (const st of [400, 403, 502] as const) assert.equal(problem(st, "x", "/").headers?.["www-authenticate"], undefined);
+});

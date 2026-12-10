@@ -279,6 +279,9 @@ const ALGS: Record<string, AlgSpec> = {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** Max redirect hops followed for one issuer fetch. */
+const MAX_ISSUER_REDIRECTS = 5;
+
 /** Default deadline for every issuer round-trip (discovery, JWKS, token exchange). */
 export const DEFAULT_ISSUER_FETCH_TIMEOUT_MS = 10_000;
 
@@ -303,7 +306,20 @@ export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchL
     });
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
     try {
-      const res = await Promise.race([fetchFn(input, { ...init, signal }), deadline]);
+      // Follow redirects by hand so EVERY hop is checked before anything (a token-exchange body,
+      // credentials) is sent to it: a hop to plain http (non-loopback) is refused, never followed.
+      let url = input;
+      let res = await Promise.race([fetchFn(url, { ...init, signal, redirect: "manual" }), deadline]);
+      for (let hops = 0; [301, 302, 303, 307, 308].includes(res.status); hops++) {
+        const location = res.headers.get("location");
+        if (!location) break;
+        if (hops >= MAX_ISSUER_REDIRECTS) throw new Error("OIDC issuer redirected too many times");
+        url = assertSecureIssuerUrl(new URL(location, url).href, "redirect target");
+        // 303 (and 301/302 on POST, per the Fetch standard) become a body-less GET.
+        const toGet = res.status === 303 || ((res.status === 301 || res.status === 302) && (init.method ?? "GET").toUpperCase() === "POST");
+        const next: RequestInit = toGet ? { ...init, method: "GET", body: undefined } : init;
+        res = await Promise.race([fetchFn(url, { ...next, signal, redirect: "manual" }), deadline]);
+      }
       const body = await Promise.race([res.arrayBuffer(), deadline]);
       const nullBody = res.status === 204 || res.status === 205 || res.status === 304;
       return new Response(nullBody ? null : body, { status: res.status, statusText: res.statusText, headers: res.headers });
@@ -313,6 +329,28 @@ export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchL
       deadline.catch(() => {});
     }
   };
+}
+
+/** True for a loopback host (local development is the only place plain HTTP is tolerated). */
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
+}
+
+/**
+ * Fail closed on an issuer URL that would carry credentials or signing keys in the clear: it must
+ * be absolute `https:`, or `http:` to a loopback host (local development). Applied to the issuer,
+ * every discovered endpoint, and (via {@link withFetchDeadline}) the final URL after redirects.
+ */
+export function assertSecureIssuerUrl(raw: string, what: string): string {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`OIDC ${what} is not an absolute URL`);
+  }
+  if (u.protocol === "https:" || (u.protocol === "http:" && isLoopbackHost(u.hostname))) return raw;
+  throw new Error(`OIDC ${what} must use https (plain http is allowed only for loopback hosts)`);
 }
 
 interface Discovery {
@@ -356,7 +394,7 @@ export class OidcClient {
   private jwksAttemptAt: number | undefined;
 
   constructor(opts: OidcClientOptions) {
-    this.issuer = opts.issuer.replace(/\/+$/, "");
+    this.issuer = assertSecureIssuerUrl(opts.issuer, "issuer").replace(/\/+$/, "");
     this.audience = opts.audience;
     this.fetchFn = withFetchDeadline(opts.fetch ?? ((input, init) => fetch(input, init)), opts.fetchTimeoutMs ?? DEFAULT_ISSUER_FETCH_TIMEOUT_MS);
     this.now = opts.now ?? Date.now;
@@ -380,11 +418,12 @@ export class OidcClient {
         if (str(d.issuer) !== undefined && str(d.issuer)?.replace(/\/+$/, "") !== this.issuer) {
           throw new Error("OIDC discovery issuer does not match the configured issuer");
         }
+        const endSession = str(d.end_session_endpoint);
         return {
-          authorization_endpoint: authz,
-          token_endpoint: token,
-          jwks_uri: jwks,
-          end_session_endpoint: str(d.end_session_endpoint),
+          authorization_endpoint: assertSecureIssuerUrl(authz, "authorization_endpoint"),
+          token_endpoint: assertSecureIssuerUrl(token, "token_endpoint"),
+          jwks_uri: assertSecureIssuerUrl(jwks, "jwks_uri"),
+          end_session_endpoint: endSession === undefined ? undefined : assertSecureIssuerUrl(endSession, "end_session_endpoint"),
         };
       })().catch((e) => {
         this.discovery = undefined;
@@ -425,8 +464,15 @@ export class OidcClient {
       this.jwksInflight !== undefined || this.jwksAttemptAt === undefined || this.now() - this.jwksAttemptAt >= this.cooldownMs;
     let keys: Record<string, unknown>[];
     if (fresh) keys = jwks.keys;
-    else if (mayFetch()) keys = await this.fetchJwks();
-    else if (jwks) keys = jwks.keys; // stale, but a refresh just failed: keep serving the last good set
+    else if (mayFetch()) {
+      try {
+        keys = await this.fetchJwks();
+      } catch (e) {
+        // A failed refresh of an expired cache keeps serving the last good set (same as the cooldown).
+        if (!jwks) throw e;
+        keys = jwks.keys;
+      }
+    } else if (jwks) keys = jwks.keys; // stale, but a refresh just failed: keep serving the last good set
     else throw new Error("JWKS unavailable (a recent fetch failed; retrying after the cooldown)");
     let key = OidcClient.pick(keys, kid, kty);
     // Rotation: an unknown kid triggers ONE refetch, rate-limited as above.
@@ -598,7 +644,8 @@ export function problem(status: 401 | 403 | 400 | 502, detail: string, instance:
   const title = { 400: "INVALID_ARGUMENT", 401: "UNAUTHORIZED", 403: "FORBIDDEN", 502: "BAD_GATEWAY" }[status];
   return {
     status,
-    headers: { "content-type": "application/problem+json" },
+    // RFC 9110 §15.5.2: every 401 carries a challenge naming the scheme (RFC 6750 Bearer).
+    headers: status === 401 ? { "content-type": "application/problem+json", "www-authenticate": 'Bearer realm="urban"' } : { "content-type": "application/problem+json" },
     body: JSON.stringify({ type: "about:blank", title, status, detail, instance }),
   };
 }
@@ -895,6 +942,8 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
         return problem(401, "the identity provider rejected the login", req.path);
       }
       claims = await oidc.verify(idToken, { audience: [config.clientId], nonce: tx.nonce });
+      // OIDC Core §2: an ID token MUST carry a non-empty string subject.
+      if (typeof claims.sub !== "string" || claims.sub.trim() === "") throw new AuthError("ID token has no subject");
     } catch (e) {
       if (e instanceof AuthError) return problem(401, `invalid ID token: ${e.message}`, req.path);
       log("error", "OIDC callback failed", { error: String(e) });

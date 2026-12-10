@@ -397,3 +397,24 @@ test("OIDC e2e: MCP refuses a missing/invalid token and sees the SAME caller as 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("OIDC e2e: an ID token with a missing, empty, or non-string sub gets no session", async () => {
+  const iss = await startMockIssuer({ clientId: CLIENT, clientSecret: SECRET });
+  const { app, dir, base } = await makeApp(oidcSecurity(iss)).catch(async (e) => {
+    await iss.close();
+    throw e;
+  });
+  try {
+    for (const sub of [undefined, "", "  ", 42, null]) {
+      iss.userClaims = { preferred_username: "ada", sub };
+      const { cb } = await signIn(base, iss);
+      assert.equal(cb.status, 401, String(sub));
+      assert.match(cb.headers.get("www-authenticate") ?? "", /^Bearer /);
+      assert.ok(!cb.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`)), String(sub));
+    }
+  } finally {
+    await app.stop();
+    await iss.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

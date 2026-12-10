@@ -2,6 +2,7 @@
 // (surface paths, chat agent) must not be able to inject markup/script.
 
 import { test } from "node:test";
+import { CSRF_FETCH_JS } from "./auth.ts";
 import assert from "node:assert/strict";
 import { mountSurfaces } from "./surfaces.ts";
 import type { EngineClient, HostContext, HttpResponse } from "../host.ts";
@@ -186,6 +187,8 @@ test("inbox page renders the client-side form fetch + renderer", async () => {
   assert.ok(rendered.includes("function renderForm"), "page has a form renderer");
   assert.ok(rendered.includes("function buildField"), "page builds fields from the schema");
   assert.ok(rendered.includes("/api/complete"), "page posts completion");
+  // Task completion is a cookie-authenticated POST: it must carry the shared CSRF client (ADR 0069).
+  assert.ok(rendered.includes(CSRF_FETCH_JS), "inbox inlines the shared CSRF client");
   // Drift guard: the client script is a stringified <script> body, so it is invisible to
   // the type checker. UserTaskSummary carries `formKey`/`externalFormReference` but no
   // `formId`, so the client must never branch on a task-supplied `formId` (that phantom

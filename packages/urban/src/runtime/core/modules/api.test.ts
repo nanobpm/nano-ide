@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { CSRF_FETCH_JS } from "./auth.ts";
 import { createLogger } from "../logger.ts";
 import assert from "node:assert/strict";
 import type { AppApi, RuntimeContext } from "../context.ts";
@@ -786,6 +787,9 @@ test("serves the Swagger UI page at {base}-docs by default", async () => {
   assert.match(body, /"\/app\/api"/); //     operations base handed to the client derivation
   assert.match(body, /"api-docs\/openapi\.json"/); // document-relative fallback
   assert.doesNotMatch(body, /url: "\/app\/api-docs\/openapi\.json"/);
+  // "Try it out" mutations echo the CSRF token through the ONE shared client (ADR 0069).
+  assert.ok(body.includes(CSRF_FETCH_JS), "Swagger UI inlines the shared CSRF client");
+  assert.match(body, /requestInterceptor = csrfInterceptor/);
 });
 
 test("the rendered docs page runs its derivation end-to-end and targets the app through the proxy", async () => {

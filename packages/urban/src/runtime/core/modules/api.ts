@@ -15,7 +15,7 @@
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { errorMessage } from "../guards.ts";
 import type { HttpRequest, HttpResponse } from "../host.ts";
-import { ANONYMOUS_CALLER, type Caller } from "./auth.ts";
+import { ANONYMOUS_CALLER, CSRF_FETCH_JS, CSRF_HEADER, type Caller } from "./auth.ts";
 import { MODULE_EXTENSION_CANDIDATES } from "../module-path.ts";
 import { html, json, normalizeRoutePath, type Route } from "../router.ts";
 import { resolveAppPath } from "./datasource.ts";
@@ -132,12 +132,20 @@ function swaggerUiPage(title: string, specUrl: string, docsBase: string, apiBase
 </head>
 <body>
 <div id="swagger-ui"></div>
+<script>${CSRF_FETCH_JS}</script>
 <script src="${bundle}" crossorigin="anonymous"></script>
 <script>
 (function () {
   var derive = ${deriveSwaggerUrls.toString()};
   var urls = derive(window.location.href, ${JSON.stringify(docsBase)}, ${JSON.stringify(apiBase)}, ${JSON.stringify(specUrl)});
-  function boot(opts) { window.ui = SwaggerUIBundle(opts); }
+  // "Try it out" mutations must echo the CSRF token like every other built-in client (ADR 0069).
+  function csrfInterceptor(req) {
+    var t = window.__urbanCsrf && window.__urbanCsrf();
+    var m = String(req.method || "GET").toUpperCase();
+    if (t && m !== "GET" && m !== "HEAD" && m !== "OPTIONS") { req.headers = req.headers || {}; req.headers[${JSON.stringify(CSRF_HEADER)}] = t; }
+    return req;
+  }
+  function boot(opts) { opts.requestInterceptor = csrfInterceptor; window.ui = SwaggerUIBundle(opts); }
   fetch(urls.specUrl)
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (spec) {
@@ -579,7 +587,10 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
     let caller: Caller = ANONYMOUS_CALLER;
     if (ctx.auth) {
       const decision = await ctx.auth.authorize(req, {
-        requireLogin: op.security.length > 0 ? false : undefined,
+        // Only when EVERY alternative actually demands a credential: an anonymous alternative
+        // (`security: [{}]`, or `[{}, {apiKey: []}]`) passes evaluateSecurity with nothing
+        // presented, so it must not also switch off the login requirement.
+        requireLogin: op.security.length > 0 && op.security.every((r) => Object.keys(r).length > 0) ? false : undefined,
         requiredRoles: op.requiredRoles,
       });
       if (!decision.ok) return decision.response;

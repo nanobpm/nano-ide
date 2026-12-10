@@ -85,6 +85,10 @@ export interface OidcConfig {
   /** True when `sessionSecret` was generated (sessions do not survive a restart). */
   sessionSecretEphemeral: boolean;
   sessionTtlSeconds: number;
+  /** Cookie `Path` (the app's public mount path, e.g. `/console/app-view/Workforce`). When unset it
+   *  is derived per request from `X-Forwarded-Prefix`, else `/`. Scoping it per app stops apps behind
+   *  one host from overwriting (or receiving) each other's session/CSRF/login cookies. */
+  cookiePath?: string;
 }
 
 /** The environment keys the auth module reads. Single source for the README/ADR table and tests. */
@@ -96,6 +100,7 @@ export const AUTH_ENV = {
   scopes: "URBAN_OIDC_SCOPES",
   redirectUri: "URBAN_OIDC_REDIRECT_URI",
   sessionSecret: "URBAN_SESSION_SECRET",
+  cookiePath: "URBAN_SESSION_COOKIE_PATH",
 } as const;
 
 const DEFAULT_CLAIMS: OidcClaimNames = {
@@ -169,6 +174,11 @@ export function readOidcConfig(manifest: AppManifest, env: (name: string) => str
   const sessionSecretRaw = e(AUTH_ENV.sessionSecret);
   const ttl = typeof p.sessionTtlSeconds === "number" && p.sessionTtlSeconds > 0 ? p.sessionTtlSeconds : DEFAULT_SESSION_TTL;
   const username = str(claimsRaw.username) ?? DEFAULT_CLAIMS.username;
+  const cookiePathRaw = e(AUTH_ENV.cookiePath) ?? str(p.cookiePath);
+  const cookiePath = cookiePathRaw === undefined ? undefined : safeCookiePath(cookiePathRaw);
+  if (cookiePathRaw !== undefined && cookiePath === undefined) {
+    throw new Error(`invalid session cookie path ${JSON.stringify(cookiePathRaw)} (${AUTH_ENV.cookiePath} / security.providers[].cookiePath): must be an absolute URL path`);
+  }
   return {
     issuer: issuer.replace(/\/+$/, ""),
     clientId,
@@ -186,6 +196,7 @@ export function readOidcConfig(manifest: AppManifest, env: (name: string) => str
     sessionSecret: sessionSecretRaw ?? b64url(randomBytes(32)),
     sessionSecretEphemeral: sessionSecretRaw === undefined,
     sessionTtlSeconds: ttl,
+    ...(cookiePath ? { cookiePath } : {}),
   };
 }
 
@@ -287,6 +298,9 @@ export class OidcClient {
   private discovery: Promise<Discovery> | undefined;
   private jwks: { keys: Record<string, unknown>[]; fetchedAt: number } | undefined;
   private jwksInflight: Promise<Record<string, unknown>[]> | undefined;
+  /** When the last JWKS fetch was STARTED (success or failure) — the refetch cooldown's clock, so a
+   *  failing issuer is not retried on every unknown-kid request. */
+  private jwksAttemptAt: number | undefined;
 
   constructor(opts: OidcClientOptions) {
     this.issuer = opts.issuer.replace(/\/+$/, "");
@@ -329,6 +343,7 @@ export class OidcClient {
 
   private async fetchJwks(): Promise<Record<string, unknown>[]> {
     if (!this.jwksInflight) {
+      this.jwksAttemptAt = this.now();
       this.jwksInflight = (async () => {
         const { jwks_uri } = await this.discover();
         const res = await this.fetchFn(jwks_uri);
@@ -351,12 +366,20 @@ export class OidcClient {
   }
 
   private async keyFor(kid: string | undefined, kty: string): Promise<Record<string, unknown>> {
-    const fresh = this.jwks && this.now() - this.jwks.fetchedAt < this.maxAgeMs;
-    let keys = fresh && this.jwks ? this.jwks.keys : await this.fetchJwks();
+    const jwks = this.jwks;
+    const fresh = jwks !== undefined && this.now() - jwks.fetchedAt < this.maxAgeMs;
+    // The cooldown runs from the last fetch ATTEMPT (success or failure), so neither a stream of junk
+    // kids nor a failing issuer turns every request into an issuer round-trip.
+    const mayFetch = () =>
+      this.jwksInflight !== undefined || this.jwksAttemptAt === undefined || this.now() - this.jwksAttemptAt >= this.cooldownMs;
+    let keys: Record<string, unknown>[];
+    if (fresh) keys = jwks.keys;
+    else if (mayFetch()) keys = await this.fetchJwks();
+    else if (jwks) keys = jwks.keys; // stale, but a refresh just failed: keep serving the last good set
+    else throw new Error("JWKS unavailable (a recent fetch failed; retrying after the cooldown)");
     let key = OidcClient.pick(keys, kid, kty);
-    // Rotation: an unknown kid triggers ONE refetch, rate-limited so a stream of junk kids can't
-    // turn every request into an issuer round-trip.
-    if (!key && this.jwks && this.now() - this.jwks.fetchedAt >= this.cooldownMs) {
+    // Rotation: an unknown kid triggers ONE refetch, rate-limited as above.
+    if (!key && mayFetch()) {
       keys = await this.fetchJwks();
       key = OidcClient.pick(keys, kid, kty);
     }
@@ -473,12 +496,25 @@ export const CSRF_HEADER = "x-urban-csrf";
 const TX_COOKIE = "urban_oidc_tx";
 export const AUTH_BASE = "/app/auth";
 
-// Every cookie is Path=/ : under the console proxy the browser path carries a prefix
-// (`/console/app-view/<name>/…`) the app never sees, so a narrower path would never match.
-function cookie(name: string, value: string, opts: { maxAge: number; httpOnly?: boolean }): string {
+/** Browsers drop a cookie whose `name=value` exceeds ~4096 bytes; refuse to emit one that large. */
+export const MAX_COOKIE_BYTES = 4000;
+
+/** An absolute URL path safe to use as a cookie `Path` (no `;`, controls, or dot segments), with
+ *  trailing slashes trimmed (`/` stays `/`). `undefined` when unusable. */
+export function safeCookiePath(v: string): string | undefined {
+  if (!v.startsWith("/") || !/^[A-Za-z0-9._~!$&'()*+,=:@%/-]*$/.test(v)) return undefined;
+  if (v.split("/").some((seg) => isDotSegment(seg))) return undefined;
+  const trimmed = v.replace(/\/+$/, "");
+  return trimmed === "" ? "/" : trimmed;
+}
+
+// Cookies are scoped to the app's PUBLIC mount path: under the console proxy the browser path
+// carries a prefix (`/console/app-view/<name>/…`) the app never sees, so the path comes from config
+// or the proxy's `X-Forwarded-Prefix`, falling back to `/` for a directly served app.
+function cookie(name: string, value: string, opts: { maxAge: number; path: string; httpOnly?: boolean }): string {
   return [
     `${name}=${value}`,
-    "Path=/",
+    `Path=${opts.path}`,
     `Max-Age=${opts.maxAge}`,
     "SameSite=Lax",
     "Secure",
@@ -509,8 +545,43 @@ export function relativeToRoot(reqPath: string, target: string): string {
  *  destination — never a scheme, a protocol-relative `//host`, or a header-splitting value. */
 export function safeReturnTo(v: string | null | undefined): string | undefined {
   if (!v || !v.startsWith("/") || v.startsWith("//") || v.includes("\\") || /[\r\n]/.test(v)) return undefined;
+  // A `.`/`..` segment (raw or percent-encoded) would climb out of the app's proxy mount once the
+  // path is re-based relative to the callback (`/../Other/` → another app). Only the path part
+  // matters; the query/fragment are not resolved as segments.
+  const path = v.split(/[?#]/, 1)[0];
+  if (path.split("/").some((seg) => isDotSegment(seg))) return undefined;
   return v;
 }
+
+/** True for a `.` or `..` path segment, including any percent-encoded spelling (`%2e`, `.%2E`, …). */
+function isDotSegment(seg: string): boolean {
+  return /^(?:\.|%2e){1,2}$/i.test(seg);
+}
+
+/**
+ * The ONE browser-side CSRF client (double-submit, ADR 0069), inlined into every built-in HTML
+ * client (pages shell, task inbox, Swagger UI) so none can drift from the server check above. It
+ * wraps `fetch` so same-origin state-changing requests echo the readable `urban_csrf` cookie in the
+ * `x-urban-csrf` header, and exposes the token reader as `window.__urbanCsrf`. A no-op when the
+ * cookie is absent (auth disabled / bearer callers), so it is safe to inline unconditionally.
+ */
+export const CSRF_FETCH_JS = `(function () {
+  if (window.__urbanCsrf) return;
+  var csrf = function () { var m = document.cookie.match(/(?:^|;\\s*)${CSRF_COOKIE}=([^;]*)/); return m ? decodeURIComponent(m[1]) : null; };
+  window.__urbanCsrf = csrf;
+  var orig = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    init = init || {};
+    var req = typeof input === "string" || input instanceof URL ? null : input;
+    var url = new URL(req ? req.url : String(input), document.baseURI);
+    var method = String(init.method || (req && req.method) || "GET").toUpperCase();
+    if (url.origin === location.origin && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      var t = csrf();
+      if (t) { var h = new Headers(init.headers || (req && req.headers) || undefined); h.set("${CSRF_HEADER}", t); init.headers = h; }
+    }
+    return orig(input, init);
+  };
+})();`;
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -591,8 +662,11 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
 
   const resolveInner = async (req: HttpRequest): Promise<Resolution> => {
     const authz = req.headers.get("authorization");
-    if (authz !== null && /^bearer\s/i.test(authz)) {
-      const token = authz.replace(/^bearer\s+/i, "").trim();
+    // The scheme alone (`Bearer`, `Bearer `) is still a presented — and invalid — credential: it
+    // must 401, never fall through to the session/anonymous caller.
+    if (authz !== null && /^bearer(?:\s|$)/i.test(authz.trim())) {
+      const token = authz.trim().replace(/^bearer\s*/i, "");
+      if (token.length === 0) return { caller: ANONYMOUS_CALLER, via: "none", error: "empty bearer token" };
       try {
         return { caller: callerFromClaims(await oidc.verify(token)), via: "bearer" };
       } catch (e) {
@@ -661,6 +735,10 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     return `${proto}://${host}${prefix}${AUTH_BASE}/callback`;
   };
 
+  /** The cookie `Path` for this request: configured, else the proxy's forwarded prefix, else `/`. */
+  const cookiePathFor = (req: HttpRequest): string =>
+    config.cookiePath ?? safeCookiePath(req.headers.get("x-forwarded-prefix")?.split(",")[0]?.trim() || "/") ?? "/";
+
   const login = async (req: HttpRequest): Promise<HttpResponse> => {
     let d: Discovery;
     try {
@@ -698,7 +776,7 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
         location: url.toString(),
         "cache-control": "no-store",
       },
-      cookies: [cookie(TX_COOKIE, tx, { maxAge: 600 })],
+      cookies: [cookie(TX_COOKIE, tx, { maxAge: 600, path: cookiePathFor(req) })],
     };
   };
 
@@ -745,6 +823,14 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     const ttl = config.sessionTtlSeconds;
     const csrf = b64url(randomBytes(18));
     const session = await signValue(config.sessionSecret, { claims: kept, csrf, exp: Math.floor(now() / 1000) + ttl });
+    const path = cookiePathFor(req);
+    const sessionCookie = cookie(SESSION_COOKIE, session, { maxAge: ttl, path });
+    if (sessionCookie.split(";", 1)[0].length > MAX_COOKIE_BYTES) {
+      // The browser would silently drop it and loop back to login. Fail loudly instead — never
+      // truncate the groups claim (that would silently change authorization).
+      log("error", "session too large for a cookie (groups claim?)", { bytes: sessionCookie.length });
+      return problem(400, "the signed-in identity is too large for a session cookie (too many groups); use a bearer token or narrow the groups claim at the issuer", req.path);
+    }
     const caller = callerFromClaims(kept);
     log("info", "user signed in", { username: caller.username, groups: caller.groups.length });
     return {
@@ -756,9 +842,9 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
         "cache-control": "no-store",
       },
       cookies: [
-        cookie(SESSION_COOKIE, session, { maxAge: ttl }),
-        cookie(CSRF_COOKIE, csrf, { maxAge: ttl, httpOnly: false }),
-        cookie(TX_COOKIE, "", { maxAge: 0 }),
+        sessionCookie,
+        cookie(CSRF_COOKIE, csrf, { maxAge: ttl, path, httpOnly: false }),
+        cookie(TX_COOKIE, "", { maxAge: 0, path }),
       ],
     };
   };
@@ -779,7 +865,10 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
         "content-type": "application/json",
         "cache-control": "no-store",
       },
-      cookies: [cookie(SESSION_COOKIE, "", { maxAge: 0 }), cookie(CSRF_COOKIE, "", { maxAge: 0, httpOnly: false })],
+      cookies: [
+        cookie(SESSION_COOKIE, "", { maxAge: 0, path: cookiePathFor(req) }),
+        cookie(CSRF_COOKIE, "", { maxAge: 0, path: cookiePathFor(req), httpOnly: false }),
+      ],
       body: JSON.stringify({ redirect }),
     };
   };

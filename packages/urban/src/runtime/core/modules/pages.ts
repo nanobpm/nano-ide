@@ -31,6 +31,7 @@ import type { EngineClient, HttpResponse } from "../host.ts";
 import { html, json, type Route } from "../router.ts";
 import { cancelInstanceReconciling, type CancelInstanceResult } from "./cancel.ts";
 import { apiDocsPath } from "./api.ts";
+import { CSRF_FETCH_JS } from "./auth.ts";
 import { FORMJS_JS } from "./formjs.gen.ts";
 import { completeUserTaskResponse, resolveFormResponse, taskVariablesResponse } from "./forms.ts";
 import { quoteIdent } from "./gateway.ts";
@@ -753,20 +754,14 @@ export function mountPages(ctx: RuntimeContext, app: AppApi): PagesHandle {
  * `x-urban-csrf` and a 401 navigates to `./app/auth/login`, and renders the signed-in user (via
  * `textContent`, never HTML) with a sign-out button in the nav.
  */
-export const AUTH_SHELL_JS = `(function () {
+export const AUTH_SHELL_JS = `${CSRF_FETCH_JS}
+(function () {
   var base = document.baseURI;
-  var csrf = function () { var m = document.cookie.match(/(?:^|;\\s*)urban_csrf=([^;]*)/); return m ? decodeURIComponent(m[1]) : null; };
+  var csrf = window.__urbanCsrf;
   var orig = window.fetch.bind(window);
   window.fetch = function (input, init) {
-    init = init || {};
     var req = typeof input === "string" || input instanceof URL ? null : input;
-    var url = new URL(req ? req.url : String(input), base);
-    var same = url.origin === location.origin;
-    var method = String(init.method || (req && req.method) || "GET").toUpperCase();
-    if (same && method !== "GET" && method !== "HEAD") {
-      var t = csrf();
-      if (t) { var h = new Headers(init.headers || (req && req.headers) || undefined); h.set("x-urban-csrf", t); init.headers = h; }
-    }
+    var same = new URL(req ? req.url : String(input), base).origin === location.origin;
     return orig(input, init).then(function (r) {
       if (same && r.status === 401) location.href = new URL("./app/auth/login", base).href;
       return r;

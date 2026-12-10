@@ -52,6 +52,8 @@ const spec = {
   info: { title: "t", version: "1" },
   paths: {
     "/whoami": { get: { operationId: "whoami", responses: { "200": { description: "ok" } } } },
+    // An anonymous security alternative must not switch off requireLogin (it enforces nothing).
+    "/openalt": { get: { operationId: "openalt", security: [{}], responses: { "200": { description: "ok" } } } },
     "/answer": {
       post: {
         operationId: "answer",
@@ -70,6 +72,7 @@ async function makeApp(security: Record<string, unknown> | undefined): Promise<{
   const echo = `export default ({ caller }) => ({ body: { kind: caller.kind, username: caller.username ?? null, clientId: caller.clientId ?? null, roles: caller.roles } });\n`;
   await writeFile(join(dir, "operations", "whoami.ts"), echo);
   await writeFile(join(dir, "operations", "answer.ts"), echo);
+  await writeFile(join(dir, "operations", "openalt.ts"), echo);
   await mkdir(join(dir, "actions"));
   await writeFile(join(dir, "actions", "who.ts"), echo);
   await writeFile(join(dir, "pages", "home.page.json"), JSON.stringify({ title: "Home", nodes: [] }));
@@ -202,6 +205,8 @@ test("OIDC e2e: bearer callers — user, client, role gate 401/403, bad token 40
     const now = Math.floor(Date.now() / 1000);
     const tok = (c: Record<string, unknown>) => signJwt(iss.signer, { iss: iss.url, aud: CLIENT, sub: "s", exp: now + 60, ...c });
     const bearer = async (t: string) => ({ authorization: `Bearer ${t}` });
+    const opsToken = await tok({ preferred_username: "ada", groups: ["acme:ops"] });
+    const ops0 = () => ({ authorization: `Bearer ${opsToken}` });
 
     // Action handlers get the same verified caller.
     const act = await fetch(`${base}/app/actions/who`, { method: "POST", headers: await bearer(await tok({ preferred_username: "eve" })) });
@@ -213,6 +218,13 @@ test("OIDC e2e: bearer callers — user, client, role gate 401/403, bad token 40
     const dev = await bearer(await tok({ preferred_username: "bob", groups: ["acme:dev"] }));
     assert.equal((await fetch(`${base}/app/api/answer`, { method: "POST", headers: dev })).status, 403);
     assert.equal((await fetch(`${base}/app/api/answer`, { method: "POST" })).status, 401);
+    // `security: [{}]` is an anonymous alternative, not a hook credential: login still required.
+    assert.equal((await fetch(`${base}/app/api/openalt`)).status, 401);
+    assert.equal((await fetch(`${base}/app/api/openalt`, { headers: ops0() })).status, 200);
+    // The bare scheme is a presented-but-invalid credential: 401, never anonymous.
+    for (const h of ["Bearer", "Bearer   ", "bearer"]) {
+      assert.equal((await fetch(`${base}/app/api/whoami`, { headers: { authorization: h } })).status, 401, h);
+    }
     const ops = await bearer(await tok({ preferred_username: "ada", groups: ["acme:ops"] }));
     const ok = await fetch(`${base}/app/api/answer`, { method: "POST", headers: ops });
     assert.equal(ok.status, 200);
@@ -250,6 +262,65 @@ test("disabled mode (no issuer): behaviour unchanged — anonymous caller, nothi
     assert.equal(app.inspect().auth, undefined);
   } finally {
     await app.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/** Drive login → callback for `claims`, optionally behind a proxy prefix; returns the callback. */
+async function signIn(base: string, iss: MockIssuer, headers: Record<string, string> = {}): Promise<{ login: Response; cb: Response }> {
+  const login = await fetch(`${base}/app/auth/login?returnTo=%2F`, { redirect: "manual", headers });
+  const authorizeUrl = login.headers.get("location") ?? "";
+  const state = new URL(authorizeUrl).searchParams.get("state") ?? "";
+  const tx = Object.entries(cookieJar(login)).map(([k, v]) => `${k}=${v}`).join("; ");
+  const code = iss.approve(authorizeUrl);
+  const cb = await fetch(`${base}/app/auth/callback?code=${code}&state=${state}`, { headers: { ...headers, cookie: tx }, redirect: "manual" });
+  return { login, cb };
+}
+
+test("OIDC e2e: cookies are scoped to the app's proxy mount (X-Forwarded-Prefix)", async () => {
+  const iss = await startMockIssuer({ clientId: CLIENT, clientSecret: SECRET });
+  const { app, dir, base } = await makeApp(oidcSecurity(iss)).catch(async (e) => {
+    await iss.close();
+    throw e;
+  });
+  try {
+    iss.userClaims = { preferred_username: "ada", groups: ["acme:ops"] };
+    const prefix = { "x-forwarded-prefix": "/console/app-view/Workforce" };
+    const { login, cb } = await signIn(base, iss, prefix);
+    assert.equal(cb.status, 302, await cb.clone().text());
+    for (const line of [...login.headers.getSetCookie(), ...cb.headers.getSetCookie()]) {
+      assert.ok(line.includes("Path=/console/app-view/Workforce;"), line);
+    }
+    const jar = cookieJar(cb);
+    const cookie = `${SESSION_COOKIE}=${jar[SESSION_COOKIE]}; ${CSRF_COOKIE}=${jar[CSRF_COOKIE]}`;
+    const out = await fetch(`${base}/app/auth/logout`, { method: "POST", headers: { ...prefix, cookie, [CSRF_HEADER]: jar[CSRF_COOKIE] } });
+    for (const line of out.headers.getSetCookie()) assert.ok(line.includes("Path=/console/app-view/Workforce;"), line);
+    // A hostile prefix (attribute injection) falls back to Path=/.
+    const evil = await fetch(`${base}/app/auth/login`, { redirect: "manual", headers: { "x-forwarded-prefix": "/x; Domain=evil.example" } });
+    assert.ok(evil.headers.getSetCookie()[0].includes("Path=/;"));
+    assert.ok(!evil.headers.getSetCookie()[0].includes("evil.example"));
+  } finally {
+    await app.stop();
+    await iss.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("OIDC e2e: an identity too large for a session cookie fails loudly, never truncated", async () => {
+  const iss = await startMockIssuer({ clientId: CLIENT, clientSecret: SECRET });
+  const { app, dir, base } = await makeApp(oidcSecurity(iss)).catch(async (e) => {
+    await iss.close();
+    throw e;
+  });
+  try {
+    iss.userClaims = { preferred_username: "ada", groups: Array.from({ length: 400 }, (_, i) => `acme:team-${i}`) };
+    const { cb } = await signIn(base, iss);
+    assert.equal(cb.status, 400);
+    assert.match((await cb.json()).detail, /too large/);
+    assert.ok(!cb.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`)));
+  } finally {
+    await app.stop();
+    await iss.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -40,6 +40,7 @@ The manifest's existing ADR 0028 `security` block carries it — `mode: "oidc"` 
 | `scopes`                                   | `URBAN_OIDC_SCOPES`        | `openid profile email groups`            |
 | `redirectUri`                              | `URBAN_OIDC_REDIRECT_URI`  | derived from the (forwarded) request     |
 | —                                          | `URBAN_SESSION_SECRET`     | ephemeral random key (warned at boot)    |
+| `cookiePath`                               | `URBAN_SESSION_COOKIE_PATH`| `X-Forwarded-Prefix`, else `/`           |
 | `claims.{username,groups,login}`           | —                          | `preferred_username`, `groups`, username |
 | `groupRoles` (group → role or role list)   | —                          | `{}`                                     |
 | `requireLogin`                             | —                          | `true`                                   |
@@ -63,15 +64,19 @@ are never logged or echoed (`inspect()` reports only `sessionSecret: "configured
 2. **Browser session** — authorization code + PKCE (S256) with `state` and `nonce`:
    `GET /app/auth/login` → issuer → `GET /app/auth/callback` (code exchange, ID-token verification)
    → a session cookie `urban_session`: HMAC-SHA256-signed, `HttpOnly; Secure; SameSite=Lax;
-   Path=/`, holding a bounded claim subset and a CSRF token. `POST /app/auth/logout` clears it and
+   Path=<mount>`, holding a bounded claim subset (a session that would exceed ~4 KB fails the
+   login with an explicit 400 rather than being truncated) and a CSRF token. `POST /app/auth/logout` clears it and
    returns the issuer's `end_session_endpoint`; `GET /app/auth/me` returns the caller.
    **CSRF**: a cookie-authenticated request with a state-changing method must echo the readable
    `urban_csrf` cookie in the `x-urban-csrf` header (double submit) — else 403. Bearer requests are
    exempt (a browser never attaches them ambiently).
 
 All redirects are path-relative to the app mount root so they survive the console proxy prefix
-(`/console/app-view/<name>/…`) the app never sees; cookies are `Path=/` for the same reason.
-`returnTo` accepts only app-absolute paths (no scheme, no `//host`, no CR/LF).
+(`/console/app-view/<name>/…`) the app never sees. Cookies are scoped to the app's public mount (`cookiePath`, else the proxy's
+`X-Forwarded-Prefix`, else `/`) so apps behind one host never share or overwrite each other's
+session, CSRF or login-transaction cookies. `returnTo` accepts only app-absolute paths (no scheme,
+no `//host`, no CR/LF, no raw or percent-encoded `.`/`..` segment). Every built-in browser client
+(pages shell, task inbox, Swagger UI) inlines the one shared CSRF fetch client.
 
 ### `caller` in handler context
 

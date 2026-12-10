@@ -13,10 +13,13 @@ import {
   readOidcConfig,
   relativeToRoot,
   safeReturnTo,
+  safeCookiePath,
+  CSRF_FETCH_JS,
   signValue,
   verifySignedValue,
   type OidcConfig,
 } from "./auth.ts";
+import { AUTH_SHELL_JS } from "./pages.ts";
 import { makeRsaKey, signJwt, startMockIssuer, type MockIssuer } from "../../oidc-mock-issuer.test-utils.ts";
 
 const CLIENT = "urban-app";
@@ -275,7 +278,70 @@ test("redirect helpers: relative-to-root and returnTo hardening", () => {
   assert.equal(relativeToRoot("/app/auth/callback", "/"), "../../");
   assert.equal(relativeToRoot("/app/auth/callback", "/app/pages/x"), "../../app/pages/x");
   assert.equal(safeReturnTo("/app/x"), "/app/x");
-  for (const bad of ["//evil.example", "https://evil.example", "/\\evil", "x", "/a\r\nSet-Cookie: x"]) {
+  assert.equal(safeReturnTo("/app/x?q=../y"), "/app/x?q=../y", "dots in the query are not path segments");
+  assert.equal(safeReturnTo("/app/..x/y"), "/app/..x/y");
+  for (const bad of [
+    "//evil.example",
+    "https://evil.example",
+    "/\\evil",
+    "x",
+    "/a\r\nSet-Cookie: x",
+    "/../Other/",
+    "/..",
+    "/a/./b",
+    "/%2e%2e/Other/",
+    "/%2E%2e/Other",
+    "/.%2e/Other",
+    "/%2e/x",
+  ]) {
     assert.equal(safeReturnTo(bad), undefined, bad);
   }
+});
+
+test("JWT: a FAILED JWKS fetch also starts the cooldown (no issuer hammering)", async () => {
+  let now = 1_000_000;
+  let jwksCalls = 0;
+  const issuer = "https://issuer.example";
+  const fetchFn = async (url: string): Promise<Response> => {
+    if (url.endsWith("/.well-known/openid-configuration")) {
+      return Response.json({ issuer, authorization_endpoint: `${issuer}/a`, token_endpoint: `${issuer}/t`, jwks_uri: `${issuer}/jwks` });
+    }
+    jwksCalls++;
+    return new Response("down", { status: 503 });
+  };
+  const c = new OidcClient({ issuer, audience: [CLIENT], fetch: fetchFn, now: () => now, jwksRefreshCooldownMs: 1000 });
+  const key = await makeRsaKey("k1");
+  const token = await signJwt(key, { iss: issuer, aud: CLIENT, exp: Math.floor(now / 1000) + 60 });
+  await assert.rejects(c.verify(token), /JWKS fetch failed/);
+  for (let i = 0; i < 5; i++) await assert.rejects(c.verify(token), /JWKS unavailable/);
+  assert.equal(jwksCalls, 1, "failures inside the cooldown do not refetch");
+  now += 1500;
+  await assert.rejects(c.verify(token), /JWKS fetch failed/);
+  assert.equal(jwksCalls, 2, "retried once after the cooldown");
+});
+
+test("caller: an empty bearer credential is a 401, never anonymous", async () => {
+  await withIssuer(async (iss) => {
+    const auth = createAuth(config(iss.url, { requireLogin: false }));
+    for (const h of ["Bearer", "Bearer ", "bearer   ", " Bearer"]) {
+      const d = await auth.authorize(req("GET", "/x", { authorization: h }));
+      assert.equal(d.ok, false, JSON.stringify(h));
+      if (!d.ok) assert.equal(d.response.status, 401);
+    }
+  });
+});
+
+test("config: cookie path from env/manifest is validated; safeCookiePath rejects injection", () => {
+  const m = { schemaVersion: 1, id: "a", name: "a", security: { mode: "oidc", providers: [{ type: "oidc", issuer: "https://i", clientId: "c", cookiePath: "/console/app-view/A/" }] } };
+  const manifest: AppManifest = JSON.parse(JSON.stringify(m));
+  assert.equal(readOidcConfig(manifest, () => undefined)?.cookiePath, "/console/app-view/A");
+  assert.equal(readOidcConfig(manifest, (k) => (k === AUTH_ENV.cookiePath ? "/B" : undefined))?.cookiePath, "/B");
+  assert.throws(() => readOidcConfig(manifest, (k) => (k === AUTH_ENV.cookiePath ? "/x; Domain=evil" : undefined)), /cookie path/);
+  assert.equal(safeCookiePath("/"), "/");
+  for (const bad of ["x", "/a;b", "/a b", "/../x", "/%2e%2e/x", "/a\r\n"]) assert.equal(safeCookiePath(bad), undefined, bad);
+});
+
+test("CSRF client: one shared snippet, inlined in every built-in HTML client", () => {
+  assert.ok(CSRF_FETCH_JS.includes(CSRF_HEADER));
+  assert.ok(AUTH_SHELL_JS.startsWith(CSRF_FETCH_JS), "the pages shell reuses the shared CSRF client");
 });

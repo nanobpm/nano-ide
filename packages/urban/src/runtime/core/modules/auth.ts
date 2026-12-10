@@ -676,16 +676,22 @@ export const CSRF_FETCH_JS = `(function () {
   if (window.__urbanCsrf) return;
   var csrf = function () { var m = document.cookie.match(/(?:^|;\\s*)${CSRF_COOKIE}=([^;]*)/); return m ? decodeURIComponent(m[1]) : null; };
   window.__urbanCsrf = csrf;
+  // The ONE rule for attaching the token: a non-safe method to the page's own origin. Every client
+  // (this fetch wrapper, Swagger UI's requestInterceptor) asks this helper, so the rule exists once.
+  var csrfFor = function (target, method) {
+    var url;
+    try { url = new URL(String(target), document.baseURI); } catch (e) { return null; }
+    var m = String(method || "GET").toUpperCase();
+    if (url.origin !== location.origin || m === "GET" || m === "HEAD" || m === "OPTIONS") return null;
+    return csrf();
+  };
+  window.__urbanCsrfFor = csrfFor;
   var orig = window.fetch.bind(window);
   window.fetch = function (input, init) {
     init = init || {};
     var req = typeof input === "string" || input instanceof URL ? null : input;
-    var url = new URL(req ? req.url : String(input), document.baseURI);
-    var method = String(init.method || (req && req.method) || "GET").toUpperCase();
-    if (url.origin === location.origin && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
-      var t = csrf();
-      if (t) { var h = new Headers(init.headers || (req && req.headers) || undefined); h.set("${CSRF_HEADER}", t); init.headers = h; }
-    }
+    var t = csrfFor(req ? req.url : input, init.method || (req && req.method));
+    if (t) { var h = new Headers(init.headers || (req && req.headers) || undefined); h.set("${CSRF_HEADER}", t); init.headers = h; }
     return orig(input, init);
   };
 })();`;

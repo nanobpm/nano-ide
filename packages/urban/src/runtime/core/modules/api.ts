@@ -140,9 +140,10 @@ function swaggerUiPage(title: string, specUrl: string, docsBase: string, apiBase
   var urls = derive(window.location.href, ${JSON.stringify(docsBase)}, ${JSON.stringify(apiBase)}, ${JSON.stringify(specUrl)});
   // "Try it out" mutations must echo the CSRF token like every other built-in client (ADR 0069).
   function csrfInterceptor(req) {
-    var t = window.__urbanCsrf && window.__urbanCsrf();
-    var m = String(req.method || "GET").toUpperCase();
-    if (t && m !== "GET" && m !== "HEAD" && m !== "OPTIONS") { req.headers = req.headers || {}; req.headers[${JSON.stringify(CSRF_HEADER)}] = t; }
+    // Same-origin + non-safe-method rule lives once in CSRF_FETCH_JS: a spec whose servers entry
+    // points at another origin must never receive the session CSRF token.
+    var t = window.__urbanCsrfFor && window.__urbanCsrfFor(req.url, req.method);
+    if (t) { req.headers = req.headers || {}; req.headers[${JSON.stringify(CSRF_HEADER)}] = t; }
     return req;
   }
   function boot(opts) { opts.requestInterceptor = csrfInterceptor; window.ui = SwaggerUIBundle(opts); }

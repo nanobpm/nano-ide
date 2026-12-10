@@ -727,3 +727,39 @@ test("every 401 carries a Bearer WWW-Authenticate challenge; other statuses do n
   assert.match(problem(401, "x", "/").headers?.["www-authenticate"] ?? "", /^Bearer /);
   for (const st of [400, 403, 502] as const) assert.equal(problem(st, "x", "/").headers?.["www-authenticate"], undefined);
 });
+
+test("JWT: nonce, aud forms, iss forms and malformed segments each fail closed", async () => {
+  await withIssuer(async (iss) => {
+    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    const v = async (over: Record<string, unknown>, opts?: { nonce?: string; audience?: string[] }) =>
+      c.verify(await signJwt(iss.signer, claims(iss, over)), opts);
+    // nonce: required to match exactly when the caller supplies one.
+    await v({ nonce: "n1" }, { nonce: "n1" });
+    await assert.rejects(v({ nonce: "n2" }, { nonce: "n1" }), /nonce/);
+    await assert.rejects(v({}, { nonce: "n1" }), /nonce/, "absent nonce");
+    // aud: an array is accepted when any member is ours; non-string members never match.
+    await v({ aud: ["other", CLIENT] });
+    await assert.rejects(v({ aud: ["other", 7] }), /audience/);
+    await assert.rejects(v({ aud: undefined }), /audience/, "absent aud");
+    await assert.rejects(v({ aud: { 0: CLIENT } }), /audience/, "object aud");
+    await assert.rejects(v({}, { audience: ["someone-else"] }), /audience/, "per-call audience override");
+    // iss: a trailing slash is tolerated; a non-string or absent iss is not.
+    await v({ iss: `${iss.url}/` });
+    await assert.rejects(v({ iss: undefined }), /issuer/);
+    await assert.rejects(v({ iss: [iss.url] }), /issuer/);
+    // Malformed header / payload segments.
+    const [h, p, s] = (await signJwt(iss.signer, claims(iss))).split(".");
+    const seg = (x: unknown) => Buffer.from(JSON.stringify(x)).toString("base64url");
+    await assert.rejects(c.verify(`${Buffer.from("{").toString("base64url")}.${p}.${s}`), /malformed JSON/);
+    await assert.rejects(c.verify(`${seg([1])}.${p}.${s}`), /not an object/);
+    await assert.rejects(c.verify(`a.b.c.d`), /malformed/);
+  });
+});
+
+test("JWT: a published key that WebCrypto cannot import is rejected, never trusted", async () => {
+  await withIssuer(async (iss) => {
+    iss.keys = [{ ...iss.signer, jwk: { ...iss.signer.jwk, n: undefined } }];
+    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss))), /could not be imported/);
+  });
+});

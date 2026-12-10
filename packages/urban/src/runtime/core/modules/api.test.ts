@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { CSRF_FETCH_JS } from "./auth.ts";
+import { CSRF_COOKIE, CSRF_FETCH_JS, CSRF_HEADER } from "./auth.ts";
 import { createLogger } from "../logger.ts";
 import assert from "node:assert/strict";
 import type { AppApi, RuntimeContext } from "../context.ts";
@@ -1125,4 +1125,38 @@ test("compiled app: controller.js present (no .ts) → still uses the registry",
   const res = await router(req("GET", "/app/api/invoices/7"));
   assert.equal(res.status, 200);
   assert.deepEqual(imported, ["/app/nano-generated/controller"]);
+});
+
+test("Swagger 'Try it out' attaches the CSRF token only to same-origin mutations (shared rule with CSRF_FETCH_JS)", async () => {
+  const { router } = build({ spec: "openapi.json" }, {});
+  const res = await router(req("GET", "/app/api-docs"));
+  const scripts = [...(res.body ?? "").matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  const href = "http://127.0.0.1:3000/app/api-docs";
+  const location = { href, origin: "http://127.0.0.1:3000" };
+  const specFetch = (_u: string): Promise<{ ok: boolean; json: () => Promise<unknown> }> =>
+    Promise.resolve({ ok: false, json: () => Promise.resolve(null) });
+  const win: Record<string, unknown> = { location, fetch: specFetch };
+  const doc = { cookie: `${CSRF_COOKIE}=tok123`, baseURI: href };
+  let interceptor: ((r: { url: string; method: string; headers?: Record<string, string> }) => { headers?: Record<string, string> }) | undefined;
+  const swaggerStub = (opts: { requestInterceptor?: typeof interceptor }): unknown => {
+    interceptor = opts.requestInterceptor;
+    return {};
+  };
+  for (const s of scripts) {
+    new Function("window", "document", "location", "SwaggerUIBundle", "fetch", "Headers", s)(
+      win, doc, location, swaggerStub, specFetch, Headers,
+    );
+  }
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(interceptor, "Swagger UI received a request interceptor");
+  const header = (url: string, method: string): string | undefined => {
+    const out = interceptor?.({ url, method });
+    const h = out?.headers ?? {};
+    return Object.entries(h).find(([k]) => k.toLowerCase() === CSRF_HEADER)?.[1];
+  };
+  assert.equal(header("http://127.0.0.1:3000/app/api/x", "POST"), "tok123", "same-origin mutation gets the token");
+  assert.equal(header("/app/api/x", "DELETE"), "tok123", "relative URL resolves same-origin");
+  assert.equal(header("https://evil.example/app/api/x", "POST"), undefined, "cross-origin servers URL gets no token");
+  assert.equal(header("http://127.0.0.1:3001/x", "PUT"), undefined, "different port is cross-origin");
+  assert.equal(header("http://127.0.0.1:3000/app/api/x", "GET"), undefined, "safe method gets no token");
 });

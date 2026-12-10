@@ -657,6 +657,19 @@ export function safeReturnTo(v: string | null | undefined): string | undefined {
   // matters; the query/fragment are not resolved as segments.
   const path = v.split(/[?#]/, 1)[0];
   if (path.split("/").some((seg) => isDotSegment(seg))) return undefined;
+  // The URL parser trims surrounding whitespace (`/.. ` → `/..`) and segment checks cannot see
+  // every such normalisation, so whitespace is refused outright (encode it as `%20`), and the
+  // destination must provably resolve inside the mount: re-base it from a deep sentinel callback
+  // and fail closed unless it lands under the sentinel mount.
+  if (/\s/.test(v)) return undefined;
+  const mount = "https://returnto.invalid/m/";
+  let resolved: URL;
+  try {
+    resolved = new URL(relativeToRoot("/app/auth/callback", v), `${mount}app/auth/callback`);
+  } catch {
+    return undefined;
+  }
+  if (!resolved.href.startsWith(mount)) return undefined;
   return v;
 }
 

@@ -546,6 +546,20 @@ test("login: a hung issuer yields 502 at the fetch deadline, never a hang", asyn
   assert.equal(res?.status, 502);
 });
 
+test("returnTo: whitespace the URL parser trims cannot smuggle a dot segment out of the mount", () => {
+  const base = "https://h.example/console/app-view/Workforce/app/auth/callback";
+  for (const bad of ["/.. ", "/%2e%2e ", "/a/.. ", " /..", "/.. ?x", "/.. #x", "/..\u00a0", "/. ", "/a b/../.."]) {
+    assert.equal(safeReturnTo(bad), undefined, JSON.stringify(bad));
+  }
+  // Structural guard: whatever IS accepted resolves inside the mount once re-based.
+  for (const ok of ["/", "/app/pages/x", "/app/..x/y", "/app/x?q=../y", "/%20x"]) {
+    const v = safeReturnTo(ok);
+    assert.ok(v !== undefined, ok);
+    const loc = new URL(relativeToRoot("/app/auth/callback", v), base);
+    assert.ok(loc.pathname.startsWith("/console/app-view/Workforce/"), `${ok} → ${loc.pathname}`);
+  }
+});
+
 test("returnTo: control characters (browsers strip tab/CR/LF → //host) and encoded slashes stay safe", () => {
   for (const bad of ["/\t/evil.example", "/\n/evil.example", "/\x00x", "/a\x7fb", "/\\/evil"]) {
     assert.equal(safeReturnTo(bad), undefined, JSON.stringify(bad));

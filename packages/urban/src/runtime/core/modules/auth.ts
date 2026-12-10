@@ -314,10 +314,20 @@ export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchL
         const location = res.headers.get("location");
         if (!location) break;
         if (hops >= MAX_ISSUER_REDIRECTS) throw new Error("OIDC issuer redirected too many times");
-        url = assertSecureIssuerUrl(new URL(location, url).href, "redirect target");
+        const target = assertSecureIssuerUrl(new URL(location, url).href, "redirect target");
+        const crossOrigin = new URL(target).origin !== new URL(url).origin;
+        const method = (init.method ?? "GET").toUpperCase();
+        // A cross-origin hop never carries credentials: a non-GET request (token exchange: code,
+        // PKCE verifier, client auth) is refused outright; a GET is followed without credentials.
+        if (crossOrigin && method !== "GET" && method !== "HEAD") {
+          throw new Error(`OIDC issuer redirected a ${method} request to another origin (${new URL(target).origin}); refused`);
+        }
+        url = target;
         // 303 (and 301/302 on POST, per the Fetch standard) become a body-less GET.
-        const toGet = res.status === 303 || ((res.status === 301 || res.status === 302) && (init.method ?? "GET").toUpperCase() === "POST");
-        const next: RequestInit = toGet ? { ...init, method: "GET", body: undefined } : init;
+        const toGet = res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST");
+        let next: RequestInit = toGet ? { ...init, method: "GET", body: undefined } : init;
+        if (crossOrigin) next = { ...next, headers: withoutCredentials(next.headers) };
+        init = next;
         res = await Promise.race([fetchFn(url, { ...next, signal, redirect: "manual" }), deadline]);
       }
       const body = await Promise.race([res.arrayBuffer(), deadline]);
@@ -329,6 +339,13 @@ export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchL
       deadline.catch(() => {});
     }
   };
+}
+
+/** A copy of `headers` without the credential-bearing ones (dropped on a cross-origin redirect). */
+function withoutCredentials(headers: RequestInit["headers"]): Headers {
+  const h = new Headers(headers);
+  for (const name of ["authorization", "cookie", "proxy-authorization"]) h.delete(name);
+  return h;
 }
 
 /** True for a loopback host (local development is the only place plain HTTP is tolerated). */

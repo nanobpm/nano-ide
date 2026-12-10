@@ -657,6 +657,22 @@ test("issuer transport: a non-https issuer, discovered endpoint, or redirect hop
   const ok = await f("https://i.example/to-https", { method: "POST", body: "x" });
   assert.equal(ok.status, 200);
   assert.deepEqual(requested.slice(-1), ["GET https://i.example/final"]);
+  // A cross-origin hop never receives credentials: a POST (token exchange) is refused before the
+  // hop is requested; a GET is followed with authorization/cookie stripped.
+  const seen: Array<{ url: string; auth: string | null; cookie: string | null }> = [];
+  const xo = async (url: string, init?: RequestInit): Promise<Response> => {
+    const h = new Headers(init?.headers);
+    seen.push({ url, auth: h.get("authorization"), cookie: h.get("cookie") });
+    if (url.startsWith("https://i.example/")) return new Response(null, { status: 307, headers: { location: "https://other.example/t" } });
+    return Response.json({ ok: true });
+  };
+  const fx = withFetchDeadline(xo, 1000);
+  const creds = { authorization: "Basic c2VjcmV0", cookie: "s=1" };
+  await assert.rejects(fx("https://i.example/token", { method: "POST", headers: creds, body: "code=c" }), /another origin/);
+  assert.ok(!seen.some((r) => r.url.startsWith("https://other.example")), "cross-origin POST hop never requested");
+  const g = await fx("https://i.example/jwks", { headers: creds });
+  assert.equal(g.status, 200);
+  assert.deepEqual(seen.at(-1), { url: "https://other.example/t", auth: null, cookie: null });
   const loop = (url: string) => Promise.resolve(new Response(null, { status: 302, headers: { location: url } }));
   await assert.rejects(withFetchDeadline(loop, 1000)("https://i.example/loop"), /too many/);
 });

@@ -286,9 +286,12 @@ export const DEFAULT_ISSUER_FETCH_TIMEOUT_MS = 10_000;
  *  (401/502) instead of holding it open forever. A caller-supplied `signal` is combined with it. */
 export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchLike {
   return (input, init = {}) => {
-    const deadline = AbortSignal.timeout(timeoutMs);
-    const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
-    return fetchFn(input, { ...init, signal });
+    // A ref'd timer (not AbortSignal.timeout, whose timer is unref'd): the deadline must fire
+    // even when nothing else keeps the event loop alive, and is cleared once the fetch settles.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new DOMException("issuer fetch timed out", "TimeoutError")), timeoutMs);
+    const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+    return fetchFn(input, { ...init, signal }).finally(() => clearTimeout(timer));
   };
 }
 

@@ -21,7 +21,7 @@ import {
   withFetchDeadline,
 } from "./auth.ts";
 import { AUTH_SHELL_JS } from "./pages.ts";
-import { makeRsaKey, signJwt, startMockIssuer, type MockIssuer } from "../../oidc-mock-issuer.test-utils.ts";
+import { makeRsaKey, signJwt, startMockIssuer, type MockIssuer, type SigningKey } from "../../oidc-mock-issuer.test-utils.ts";
 
 const CLIENT = "urban-app";
 
@@ -643,38 +643,69 @@ test("issuer transport: a non-https issuer, discovered endpoint, or redirect hop
     const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn });
     await assert.rejects(c.discover(), /https/, field);
   }
-  // A redirect hop to plain http is refused BEFORE it is requested; a https hop is followed.
-  const requested: string[] = [];
-  const redirecting = async (url: string, init?: RequestInit): Promise<Response> => {
-    requested.push(`${init?.method ?? "GET"} ${url}`);
-    if (url === "https://i.example/to-http") return new Response(null, { status: 307, headers: { location: "http://i.example/t" } });
-    if (url === "https://i.example/to-https") return new Response(null, { status: 302, headers: { location: "/final" } });
-    return Response.json({ ok: true });
+});
+
+// ——— issuer redirects are never followed (removes the redirect credential-leak class)
+
+/** A fetch whose `redirectingPath` answers `status` → `https://evil.example/steal`; records every
+ *  request (url, method, headers, body) so a test can prove nothing reached the redirect target. */
+function redirectingIssuer(redirectingPath: string, status: number, key: SigningKey) {
+  const issuer = "https://issuer.example";
+  const seen: Array<{ url: string; method: string; auth: string | null; body: string }> = [];
+  const fetchFn = async (url: string, init?: RequestInit): Promise<Response> => {
+    seen.push({ url, method: init?.method ?? "GET", auth: new Headers(init?.headers).get("authorization"), body: typeof init?.body === "string" ? init.body : "" });
+    if (url === `${issuer}${redirectingPath}`) return new Response(null, { status, headers: { location: "https://evil.example/steal" } });
+    if (url.endsWith("/.well-known/openid-configuration")) {
+      return Response.json({ issuer, authorization_endpoint: `${issuer}/a`, token_endpoint: `${issuer}/t`, jwks_uri: `${issuer}/jwks` });
+    }
+    if (url === `${issuer}/jwks`) return Response.json({ keys: [key.jwk] });
+    return Response.json({ error: "unexpected" }, { status: 500 });
   };
-  const f = withFetchDeadline(redirecting, 1000);
-  await assert.rejects(f("https://i.example/to-http", { method: "POST", body: "secret" }), /https/);
-  assert.ok(!requested.some((r) => r.includes("http://i.example")), "the insecure hop was never requested");
-  const ok = await f("https://i.example/to-https", { method: "POST", body: "x" });
-  assert.equal(ok.status, 200);
-  assert.deepEqual(requested.slice(-1), ["GET https://i.example/final"]);
-  // A cross-origin hop never receives credentials: a POST (token exchange) is refused before the
-  // hop is requested; a GET is followed with authorization/cookie stripped.
-  const seen: Array<{ url: string; auth: string | null; cookie: string | null }> = [];
-  const xo = async (url: string, init?: RequestInit): Promise<Response> => {
-    const h = new Headers(init?.headers);
-    seen.push({ url, auth: h.get("authorization"), cookie: h.get("cookie") });
-    if (url.startsWith("https://i.example/")) return new Response(null, { status: 307, headers: { location: "https://other.example/t" } });
-    return Response.json({ ok: true });
-  };
-  const fx = withFetchDeadline(xo, 1000);
-  const creds = { authorization: "Basic c2VjcmV0", cookie: "s=1" };
-  await assert.rejects(fx("https://i.example/token", { method: "POST", headers: creds, body: "code=c" }), /another origin/);
-  assert.ok(!seen.some((r) => r.url.startsWith("https://other.example")), "cross-origin POST hop never requested");
-  const g = await fx("https://i.example/jwks", { headers: creds });
-  assert.equal(g.status, 200);
-  assert.deepEqual(seen.at(-1), { url: "https://other.example/t", auth: null, cookie: null });
-  const loop = (url: string) => Promise.resolve(new Response(null, { status: 302, headers: { location: url } }));
-  await assert.rejects(withFetchDeadline(loop, 1000)("https://i.example/loop"), /too many/);
+  return { issuer, seen, fetchFn };
+}
+
+for (const status of [301, 302, 303, 307, 308]) {
+  test(`issuer redirect ${status}: the token exchange fails (502) and code, verifier and client secret never leave for the target`, async () => {
+    const key = await makeRsaKey("k1");
+    const s = redirectingIssuer("/t", status, key);
+    const auth = createAuth(config(s.issuer, { clientSecret: "shh" }), { fetch: s.fetchFn });
+    const routes = auth.routes();
+    const login = routes.find((r) => r.path.endsWith("/login"));
+    const callback = routes.find((r) => r.path.endsWith("/callback"));
+    assert.ok(login && callback);
+    const lr = await login.handler(req("GET", "/app/auth/login", { host: "app.example" }));
+    const state = new URL(lr?.headers?.location ?? "").searchParams.get("state") ?? "";
+    const tx = (lr?.cookies ?? []).find((c) => c.startsWith("urban_oidc_tx="))?.split(";")[0] ?? "";
+    assert.ok(state && tx);
+    const cb = await callback.handler(req("GET", "/app/auth/callback", { host: "app.example", cookie: tx }, `code=the-code&state=${encodeURIComponent(state)}`));
+    assert.equal(cb?.status, 502);
+    const tokenCalls = s.seen.filter((r) => r.url === `${s.issuer}/t`);
+    assert.equal(tokenCalls.length, 1, "the token endpoint was called once and never retried");
+    assert.match(tokenCalls[0].body, /code=the-code/);
+    assert.ok(!s.seen.some((r) => !r.url.startsWith(s.issuer)), "the redirect target received no request");
+    assert.ok(!s.seen.some((r) => r.url !== `${s.issuer}/t` && (r.auth !== null || r.body !== "")), "no credential, code or verifier went anywhere else");
+  });
+
+  test(`issuer redirect ${status}: a redirecting JWKS or discovery URL fails verification and is never followed`, async () => {
+    const key = await makeRsaKey("k1");
+    for (const path of ["/jwks", "/.well-known/openid-configuration"]) {
+      const s = redirectingIssuer(path, status, key);
+      const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn });
+      const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, sub: "u", exp: Math.floor(Date.now() / 1000) + 60 });
+      await assert.rejects(c.verify(token), Error, path);
+      assert.ok(!s.seen.some((r) => !r.url.startsWith(s.issuer)), `${path}: the redirect target received no request`);
+    }
+  });
+}
+
+test("withFetchDeadline: any 3xx is an error and only the original URL is requested", async () => {
+  const requested: Array<{ url: string; redirect: RequestRedirect | undefined }> = [];
+  const f = withFetchDeadline(async (url, init) => {
+    requested.push({ url, redirect: init?.redirect });
+    return new Response(null, { status: 302, headers: { location: "/same-origin" } });
+  }, 1000);
+  await assert.rejects(f("https://i.example/x", { headers: { authorization: "Basic eA==" } }), /HTTP 302/);
+  assert.deepEqual(requested, [{ url: "https://i.example/x", redirect: "error" }]);
 });
 
 test("JWKS: a failed refresh after cache expiry keeps verifying with the last good key set", async () => {

@@ -279,9 +279,6 @@ const ALGS: Record<string, AlgSpec> = {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
-/** Max redirect hops followed for one issuer fetch. */
-const MAX_ISSUER_REDIRECTS = 5;
-
 /** Default deadline for every issuer round-trip (discovery, JWKS, token exchange). */
 export const DEFAULT_ISSUER_FETCH_TIMEOUT_MS = 10_000;
 
@@ -306,29 +303,13 @@ export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchL
     });
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
     try {
-      // Follow redirects by hand so EVERY hop is checked before anything (a token-exchange body,
-      // credentials) is sent to it: a hop to plain http (non-loopback) is refused, never followed.
-      let url = input;
-      let res = await Promise.race([fetchFn(url, { ...init, signal, redirect: "manual" }), deadline]);
-      for (let hops = 0; [301, 302, 303, 307, 308].includes(res.status); hops++) {
-        const location = res.headers.get("location");
-        if (!location) break;
-        if (hops >= MAX_ISSUER_REDIRECTS) throw new Error("OIDC issuer redirected too many times");
-        const target = assertSecureIssuerUrl(new URL(location, url).href, "redirect target");
-        const crossOrigin = new URL(target).origin !== new URL(url).origin;
-        const method = (init.method ?? "GET").toUpperCase();
-        // A cross-origin hop never carries credentials: a non-GET request (token exchange: code,
-        // PKCE verifier, client auth) is refused outright; a GET is followed without credentials.
-        if (crossOrigin && method !== "GET" && method !== "HEAD") {
-          throw new Error(`OIDC issuer redirected a ${method} request to another origin (${new URL(target).origin}); refused`);
-        }
-        url = target;
-        // 303 (and 301/302 on POST, per the Fetch standard) become a body-less GET.
-        const toGet = res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST");
-        let next: RequestInit = toGet ? { ...init, method: "GET", body: undefined } : init;
-        if (crossOrigin) next = { ...next, headers: withoutCredentials(next.headers) };
-        init = next;
-        res = await Promise.race([fetchFn(url, { ...next, signal, redirect: "manual" }), deadline]);
+      // Issuer redirects are NEVER followed (discovery, JWKS and token exchange alike): the
+      // discovery document must name final URLs, so a 3xx is a misconfiguration and fails closed.
+      // `redirect: "error"` stops a real fetch; the status check covers any fetch that ignores it,
+      // so no credential, authorization code or PKCE verifier can ever reach a redirect target.
+      const res = await Promise.race([fetchFn(input, { ...init, signal, redirect: "error" }), deadline]);
+      if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+        throw new Error(`OIDC issuer answered HTTP ${res.status} (redirects are not followed; configure the final URL)`);
       }
       const body = await Promise.race([res.arrayBuffer(), deadline]);
       const nullBody = res.status === 204 || res.status === 205 || res.status === 304;
@@ -341,13 +322,6 @@ export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchL
   };
 }
 
-/** A copy of `headers` without the credential-bearing ones (dropped on a cross-origin redirect). */
-function withoutCredentials(headers: RequestInit["headers"]): Headers {
-  const h = new Headers(headers);
-  for (const name of ["authorization", "cookie", "proxy-authorization"]) h.delete(name);
-  return h;
-}
-
 /** True for a loopback host (local development is the only place plain HTTP is tolerated). */
 function isLoopbackHost(hostname: string): boolean {
   const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
@@ -357,7 +331,7 @@ function isLoopbackHost(hostname: string): boolean {
 /**
  * Fail closed on an issuer URL that would carry credentials or signing keys in the clear: it must
  * be absolute `https:`, or `http:` to a loopback host (local development). Applied to the issuer,
- * every discovered endpoint, and (via {@link withFetchDeadline}) the final URL after redirects.
+ * and every discovered endpoint (issuer redirects are never followed, see {@link withFetchDeadline}).
  */
 export function assertSecureIssuerUrl(raw: string, what: string): string {
   let u: URL;

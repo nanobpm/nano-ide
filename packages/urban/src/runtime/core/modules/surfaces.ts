@@ -9,6 +9,7 @@
 
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { html, json, normalizeRoutePath, type Route } from "../router.ts";
+import { CSRF_FETCH_JS } from "./auth.ts";
 import { FORMJS_JS } from "./formjs.gen.ts";
 import { completeUserTaskResponse, resolveFormResponse, taskVariablesResponse } from "./forms.ts";
 import { mountActions } from "./actions.ts";
@@ -67,6 +68,7 @@ button{font:inherit;padding:.2rem .6rem;cursor:pointer}
 .muted{color:#666}</style>
 <h1>Task inbox</h1><ul id="tasks"><li>loading…</li></ul>
 <div id="form"></div>
+<script>${CSRF_FETCH_JS}</script>
 <script>${FORMJS_JS}</script>
 <script>
 const BASE=location.pathname.replace(/[/]+$/,'');

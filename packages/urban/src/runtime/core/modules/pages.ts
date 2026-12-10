@@ -31,6 +31,7 @@ import type { EngineClient, HttpResponse } from "../host.ts";
 import { html, json, type Route } from "../router.ts";
 import { cancelInstanceReconciling, type CancelInstanceResult } from "./cancel.ts";
 import { apiDocsPath } from "./api.ts";
+import { CSRF_FETCH_JS } from "./auth.ts";
 import { FORMJS_JS } from "./formjs.gen.ts";
 import { completeUserTaskResponse, resolveFormResponse, taskVariablesResponse } from "./forms.ts";
 import { quoteIdent } from "./gateway.ts";
@@ -52,6 +53,9 @@ export interface PagesDataSource {
 }
 
 export interface PagesOptions {
+  /** OIDC auth is enabled (ADR 0069): the shell shows the signed-in user, sends the CSRF header on
+   *  state-changing fetches, and redirects to login on a 401. */
+  auth?: boolean;
   /** Directory holding `*.page.json` (relative to the app root). Default `pages`. */
   pagesDir?: string;
   /** The page served at `/`. Default `home`. */
@@ -298,7 +302,7 @@ export function createPagesRoutes(opts: PagesOptions, deps: PagesDeps): Route[] 
       existsAsset(`${pagesDir}/app.css`),
       existsAsset(`${pagesDir}/app.js`),
     ]);
-    const res = html(rendererShell(homePage, opts.apiDocsPath, opts.gridLayout ?? "auto", { appCss, appJs }));
+    const res = html(rendererShell(homePage, opts.apiDocsPath, opts.gridLayout ?? "auto", { appCss, appJs }, opts.auth === true));
     res.headers = { ...res.headers, "cache-control": "no-cache" };
     return res;
   };
@@ -705,6 +709,7 @@ export function mountPages(ctx: RuntimeContext, app: AppApi): PagesHandle {
     // Link the shell's "API docs" badge to the app's Swagger UI when it declares an `api`
     // binding (resolved by the api module, so the path never drifts from where docs mount).
     apiDocsPath: apiDocsPath(ctx.manifest),
+    auth: ctx.auth !== undefined,
   };
   const sourceName = opts.sourceName ?? "app";
   const bindings = ctx.manifest.instanceTracking ?? [];
@@ -742,6 +747,48 @@ export function mountPages(ctx: RuntimeContext, app: AppApi): PagesHandle {
   };
 }
 
+/**
+ * The page runtime's auth glue (ADR 0069), inlined into the shell only when OIDC is enabled. Every
+ * URL is DOCUMENT-relative (the shell is served at the mount root, which carries the console proxy
+ * prefix): it wraps `fetch` so same-origin state-changing requests echo the `urban_csrf` cookie in
+ * `x-urban-csrf` and a 401 navigates to `./app/auth/login`, and renders the signed-in user (via
+ * `textContent`, never HTML) with a sign-out button in the nav.
+ */
+export const AUTH_SHELL_JS = `${CSRF_FETCH_JS}
+(function () {
+  var base = document.baseURI;
+  var csrf = window.__urbanCsrf;
+  var orig = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    var req = typeof input === "string" || input instanceof URL ? null : input;
+    var same = new URL(req ? req.url : String(input), base).origin === location.origin;
+    return orig(input, init).then(function (r) {
+      if (same && r.status === 401) location.href = new URL("./app/auth/login", base).href;
+      return r;
+    });
+  };
+  orig(new URL("./app/auth/me", base).href, { credentials: "same-origin" })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (me) {
+      var el = document.getElementById("pc-user");
+      if (!el || !me || !me.caller || me.caller.kind === "anonymous") return;
+      var name = document.createElement("span");
+      name.textContent = me.caller.login || me.caller.username || me.caller.clientId || "signed in";
+      var out = document.createElement("button");
+      out.type = "button";
+      out.textContent = "Sign out";
+      out.addEventListener("click", function () {
+        var logoutUrl = new URL("./app/auth/logout", base);
+        orig(logoutUrl.href, { method: "POST", headers: { "x-urban-csrf": csrf() || "" } })
+          .then(function (r) { return r.json(); })
+          .then(function (j) { location.href = new URL(j.redirect, logoutUrl).href; });
+      });
+      el.append(name, out);
+      el.hidden = false;
+    })
+    .catch(function () {});
+})();`;
+
 function escapeAttr(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -751,6 +798,7 @@ function rendererShell(
   apiDocsPath: string | undefined,
   gridLayout: GridLayout,
   app: { appCss: boolean; appJs: boolean } = { appCss: false, appJs: false },
+  auth = false,
 ): string {
   // A persistent "API docs" badge (spec-first apps get their Swagger UI linked from their own
   // UI for free). `target="_blank"` + hardened `rel` so the docs open without giving the docs
@@ -778,7 +826,7 @@ function rendererShell(
   <title>Urban App</title>
   <style>${RENDERER_CSS}</style>${app.appCss ? '\n  <link rel="stylesheet" href="./app.css" />' : ""}
 </head>
-<body data-grid-layout="${gridLayout}">${apiDocsBadge}
+<body data-grid-layout="${gridLayout}">${apiDocsBadge}${auth ? `\n  <div class="pc-user" id="pc-user" hidden></div>\n  <script>${AUTH_SHELL_JS}</script>` : ""}
   <main id="page" data-home="${escapeAttr(homePage)}"><p class="pc-empty">Loading…</p></main>
   <script>${FORMJS_JS}</script>
   <script type="module" src=".${RUNTIME_JS_PATH}"></script>${app.appJs ? '\n  <script type="module" src="./app.js"></script>' : ""}
@@ -902,6 +950,9 @@ const RENDERER_CSS = `
 body { margin:0; font:15px/1.5 system-ui,sans-serif; padding:2rem; max-width:64rem; margin-inline:auto; background:var(--nano-app); color:var(--nano-text); }
 .pc-empty { color:var(--nano-text-faint); }
 .pc-apidocs { position:fixed; top:.75rem; right:.75rem; z-index:10; font-size:.8rem; text-decoration:none; padding:.3rem .6rem; border:1px solid var(--nano-edge); border-radius:999px; background:var(--nano-panel); color:var(--nano-text-muted); }
+.pc-user { position:fixed; top:.75rem; right:7rem; z-index:10; display:flex; gap:.4rem; align-items:center; font-size:.8rem; padding:.3rem .6rem; border:1px solid var(--nano-edge); border-radius:999px; background:var(--nano-panel); color:var(--nano-text-muted); }
+.pc-user[hidden] { display:none; }
+.pc-user button { font:inherit; border:0; background:none; color:var(--nano-accent); cursor:pointer; padding:0; }
 .pc-apidocs:hover { color:var(--nano-text); border-color:var(--nano-accent); }
 .pc-heading { font-size:1.6rem; font-weight:650; margin:0 0 .25rem; }
 .pc-sub { color:var(--nano-text-muted); margin:.25rem 0 1rem; }

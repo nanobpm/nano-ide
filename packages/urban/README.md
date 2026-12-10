@@ -415,6 +415,30 @@ survives restarts, model a timer **start**/**intermediate** event instead with
 `w.startOn(...)` / `w.timer(...)` from [`@nanobpm/workflow`](../workflow) — the
 engine owns those.
 
+### Sign-in and the verified caller (OIDC)
+
+Urban can act as an OIDC relying party on **the same issuer the engine trusts** (Dex, Keycloak, …)
+— [ADR 0069](../../docs/adr/0069-app-side-oidc-auth.md). It is **off by default**: with no issuer
+configured every caller is `anonymous` and nothing changes. Enable it with the manifest's
+`security` block (or the `URBAN_OIDC_ISSUER` / `URBAN_OIDC_CLIENT_ID` / `URBAN_OIDC_CLIENT_SECRET`
+/ `URBAN_SESSION_SECRET` env keys):
+
+```jsonc
+"security": {
+  "mode": "oidc",
+  "providers": [{ "id": "dex", "type": "oidc", "issuer": "https://dex.example.com",
+    "clientId": "my-app", "clientSecret": "${MY_APP_OIDC_SECRET}",
+    "groupRoles": { "acme:ops": ["operator"] } }]
+}
+```
+
+Browsers sign in at `/app/auth/login` (authorization code + PKCE; a signed `HttpOnly` session
+cookie, CSRF-checked on state changes); machines send `Authorization: Bearer <jwt>`, verified
+against the issuer's JWKS. Every operation delegate and action handler gets
+`caller: { kind, username?, clientId?, login?, groups, roles, claims }` — take identity from there,
+never from the body. `x-urban-required-role: operator` on an OpenAPI operation answers 401/403.
+Walkthrough with GitHub via Dex: [`docs/examples/oidc-dex-github.md`](../../docs/examples/oidc-dex-github.md).
+
 ### Effect — typed errors & scoped resources (`@nanobpm/urban/effect`)
 
 A tiny, **zero-dependency**, Effect-like core for the imperative seams (workers,

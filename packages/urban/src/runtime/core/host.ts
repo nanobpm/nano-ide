@@ -43,6 +43,8 @@ export interface HttpRequest {
 export interface HttpResponse {
   status?: number;
   headers?: Record<string, string>;
+  /** `Set-Cookie` header values, one per cookie (a header map can't carry repeats). */
+  cookies?: string[];
   body?: string;
 }
 

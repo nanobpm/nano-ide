@@ -13,12 +13,15 @@
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { errorMessage } from "../guards.ts";
 import type { HttpRequest } from "../host.ts";
+import { ANONYMOUS_CALLER, type Caller } from "./auth.ts";
 import { json, normalizeRoutePath, type Route } from "../router.ts";
 
 /** The request handed to an action handler: the raw request plus its parsed JSON body. */
 export interface ActionRequest {
   /** The raw HTTP request (method, path, query, headers). */
   req: HttpRequest;
+  /** The verified caller (ADR 0069); `ANONYMOUS_CALLER` when auth is disabled. */
+  caller: Caller;
   /**
    * The request body parsed as JSON (`{}` when the body is empty). A body that is present
    * but not valid JSON is rejected with `400` before the handler runs.
@@ -146,7 +149,9 @@ export function mountActions(ctx: RuntimeContext, app: AppApi): ActionsHandle {
         }
 
         try {
-          const result = await handler({ req, body }, app);
+          // The global auth gate (runtime.ts) already authorized this route; read its memoized caller.
+          const caller = ctx.auth ? (await ctx.auth.resolve(req)).caller : ANONYMOUS_CALLER;
+          const result = await handler({ req, caller, body }, app);
           if (!result) return { status: 204 };
           return {
             status: result.status ?? 200,

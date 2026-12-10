@@ -1015,3 +1015,14 @@ test("sharedRequestBodySchemas: flags a requestBody $ref reused across operation
   assert.equal(shared[0].ref, "#/components/schemas/StartVariables");
   assert.deepEqual(shared[0].operationIds, ["startConvergenceLoop", "startPlanFanout"]); // sorted
 });
+
+test("x-urban-required-role: absent → no gate; valid → roles; malformed → throws (fail closed)", () => {
+  const docWith = (role: unknown): OpenApiDoc =>
+    JSON.parse(JSON.stringify({ openapi: "3.0.0", paths: { "/x": { get: { operationId: "op", "x-urban-required-role": role, responses: { "200": {} } } } } }));
+  assert.equal(collectOperations(docWith(undefined))[0].requiredRoles, undefined);
+  assert.deepEqual(collectOperations(docWith(" operator "))[0].requiredRoles, ["operator"]);
+  assert.deepEqual(collectOperations(docWith(["a", "b"]))[0].requiredRoles, ["a", "b"]);
+  for (const bad of [{ role: "operator" }, [123], [], "", "  ", ["ok", ""], null, true, 7]) {
+    assert.throws(() => collectOperations(docWith(bad)), /x-urban-required-role/, JSON.stringify(bad));
+  }
+});

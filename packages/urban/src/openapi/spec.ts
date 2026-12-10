@@ -211,6 +211,10 @@ export interface OperationInfo {
    *  operation declares none. Validated by {@link parseCliExtension}; command paths are unique
    *  across the document. A CLI reads the effective audience via {@link effectiveCliAudience}. */
   cli?: CliExtension;
+  /** The `x-urban-required-role` extension (ADR 0069): any-of role/group names an OIDC-identified
+   *  caller must hold (401 when anonymous, 403 when lacking). Absent → no role gate. Ignored when
+   *  the app has no OIDC issuer configured (auth disabled ⇒ everything allowed). */
+  requiredRoles?: string[];
   summary?: string;
 }
 
@@ -410,6 +414,7 @@ export function collectOperations(doc: OpenApiDoc): OperationInfo[] {
         eject: opRaw["x-urban-eject"] === true,
         mcpExcluded,
         ...(cli ? { cli } : {}),
+        ...requiredRolesOf(opRaw["x-urban-required-role"], operationId),
         summary: typeof opRaw.summary === "string" ? opRaw.summary : undefined,
       });
     }
@@ -1013,6 +1018,21 @@ function timingSafeEqual(a: string, b: string): boolean {
  * misconfiguration → `500` (fail closed), reported in preference to a `401` so operators see the
  * real cause. A well-formed scheme with a wrong/absent presented credential → `401`.
  */
+/** Parse `x-urban-required-role` (a non-empty string or non-empty list of non-empty strings) into
+ *  `{ requiredRoles }`. Absent → no gate. Present but malformed → THROW: silently treating it as
+ *  "no gate" would open an operation its author meant to restrict (fail closed). */
+function requiredRolesOf(raw: unknown, operationId: string): { requiredRoles?: string[] } {
+  if (raw === undefined) return {};
+  const list: unknown[] | undefined = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : undefined;
+  const valid = list !== undefined && list.length > 0 && list.every((r) => typeof r === "string" && r.trim().length > 0);
+  if (!valid || list === undefined) {
+    throw new Error(
+      `operation "${operationId}": x-urban-required-role must be a non-empty string or a non-empty array of non-empty strings, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return { requiredRoles: list.filter((r): r is string => typeof r === "string").map((r) => r.trim()) };
+}
+
 export function evaluateSecurity(
   doc: OpenApiDoc,
   op: OperationInfo,

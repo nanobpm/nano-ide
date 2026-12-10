@@ -219,6 +219,14 @@ export type {
   OperationInput,
   OperationResult,
 } from "./core/modules/api.ts";
+export {
+  ANONYMOUS_CALLER,
+  AUTH_ENV,
+  callerHasRole,
+  createAuth,
+  readOidcConfig,
+} from "./core/modules/auth.ts";
+export type { AuthService, Caller, OidcConfig } from "./core/modules/auth.ts";
 export type { AppJobHandler } from "./core/modules/workers.ts";
 export { resolveHandler, sdkDecisionEvaluator } from "./core/modules/workers.ts";
 export {

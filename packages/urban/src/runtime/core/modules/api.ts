@@ -15,6 +15,7 @@
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { errorMessage } from "../guards.ts";
 import type { HttpRequest, HttpResponse } from "../host.ts";
+import { ANONYMOUS_CALLER, CSRF_FETCH_JS, CSRF_HEADER, type Caller } from "./auth.ts";
 import { MODULE_EXTENSION_CANDIDATES } from "../module-path.ts";
 import { html, json, normalizeRoutePath, type Route } from "../router.ts";
 import { resolveAppPath } from "./datasource.ts";
@@ -131,12 +132,21 @@ function swaggerUiPage(title: string, specUrl: string, docsBase: string, apiBase
 </head>
 <body>
 <div id="swagger-ui"></div>
+<script>${CSRF_FETCH_JS}</script>
 <script src="${bundle}" crossorigin="anonymous"></script>
 <script>
 (function () {
   var derive = ${deriveSwaggerUrls.toString()};
   var urls = derive(window.location.href, ${JSON.stringify(docsBase)}, ${JSON.stringify(apiBase)}, ${JSON.stringify(specUrl)});
-  function boot(opts) { window.ui = SwaggerUIBundle(opts); }
+  // "Try it out" mutations must echo the CSRF token like every other built-in client (ADR 0069).
+  function csrfInterceptor(req) {
+    // Same-origin + non-safe-method rule lives once in CSRF_FETCH_JS: a spec whose servers entry
+    // points at another origin must never receive the session CSRF token.
+    var t = window.__urbanCsrfFor && window.__urbanCsrfFor(req.url, req.method);
+    if (t) { req.headers = req.headers || {}; req.headers[${JSON.stringify(CSRF_HEADER)}] = t; }
+    return req;
+  }
+  function boot(opts) { opts.requestInterceptor = csrfInterceptor; window.ui = SwaggerUIBundle(opts); }
   fetch(urls.specUrl)
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (spec) {
@@ -182,6 +192,9 @@ export interface DefaultContract {
  *  validated) path params, query, and JSON body. */
 export interface OperationInput<Req extends OperationContract = DefaultContract> {
   req: HttpRequest;
+  /** The verified caller (ADR 0069): from the OIDC session cookie or bearer token, else
+   *  `ANONYMOUS_CALLER`. Take identity from here — never from the request body. */
+  caller: Caller;
   params: Req["params"];
   query: Req["query"];
   body: Req["body"];
@@ -570,6 +583,21 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
       return json({ error: authz.error ?? "unauthorized" }, authz.status ?? 401);
     }
 
+    // OIDC caller + role gate (ADR 0069). An op guarded by its own ADR 0059 scheme (a hook secret
+    // a machine presents) does not additionally require a login; a role gate always does.
+    let caller: Caller = ANONYMOUS_CALLER;
+    if (ctx.auth) {
+      const decision = await ctx.auth.authorize(req, {
+        // Only when EVERY alternative actually demands a credential: an anonymous alternative
+        // (`security: [{}]`, or `[{}, {apiKey: []}]`) passes evaluateSecurity with nothing
+        // presented, so it must not also switch off the login requirement.
+        requireLogin: op.security.length > 0 && op.security.every((r) => Object.keys(r).length > 0) ? false : undefined,
+        requiredRoles: op.requiredRoles,
+      });
+      if (!decision.ok) return decision.response;
+      caller = decision.caller;
+    }
+
     // Path params from the capture groups; query as a single-or-array map.
     const captures = match.pattern.exec(req.path) ?? [];
     const params: Record<string, string> = {};
@@ -716,7 +744,7 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
     };
     try {
       const result = await handler(
-        { req, params: coercedParams, query: coercedQuery, body: handlerBody },
+        { req, caller, params: coercedParams, query: coercedQuery, body: handlerBody },
         requestApp,
       );
       if (!result) return { status: 204 };

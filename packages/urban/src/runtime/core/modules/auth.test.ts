@@ -18,6 +18,7 @@ import {
   signValue,
   verifySignedValue,
   type OidcConfig,
+  withFetchDeadline,
 } from "./auth.ts";
 import { AUTH_SHELL_JS } from "./pages.ts";
 import { makeRsaKey, signJwt, startMockIssuer, type MockIssuer } from "../../oidc-mock-issuer.test-utils.ts";
@@ -451,6 +452,54 @@ test("issuer timeout: a hung discovery/JWKS fetch is aborted at the deadline, ne
   const started = Date.now();
   await assert.rejects(c.verify(token));
   assert.ok(Date.now() - started < 5000, "aborted at the deadline");
+});
+
+/** A fetch whose headers arrive at once but whose body never finishes (unless aborted). */
+const stalledBodyFetch = (_url: string, init?: RequestInit): Promise<Response> => {
+  const body = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(new TextEncoder().encode("{"));
+      init?.signal?.addEventListener("abort", () => ctrl.error(init.signal?.reason), { once: true });
+    },
+  });
+  return Promise.resolve(new Response(body, { status: 200, headers: { "content-type": "application/json" } }));
+};
+
+test("issuer timeout: headers-then-stalled-body is aborted at the deadline (discovery/JWKS, caller, login)", async () => {
+  const key = await makeRsaKey("k1");
+  const issuer = "https://issuer.example";
+  const started = Date.now();
+  const c = new OidcClient({ issuer, audience: [CLIENT], fetch: stalledBodyFetch, fetchTimeoutMs: 50 });
+  const token = await signJwt(key, { iss: issuer, aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+  await assert.rejects(c.verify(token));
+  // A second attempt must not be wedged on a stuck cached promise.
+  await assert.rejects(c.verify(token));
+  const auth = createAuth(config(issuer, { requireLogin: false }), { fetch: stalledBodyFetch, fetchTimeoutMs: 50 });
+  const d = await auth.authorize(req("GET", "/x", { authorization: `Bearer ${token}` }));
+  assert.equal(d.ok ? 200 : d.response.status, 401);
+  const login = createAuth(config(issuer), { fetch: stalledBodyFetch, fetchTimeoutMs: 50 }).routes().find((r) => r.path.endsWith("/login"));
+  assert.ok(login);
+  const res = await login.handler(req("GET", "/app/auth/login", { host: "app.example" }));
+  assert.equal(res?.status, 502);
+  assert.ok(Date.now() - started < 5000, "every stalled body aborted at the deadline");
+});
+
+test("issuer fetch: the deadline wrapper preserves status/headers/body, including null-body statuses", async () => {
+  const f = withFetchDeadline(async (u) => (u.endsWith("/204") ? new Response(null, { status: 204 }) : Response.json({ a: 1 }, { status: 201, headers: { "x-k": "v" } })), 1000);
+  const r = await f("https://i.example/x");
+  assert.equal(r.status, 201);
+  assert.equal(r.headers.get("x-k"), "v");
+  assert.deepEqual(await r.json(), { a: 1 });
+  assert.equal((await f("https://i.example/204")).status, 204);
+});
+
+/** The deadline must hold even if the underlying fetch ignores its abort signal for the body. */
+test("issuer timeout: a body that ignores the abort signal still fails at the deadline", async () => {
+  const deaf = (): Promise<Response> => Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 }));
+  const f = withFetchDeadline(deaf, 50);
+  const started = Date.now();
+  await assert.rejects(f("https://issuer.example/x").then((r) => r.json()));
+  assert.ok(Date.now() - started < 5000);
 });
 
 test("caller: an unreachable/broken issuer makes a bearer request 401 — never anonymous — and refetch is rate-limited", async () => {

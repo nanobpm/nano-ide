@@ -283,15 +283,35 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 export const DEFAULT_ISSUER_FETCH_TIMEOUT_MS = 10_000;
 
 /** Wrap `fetchFn` so every call carries an abort deadline: a hung issuer must fail the request
- *  (401/502) instead of holding it open forever. A caller-supplied `signal` is combined with it. */
+ *  (401/502) instead of holding it open forever. A caller-supplied `signal` is combined with it.
+ *  The deadline covers the WHOLE round-trip, body included: `fetch` settles at the headers, so the
+ *  body is read to completion under the same deadline and handed back as a fully buffered
+ *  `Response` — a headers-then-stalled-body issuer cannot hang a caller's later `res.json()`. */
 export function withFetchDeadline(fetchFn: FetchLike, timeoutMs: number): FetchLike {
-  return (input, init = {}) => {
+  return async (input, init = {}) => {
     // A ref'd timer (not AbortSignal.timeout, whose timer is unref'd): the deadline must fire
-    // even when nothing else keeps the event loop alive, and is cleared once the fetch settles.
+    // even when nothing else keeps the event loop alive, and is cleared once the body is read.
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new DOMException("issuer fetch timed out", "TimeoutError")), timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Rejects at the deadline even if the underlying fetch/body ignores its abort signal.
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const reason = new DOMException("issuer fetch timed out", "TimeoutError");
+        controller.abort(reason);
+        reject(reason);
+      }, timeoutMs);
+    });
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-    return fetchFn(input, { ...init, signal }).finally(() => clearTimeout(timer));
+    try {
+      const res = await Promise.race([fetchFn(input, { ...init, signal }), deadline]);
+      const body = await Promise.race([res.arrayBuffer(), deadline]);
+      const nullBody = res.status === 204 || res.status === 205 || res.status === 304;
+      return new Response(nullBody ? null : body, { status: res.status, statusText: res.statusText, headers: res.headers });
+    } finally {
+      clearTimeout(timer);
+      // The deadline promise may never be awaited again; keep its later rejection handled.
+      deadline.catch(() => {});
+    }
   };
 }
 

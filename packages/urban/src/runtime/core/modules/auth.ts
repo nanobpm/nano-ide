@@ -449,12 +449,28 @@ export class OidcClient {
     const aud = typeof claims.aud === "string" ? [claims.aud] : Array.isArray(claims.aud) ? claims.aud : [];
     if (!aud.some((a) => typeof a === "string" && accepted.includes(a))) throw new AuthError("JWT audience mismatch");
     const nowSec = Math.floor(this.now() / 1000);
-    if (typeof claims.exp !== "number") throw new AuthError("JWT has no exp");
-    if (nowSec > claims.exp + this.skew) throw new AuthError("JWT expired");
-    if (typeof claims.nbf === "number" && nowSec + this.skew < claims.nbf) throw new AuthError("JWT not yet valid");
+    // Temporal claims fail closed: `exp` is required and a present `nbf`/`iat` must be a finite
+    // number — a malformed claim is never silently skipped.
+    const exp = numericDate(claims, "exp", true);
+    if (exp === undefined || nowSec > exp + this.skew) throw new AuthError("JWT expired");
+    const nbf = numericDate(claims, "nbf", false);
+    if (nbf !== undefined && nowSec + this.skew < nbf) throw new AuthError("JWT not yet valid");
+    numericDate(claims, "iat", false);
     if (opts.nonce !== undefined && claims.nonce !== opts.nonce) throw new AuthError("ID token nonce mismatch");
     return claims;
   }
+}
+
+/** Read a JWT NumericDate claim: absent → undefined (or an error when `required`); present but
+ *  not a finite number → always an error. */
+function numericDate(claims: Record<string, unknown>, name: string, required: boolean): number | undefined {
+  const v = claims[name];
+  if (v === undefined) {
+    if (required) throw new AuthError(`JWT has no ${name}`);
+    return undefined;
+  }
+  if (typeof v !== "number" || !Number.isFinite(v)) throw new AuthError(`JWT ${name} is not a numeric date`);
+  return v;
 }
 
 /** Strip fields WebCrypto rejects/doesn't need (`kid`, `use`, `x5c`, …) and pin `ext`. */

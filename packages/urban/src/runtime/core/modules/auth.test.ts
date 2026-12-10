@@ -384,6 +384,11 @@ test("JWT: exp/nbf honour exactly the configured clock skew, no more", async () 
     await ok({ exp: nowSec + 300, nbf: nowSec + 60 }); // not yet valid, but inside the skew
     await assert.rejects(ok({ exp: nowSec + 300, nbf: nowSec + 61 }), /not yet valid/);
     await assert.rejects(ok({ exp: String(nowSec + 300) }), /exp/, "a non-numeric exp is not an exp");
+    // Malformed temporal claims fail closed: a present nbf/iat must be a finite number.
+    for (const bad of [String(nowSec + 3600), null, true, {}, [nowSec]]) {
+      await assert.rejects(ok({ exp: nowSec + 300, nbf: bad }), /nbf/, `nbf=${JSON.stringify(bad)}`);
+      await assert.rejects(ok({ exp: nowSec + 300, iat: bad }), /iat/, `iat=${JSON.stringify(bad)}`);
+    }
   });
 });
 

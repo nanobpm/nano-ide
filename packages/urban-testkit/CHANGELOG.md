@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.8.10](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.9...@nanobpm/urban-testkit-1.8.10) (2026-12-11)
+
+
+### Bug Fixes
+
+* **urban-testkit:** admit @nanobpm/urban ^0.102.0 in peer range ([#678](https://github.com/nanobpm/nano-ide/issues/678)) ([6d80fd4](https://github.com/nanobpm/nano-ide/commit/6d80fd4f93311b0a79f36ae7ad495003bccaaf67))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.101.2 || ^0.102.0 to ^0.102.0
+
 ## [1.8.9](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.8...@nanobpm/urban-testkit-1.8.9) (2026-12-09)
 
 

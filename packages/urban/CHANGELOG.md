@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.102.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.101.2...@nanobpm/urban-0.102.0) (2026-12-11)
+
+
+### Features
+
+* **urban:** add OIDC login and a verified caller for apps ([#674](https://github.com/nanobpm/nano-ide/issues/674)) ([0db4e8f](https://github.com/nanobpm/nano-ide/commit/0db4e8fa7bf9d1a9b2344df91684b6114d6dacf6))
+
 ## [0.101.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.101.1...@nanobpm/urban-0.101.2) (2026-12-09)
 
 

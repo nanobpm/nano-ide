@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.12](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.11...@nanobpm/urban-testkit-1.8.12) (2026-12-12)
+
+
+### Bug Fixes
+
+* **urban-testkit:** adopt @nanobpm/engine-wasm ^0.21.0 ([#681](https://github.com/nanobpm/nano-ide/issues/681)) ([496fcff](https://github.com/nanobpm/nano-ide/commit/496fcff7a4bdc5de086552c1b79e75b38e9c9f2f))
+
 ## [1.8.11](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.10...@nanobpm/urban-testkit-1.8.11) (2026-12-11)
 
 

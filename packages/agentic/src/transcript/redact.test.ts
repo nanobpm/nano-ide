@@ -838,3 +838,48 @@ test("a single oversized append is not retained whole in the raw carry, yet its 
   assert.ok(out.includes(" end"), out.slice(-200));
   assert.ok(store.rawCarryLength("s") <= REDACTION_CARRY_MAX, String(store.rawCarryLength("s")));
 });
+
+// Round-10 regressions (nano-ide#684).
+
+for (const [label, text] of [
+  ["raw interior backslash", "DB_PASSWORD=prefix\\sensitive-tail end"],
+  ["JSON-escaped interior backslash", JSON.stringify({ t: "DB_PASSWORD=prefix\\sensitive-tail end" })],
+  ["JSON-escaped interior quote", JSON.stringify({ t: 'DB_PASSWORD=prefix"sensitive-tail end' })],
+] as const) {
+  test(`an unquoted value with an ${label} is redacted through its end, whole and split`, () => {
+    for (let cut = 0; cut <= text.length; cut++) {
+      db.close();
+      db = openTestDb();
+      const out = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+      assert.ok(!out.includes("sensitive"), `cut ${cut}: ${out}`);
+      assert.ok(out.includes("end"), `cut ${cut}: ${out}`);
+      db.close();
+      db = openTestDb();
+      newStore().record("r", [{ offset: 0, chunk: text.slice(0, cut) }]);
+      const restarted = newStore();
+      restarted.record("r", [{ offset: 1, chunk: text.slice(cut) }]);
+      const after = allBytes(restarted, "r");
+      assert.ok(!after.includes("sensitive"), `restart cut ${cut}: ${after}`);
+    }
+    if (text.startsWith("{")) {
+      const store = newStore();
+      store.record("j", [{ offset: 0, chunk: text }]);
+      JSON.parse(store.read("j").map((c) => c.chunk).join(""));
+    }
+  });
+}
+
+for (const [label, evict] of [["restart", false], ["raw-carry eviction", true]] as const) {
+  test(`a registered secret continued by tiny chunks after a stored marker is redacted after ${label}`, () => {
+    const secrets = ["ghp_abcdefghijklmnopqrst:private-suffix"];
+    newStore({ secrets }).record("s", [{ offset: 0, chunk: "x ghp_abcdefghijklmnopqrst" }]);
+    const store = newStore({ secrets });
+    if (evict) for (let n = 0; n <= RAW_CARRY_MAX_STREAMS; n++) store.record(`o-${n}`, [{ offset: 0, chunk: "noise" }]);
+    let offset = 1;
+    for (const part of [":pr", "iv", "ate-suffix end"]) store.record("s", [{ offset: offset++, chunk: part }]);
+    const out = allBytes(store, "s");
+    assert.ok(!out.includes("suffix"), out);
+    assert.ok(!out.includes("ivate"), out);
+    assert.ok(out.includes(" end"), out);
+  });
+}

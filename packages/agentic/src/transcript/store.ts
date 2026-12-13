@@ -1204,7 +1204,8 @@ export class TranscriptStore {
     // Wholly raw carry-over: find secrets exactly as if the text arrived in one chunk.
     // Otherwise the stored prefix is already redacted, so a marker's continuation is
     // inferred, failing closed.
-    const result = redactRaw([...stored, ...raw.map((r) => r.raw)], chunk, this.#secrets, keptSpans, k === 0);
+    const inferContinuation = k === 0 || stored.length > 0;
+    const result = redactRaw([...stored, ...raw.map((r) => r.raw)], chunk, this.#secrets, keptSpans, inferContinuation);
     this.#holdCarry(stream, result, storedLength, raw, offset, chunk, held?.floor);
     const offsets = [...prior.slice(0, j + 1).map((r) => r.chunk_offset), ...raw.map((r) => r.offset)];
     return {

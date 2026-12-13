@@ -64,6 +64,16 @@ const ENV_NAME =
  * an escaped raw quote is `\\\"`), so the secret is redacted through its real closing
  * delimiter and a JSON-encoded event stays well-formed.
  */
+/**
+ * An unquoted assignment value's characters: anything but whitespace, quotes and
+ * backslashes, plus interior backslash escape pairs — an escaped backslash or quote
+ * (`\\`, `\"`, the JSON-encoded form of a raw `\` or `"`) or a backslash before any
+ * other non-whitespace character. A JSON-escaped control character (`\n`, `\t`, …)
+ * stands for whitespace and ends the value; a bare quote may be a JSON delimiter and
+ * is never consumed.
+ */
+const UNQUOTED_BODY = '(?:[^\\s"\'\\\\]|\\\\[\\\\"]|\\\\[^\\s"\'\\\\nrtbf])';
+
 const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string }[] = [
   { open: '"', body: '(?:\\\\[^\\r\\n]|[^"\\r\\n\\\\])' },
   {
@@ -96,7 +106,7 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
     // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary
     // identifier (monkey, primaryKey, keyboard, tokenizer).
     kind: "env",
-    regex: new RegExp(`${ENV_NAME}=((?!\\[REDACTED:)[^\\s"'\\\\]+)`, "g"),
+    regex: new RegExp(`${ENV_NAME}=((?!\\[REDACTED:)${UNQUOTED_BODY}+)`, "g"),
     group: 1,
   },
   // A quoted assignment value (`PASSWORD="hunter 2"`, `KEY='…'`, JSON-escaped `\"…\"`):
@@ -224,7 +234,7 @@ const CONTINUATIONS: Readonly<Record<string, RegExp>> = {
   "api-key": /^[A-Za-z0-9_-]*/,
   jwt: /^[A-Za-z0-9_.-]*/,
   bearer: new RegExp(`^[${TOKEN_CHARS}]*`),
-  env: /^[^\s"'\\]*/,
+  env: new RegExp(`^${UNQUOTED_BODY}*`),
 };
 
 /**

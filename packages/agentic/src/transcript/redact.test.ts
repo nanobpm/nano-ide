@@ -352,3 +352,101 @@ test("carry-over reads a bounded tail in one query regardless of history", () =>
   db.all = all;
   assert.equal(queries, 1);
 });
+
+// Round-3 regressions (nano-ide#684): each is a variant of "a secret shape or a split
+// position the redactor does not recognise leaks verbatim".
+
+function served(store: TranscriptStore, stream = "s"): string {
+  return allBytes(store, stream);
+}
+
+test("env value containing brackets is redacted, whole and split", () => {
+  const whole = newStore();
+  whole.record("s", [{ offset: 0, chunk: "DB_PASSWORD=[private-credential] end" }]);
+  assert.ok(!served(whole).includes("private-credential"), served(whole));
+  db.close();
+  db = openTestDb();
+  const split = newStore();
+  split.record("s", [{ offset: 0, chunk: "DB_PASSWORD=p" }]);
+  split.record("s", [{ offset: 1, chunk: "[ss]word end" }]);
+  assert.ok(!served(split).includes("[ss]word"), served(split));
+  assert.ok(served(split).includes(" end"));
+});
+
+for (const text of ['DB_PASSWORD="hunter2" x', "DB_PASSWORD='hunter2' x", JSON.stringify({ t: 'DB_PASSWORD="hunter2" x' })]) {
+  test(`quoted assignment value is redacted: ${text}`, () => {
+    const store = newStore();
+    store.record("s", [{ offset: 0, chunk: text }]);
+    const out = served(store);
+    assert.ok(!out.includes("hunter2"), out);
+    if (text.startsWith("{")) JSON.parse(store.read("s").map((c) => c.chunk).join(""));
+  });
+}
+
+test("a long JSON-escaped registered secret split into small chunks is redacted", () => {
+  const secret = '"'.repeat(300);
+  const store = newStore({ secrets: [secret] });
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  const text = `a ${escaped} b`;
+  for (let i = 0, o = 0; i < text.length; i += 64, o++) store.record("s", [{ offset: o, chunk: text.slice(i, i + 64) }]);
+  assert.ok(!store.read("s").map((c) => c.chunk).join("").includes('\\"\\"\\"\\"'), served(store));
+});
+
+test("adjacent registered + github token keep the token's continuation", () => {
+  const store = newStore({ secrets: ["known-credential!"] });
+  store.record("s", [{ offset: 0, chunk: "known-credential!gho_abcdefghijklmnopqrst" }]);
+  store.record("s", [{ offset: 1, chunk: "uvwxyz end" }]);
+  const out = served(store);
+  assert.ok(!out.includes("uvwxyz"), out);
+  assert.ok(out.includes(" end"));
+});
+
+for (const [short, long] of [
+  ["abcdef", "abcdef:private-suffix"],
+  ["shared-credential", "shared-credential-more-sensitive-data"],
+] as const) {
+  test(`a registered prefix does not leak the longer credential's suffix: ${long}`, () => {
+    const store = newStore({ secrets: [short, long] });
+    store.record("s", [{ offset: 0, chunk: `x ${short}` }]);
+    store.record("s", [{ offset: 1, chunk: `${long.slice(short.length)} end` }]);
+    const out = served(store);
+    assert.ok(!out.includes(long.slice(short.length)), out);
+    assert.ok(out.includes(" end"));
+  });
+}
+
+test("a registered secret appended one character per chunk is redacted (row limit does not cap the window)", () => {
+  const secret = "q".repeat(150) + "Z".repeat(150);
+  const store = newStore({ secrets: [secret] });
+  for (let i = 0; i < secret.length; i++) store.record("s", [{ offset: i, chunk: secret[i] ?? "" }]);
+  assert.ok(!store.read("s").map((c) => c.chunk).join("").includes("ZZZZZZ"), served(store));
+});
+
+test("empty chunks do not hide a preceding marker's continuation", () => {
+  const store = newStore();
+  store.record("s", [{ offset: 0, chunk: "MY_TOKEN=p" }]);
+  for (let i = 1; i <= 300; i++) store.record("s", [{ offset: i, chunk: "" }]);
+  store.record("s", [{ offset: 301, chunk: "ssword end" }]);
+  const out = served(store);
+  assert.ok(!out.includes("ssword"), out);
+});
+
+test("an encrypted PEM block with headers is redacted through END", () => {
+  const pem = [
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "Proc-Type: 4,ENCRYPTED",
+    "DEK-Info: AES-128-CBC,3F17F5316E2BAC89",
+    "",
+    "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun",
+    "-----END RSA PRIVATE KEY-----",
+  ].join("\n");
+  for (const text of [`${pem}\ntrailer`, JSON.stringify({ t: `${pem}\ntrailer` })]) {
+    db.close();
+    db = openTestDb();
+    const store = newStore();
+    for (let i = 0, o = 0; i < text.length; i += 40, o++) store.record("s", [{ offset: o, chunk: text.slice(i, i + 40) }]);
+    const out = served(store);
+    assert.ok(!out.includes("MIIEowIBAAKCAQEAu1SU1"), out);
+    assert.ok(!out.includes("3F17F5316E2BAC89"), out);
+  }
+});

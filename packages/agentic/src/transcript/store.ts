@@ -1062,19 +1062,27 @@ export class TranscriptStore {
    */
   #carryOver(stream: string, offset: number): DbChunkRow[] {
     const window = Math.max(REDACTION_CARRY_WINDOW, this.#secrets.maxLength);
-    // One bounded bulk tail read per append: at most CARRY_MAX_ROWS rows, trimmed to
-    // the character window — never a query per historical (possibly empty) row.
-    const tail = this.#db.all<DbChunkRow>(
-      `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE}
-       WHERE stream = ? AND chunk_offset < ? ORDER BY chunk_offset DESC LIMIT ?`,
-      [stream, offset, CARRY_MAX_ROWS],
-    );
+    // Bounded bulk tail reads (CARRY_MAX_ROWS per page), paged until the character
+    // window is covered: the row limit bounds each query, never the window itself, so
+    // many tiny chunks cannot push a split secret's start out of the carry-over. Empty
+    // chunks carry no text and are skipped, so they cannot hide a preceding marker.
     const rows: DbChunkRow[] = [];
     let total = 0;
-    for (const row of tail) {
-      if (total >= window) break;
-      rows.unshift(row);
-      total += row.chunk.length;
+    let before = offset;
+    while (total < window) {
+      const page = this.#db.all<DbChunkRow>(
+        `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE}
+         WHERE stream = ? AND chunk_offset < ? AND length(chunk) > 0 ORDER BY chunk_offset DESC LIMIT ?`,
+        [stream, before, CARRY_MAX_ROWS],
+      );
+      for (const row of page) {
+        if (total >= window) break;
+        rows.unshift(row);
+        total += row.chunk.length;
+      }
+      const last = page[page.length - 1];
+      if (page.length < CARRY_MAX_ROWS || last === undefined) break;
+      before = last.chunk_offset;
     }
     return rows;
   }

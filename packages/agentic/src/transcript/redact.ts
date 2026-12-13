@@ -42,7 +42,9 @@ const TOKEN_CHARS = "A-Za-z0-9_\\-.+/=~";
 export const SECRET_PATTERNS: readonly SecretPattern[] = [
   {
     kind: "private-key",
-    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?/g,
+    // The body runs to the END delimiter and includes RFC 1421 header lines
+    // (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: AES-128-CBC,…`) of encrypted keys.
+    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?!-----END)[A-Za-z0-9+/=\s\\:,-])*(?:-----END [A-Z ]*PRIVATE KEY-----)?/g,
   },
   { kind: "github-token", regex: /\b(?:gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g },
   { kind: "api-key", regex: /\bsk-[A-Za-z0-9_-]{16,}/g },
@@ -54,7 +56,14 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
     // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary
     // identifier (monkey, primaryKey, keyboard, tokenizer).
     kind: "env",
-    regex: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*=([^\s"'\\[]+)/g,
+    regex: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*=((?!\[REDACTED:)[^\s"'\\]+)/g,
+    group: 1,
+  },
+  {
+    // A quoted assignment value (`PASSWORD="hunter 2"`, `KEY='…'`, JSON-escaped `\"…\"`):
+    // the contents are redacted, the delimiters kept.
+    kind: "env",
+    regex: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*=(?:\\?"|')((?!\[REDACTED:)[^"'\\\r\n]+)/g,
     group: 1,
   },
 ];
@@ -77,10 +86,10 @@ export class SecretRegistry {
     return [...this.#values].sort((a, b) => b.length - a.length);
   }
 
-  /** The longest registered value's length (0 when empty). */
+  /** The longest length of any registered value's stored form (raw or JSON-escaped; 0 when empty). */
   get maxLength(): number {
     let max = 0;
-    for (const v of this.#values) max = Math.max(max, v.length);
+    for (const v of registeredForms([...this.#values])) max = Math.max(max, v.length);
     return max;
   }
 }
@@ -129,14 +138,21 @@ function registeredForms(registered: readonly string[]): string[] {
   return [...forms].sort((a, b) => b.length - a.length);
 }
 
-/** Merge overlapping/adjacent spans; the earliest-starting span names the merged kind. */
+/**
+ * Merge overlapping spans. Merely adjacent spans stay separate so each marker keeps
+ * its own kind (and so its own continuation rule); when spans overlap, the span that
+ * reaches the merged end names the kind, so the final marker continues correctly.
+ */
 function mergeSpans(spans: Span[]): Span[] {
   spans.sort((a, b) => a.start - b.start || b.end - a.end);
   const out: Span[] = [];
   for (const s of spans) {
     const last = out[out.length - 1];
-    if (last !== undefined && s.start <= last.end) {
-      last.end = Math.max(last.end, s.end);
+    if (last !== undefined && s.start < last.end) {
+      if (s.end > last.end) {
+        last.end = s.end;
+        last.kind = s.kind;
+      }
     } else {
       out.push({ ...s });
     }
@@ -156,13 +172,34 @@ export function redactText(text: string, registry?: SecretRegistry): string {
  * `env` values continue with any character the env pattern itself accepts.
  */
 const CONTINUATIONS: Readonly<Record<string, RegExp>> = {
-  "private-key": /^[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?/,
+  "private-key": /^(?:(?!-----END)[A-Za-z0-9+/=\s\\:,-])*(?:-----END [A-Z ]*PRIVATE KEY-----)?/,
   "github-token": /^[A-Za-z0-9_]*/,
   "api-key": /^[A-Za-z0-9_-]*/,
   jwt: /^[A-Za-z0-9_.-]*/,
   bearer: new RegExp(`^[${TOKEN_CHARS}]*`),
-  env: /^[^\s"'\\[]*/,
+  env: /^[^\s"'\\]*/,
 };
+
+/**
+ * How far `chunk` continues a registered marker: when one registered form is a prefix
+ * of a longer one, a redacted shorter value may be the start of the longer credential,
+ * so the longer value's remainder at the start of `chunk` (or all of `chunk`, when the
+ * chunk is itself a prefix of such a remainder) is its tail. Otherwise nothing.
+ */
+function registeredContinuation(chunk: string, registered: readonly string[]): number {
+  if (chunk.length === 0) return 0;
+  const forms = registeredForms(registered);
+  let len = 0;
+  for (const short of forms) {
+    for (const long of forms) {
+      if (long.length <= short.length || !long.startsWith(short)) continue;
+      const rest = long.slice(short.length);
+      if (chunk.startsWith(rest)) len = Math.max(len, rest.length);
+      else if (rest.startsWith(chunk)) len = Math.max(len, chunk.length);
+    }
+  }
+  return len;
+}
 
 const MARKER_AT_END = /\[REDACTED:([a-z-]+)\]$/;
 
@@ -190,8 +227,14 @@ export function redactAcross(
   const prior = combined.slice(0, tailLength);
   const markerMatch = MARKER_AT_END.exec(prior);
   if (markerMatch !== null) {
-    const continuation = CONTINUATIONS[markerMatch[1] ?? ""];
-    const len = continuation === undefined ? 0 : (continuation.exec(chunk)?.[0].length ?? 0);
+    const kind = markerMatch[1] ?? "";
+    const continuation = CONTINUATIONS[kind];
+    const len =
+      kind === REGISTERED_KIND
+        ? registeredContinuation(chunk, registry?.values() ?? [])
+        : continuation === undefined
+          ? 0
+          : (continuation.exec(chunk)?.[0].length ?? 0);
     if (len > 0) {
       spans.push({ start: tailLength - markerMatch[0].length, end: tailLength + len, kind: markerMatch[1] ?? "env" });
     }

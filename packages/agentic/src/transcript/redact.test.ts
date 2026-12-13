@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { RAW_CARRY_MAX_STREAMS, TranscriptStore } from "./store.ts";
-import { REDACTION_CARRY_MAX } from "./redact.ts";
+import { REDACTION_CARRY_MAX, redactText } from "./redact.ts";
 import { TRANSCRIPT_CHUNK_TABLE, TRANSCRIPT_TURN_TABLE } from "./schema.ts";
 import { encodeTranscriptEvent, parseTranscriptEvent } from "./events.ts";
 import { openTestDb, type TestDb } from "./test-db.ts";
@@ -726,4 +726,63 @@ test("the raw carry-over stays bounded when token-only chunks are stored empty",
   const out = allBytes(store, "s");
   assert.ok(!out.includes("bbbb"), "token continuation leaked");
   assert.ok(out.includes(" end"), out.slice(-200));
+});
+
+test("a signed JWT with an empty claims object (short payload) is redacted", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.e30.abcdefghijklmnopqrstuv";
+  const out = redactText(`token ${jwt} end`);
+  assert.ok(!out.includes("abcdefghij"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("JSON-escaped whitespace before a token is a boundary for every token shape", () => {
+  const tokens = [
+    "gho_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij",
+    "sk-ABCDEFGHIJKLMNOPQRSTUV",
+    "AKIAABCDEFGHIJKLMNOP",
+    "eyJhbGciOiJIUzI1NiJ9.e30.abcdefghijklmnopqrstuv",
+    "Bearer abcdefghijklmnop",
+    "MY_PASSWORD=privatevalue",
+  ];
+  for (const esc of ["\n", "\t", "\r"]) {
+    for (const token of tokens) {
+      const encoded = JSON.stringify({ result: `line${esc}${token}` });
+      const direct = redactText(encoded);
+      assert.ok(!direct.includes(token), `${JSON.stringify(esc)} ${direct}`);
+      db.close();
+      db = openTestDb();
+      const stored = recordParts(newStore(), [encoded]);
+      assert.ok(!stored.includes(token), stored);
+      assert.doesNotThrow(() => JSON.parse(direct), direct);
+    }
+  }
+});
+
+test("a double-quoted value ending in a pending escape is continued after a restart", () => {
+  for (const [first, second] of [
+    ['DB_PASSWORD="initial\\', '"private-tail" end'],
+    ['DB_PASSWORD="initial\\', '\\private-tail" end'],
+    ['DB_PASSWORD="initial', '\\"private-tail" end'],
+  ] as const) {
+    db.close();
+    db = openTestDb();
+    newStore().record("s", [{ offset: 0, chunk: first }]);
+    const restarted = newStore();
+    restarted.record("s", [{ offset: 1, chunk: second }]);
+    const out = allBytes(restarted, "s");
+    assert.ok(!out.includes("private-tail"), out);
+    assert.ok(out.includes(" end"), out);
+  }
+});
+
+test("truncating the marker row keeps the pending redaction context for the next chunk", () => {
+  const store = newStore();
+  store.open("s", "long-lived");
+  store.record("s", [{ offset: 0, chunk: "MY_TOKEN=p" }]);
+  store.record("s", [{ offset: 1, chunk: "assword" }]);
+  store.truncateBefore("s", 1);
+  store.record("s", [{ offset: 2, chunk: "sensitive end" }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("sensitive"), out);
+  assert.ok(out.includes(" end"), out);
 });

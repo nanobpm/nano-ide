@@ -665,6 +665,11 @@ export const RAW_CARRY_MAX_STREAMS = 256;
 interface RawCarry {
   rows: { offset: number; raw: string }[];
   spans: RedactionSpan[];
+  /**
+   * The {@link TranscriptStore.truncateBefore} boundary: held rows below it were deleted
+   * from storage, but their raw text is still the context a later chunk may continue.
+   */
+  floor?: number;
 }
 
 /** The largest delay Node/browser timers honour (2^31-1 ms); larger values clamp to 1ms. */
@@ -1048,6 +1053,11 @@ export class TranscriptStore {
       `DELETE FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset < ?`,
       [stream, before],
     );
+    // Truncation drops stored rows, not the pending redaction context: a secret whose
+    // start (and marker) was in a dropped row is still continued by the next chunk, so
+    // the held raw rows stay usable as context below the new floor.
+    const held = this.#rawCarry.get(stream);
+    if (held !== undefined) held.floor = Math.max(held.floor ?? 0, before);
     if (changes > 0) this.#refreshWindow(stream);
     return changes;
   }
@@ -1143,6 +1153,10 @@ export class TranscriptStore {
       if (p !== undefined && h.offset === p.chunk_offset) {
         j--;
         oldestMatched = i;
+      } else if (p === undefined && held?.floor !== undefined && h.offset < (prior[j + 1]?.chunk_offset ?? offset)) {
+        // Past the stored rows of a truncated stream: a truncated row (no longer stored)
+        // or an empty one after it — their raw text is still the preceding context.
+        oldestMatched = i;
       } else if (!(p !== undefined && h.offset > p.chunk_offset && h.offset < (prior[j + 1]?.chunk_offset ?? offset))) {
         break;
       }
@@ -1181,7 +1195,7 @@ export class TranscriptStore {
       .filter((sp) => sp.end > 0);
     let rows = raw;
     if (chunk.length > 0) rows = [...rows, { offset, raw: chunk }];
-    this.#rawCarry.set(stream, { rows, spans });
+    this.#rawCarry.set(stream, held?.floor === undefined ? { rows, spans } : { rows, spans, floor: held.floor });
     while (this.#rawCarry.size > RAW_CARRY_MAX_STREAMS) {
       const oldest = this.#rawCarry.keys().next().value;
       if (oldest === undefined) break;

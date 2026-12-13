@@ -47,8 +47,15 @@ interface SecretPattern {
 const TOKEN_CHARS = "A-Za-z0-9_\\-.+/=~";
 
 /** A secret-bearing assignment name: TOKEN/SECRET/PASSWORD/KEY as a whole `_`-delimited segment. */
+/**
+ * The start-of-token boundary every shape uses: no word character before it — or a
+ * JSON-escaped control character (`\\n`, `\\t`, …), whose escape letter is a word
+ * character in a serialized event yet stands for whitespace. The escape is not consumed.
+ */
+const BOUNDARY = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrtbf]))";
+
 const ENV_NAME =
-  "(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*";
+  BOUNDARY + "(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*";
 
 /**
  * Each quoted-assignment opener and the value characters it admits: everything up to its
@@ -74,11 +81,12 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
     // (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: AES-128-CBC,…`) of encrypted keys.
     regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?!-----END)[A-Za-z0-9+/=\s\\:,-])*(?:-----END [A-Z ]*PRIVATE KEY-----)?/g,
   },
-  { kind: "github-token", regex: /\b(?:gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g },
-  { kind: "api-key", regex: /\bsk-[A-Za-z0-9_-]{16,}/g },
-  { kind: "aws-access-key", regex: /\bAKIA[0-9A-Z]{16}/g },
-  { kind: "jwt", regex: /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g },
-  { kind: "bearer", regex: /\bbearer\s+([A-Za-z0-9._~+/=-]{8,})/gi, group: 1 },
+  { kind: "github-token", regex: new RegExp(`${BOUNDARY}(?:gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`, "g") },
+  { kind: "api-key", regex: new RegExp(`${BOUNDARY}sk-[A-Za-z0-9_-]{16,}`, "g") },
+  { kind: "aws-access-key", regex: new RegExp(`${BOUNDARY}AKIA[0-9A-Z]{16}`, "g") },
+  // The payload may be short: an empty claims object `{}` encodes as `e30`.
+  { kind: "jwt", regex: new RegExp(`${BOUNDARY}eyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{5,}`, "g") },
+  { kind: "bearer", regex: new RegExp(`${BOUNDARY}bearer\\s+([A-Za-z0-9._~+/=-]{8,})`, "gi"), group: 1 },
   {
     // The keyword must be a whole `_`-delimited segment of the name, all-upper or
     // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary
@@ -257,7 +265,8 @@ const QUOTED_CONTINUATIONS = [...QUOTED_OPENERS]
   .sort((a, b) => b.open.length - a.open.length)
   .map(({ open, body }) => ({ opener: new RegExp(`=${open}$`), continuation: new RegExp(`^${body}*`) }));
 
-const MARKER_AT_END = /\[REDACTED:([a-z-]+)\]$/;
+/** A marker ending the text, with any pending (unfinished) backslash escape after it. */
+const MARKER_AT_END = /\[REDACTED:([a-z-]+)\](\\*)$/;
 
 /** The last redaction marker in a text, with any text after it. */
 const LAST_MARKER = /\[REDACTED:([a-z-]+)\](?![\s\S]*\[REDACTED:)([\s\S]*)$/;
@@ -334,12 +343,16 @@ function redactCore(
   const markerMatch = inferContinuation ? MARKER_AT_END.exec(prior) : null;
   if (markerMatch !== null) {
     const kind = markerMatch[1] ?? "";
+    // A backslash stored after the marker is an escape the chunk completes (`\` + `"`):
+    // the continuation is matched from it, so an escaped quote stays interior.
+    const lead = markerMatch[2] ?? "";
     const before = prior.slice(0, prior.length - markerMatch[0].length);
     const quoted = kind === "env" ? QUOTED_CONTINUATIONS.find(({ opener }) => opener.test(before)) : undefined;
     const continuation = quoted?.continuation ?? CONTINUATIONS[kind];
+    const matched = continuation === undefined ? 0 : (continuation.exec(lead + chunk)?.[0].length ?? 0);
     const len = Math.max(
-      registeredContinuation(chunk, registry?.values() ?? [], kind),
-      continuation === undefined ? 0 : (continuation.exec(chunk)?.[0].length ?? 0),
+      registeredContinuation(chunk, registry?.values() ?? [], kind, lead),
+      matched > lead.length ? matched - lead.length : 0,
     );
     if (len > 0) {
       spans.push({ start: tailLength - markerMatch[0].length, end: tailLength + len, kind: markerMatch[1] ?? "env" });

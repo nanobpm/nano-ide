@@ -510,3 +510,83 @@ test("benign text after a non-registered marker keeps a short coincidental overl
   assert.equal(redactAcross(prev, "foo bar", registry).chunk, "foo bar");
   assert.equal(redactAcross(prev, "e", registry).chunk, "e");
 });
+
+// Round-5 regressions (nano-ide#684): the redactor re-scanned *already-redacted* text, so
+// a split secret's continuation had to be guessed from the marker. The store now keeps
+// the raw (unredacted) carry-over in memory and re-scans it, so a split append redacts
+// exactly like the same text in one chunk.
+
+function recordParts(store: TranscriptStore, parts: readonly string[]): string {
+  parts.forEach((chunk, offset) => store.record("s", [{ offset, chunk }]));
+  return allBytes(store, "s");
+}
+
+for (const [label, text, hidden] of [
+  ["double-quoted with apostrophe", `DB_PASSWORD="ab'private-tail" end`, "private-tail"],
+  ["single-quoted with double quote", `DB_PASSWORD='ab"private-tail' end`, "private-tail"],
+  ["JSON-escaped with apostrophe", JSON.stringify({ t: `DB_PASSWORD="ab'private-tail" end` }), "private-tail"],
+] as const) {
+  test(`a quoted value runs to its matching closing delimiter (${label}), whole and split`, () => {
+    for (let cut = 0; cut <= text.length; cut++) {
+      db.close();
+      db = openTestDb();
+      const out = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+      assert.ok(!out.includes(hidden), `cut ${cut}: ${out}`);
+      assert.ok(out.includes("end"), `cut ${cut}: ${out}`);
+    }
+  });
+}
+
+test("a registered secret whose built-in-shaped prefix was redacted before a mid-value boundary", () => {
+  const out = recordParts(newStore({ secrets: ["ghp_abcdefghijklmnopqrst:private-suffix"] }), [
+    "x ghp_abcdefghijklmnopqrst:private-",
+    "suffix end",
+  ]);
+  assert.ok(!out.includes("suffix"), out);
+  assert.ok(!out.includes("private"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("a registered secret continued by tiny chunks after a built-in match", () => {
+  const out = recordParts(newStore({ secrets: ["ghp_abcdefghijklmnopqrst:private-suffix"] }), [
+    "ghp_abcdefghijklmnopqrst",
+    ":pr",
+    "ivate-suffix end",
+  ]);
+  assert.ok(!out.includes("ivate"), out);
+  assert.ok(!out.includes(":pr"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("text after a complete registered secret is preserved (no suffix guessing)", () => {
+  const out = recordParts(newStore({ secrets: ["abcdef"] }), ["abcdef", "function returns"]);
+  assert.ok(out.includes("function returns"), out);
+});
+
+test("a token-shaped prefix inside an assignment keeps the assignment's continuation", () => {
+  const whole = recordParts(newStore(), ["MY_TOKEN=ghp_abcdefghijklmnopqrst@private-suffix end"]);
+  assert.ok(!whole.includes("private-suffix"), whole);
+  db.close();
+  db = openTestDb();
+  const split = recordParts(newStore(), ["MY_TOKEN=ghp_abcdefghijklmnopqrst", "@private-suffix end"]);
+  assert.ok(!split.includes("private-suffix"), split);
+  assert.ok(split.includes(" end"), split);
+});
+
+test("redaction stays monotonic as the assignment name slides out of the raw carry-over", () => {
+  const store = newStore();
+  const parts = ["MY_TOKEN=", "private-value", ...Array.from({ length: 40 }, () => ` ${"w".repeat(30)}`)];
+  const out = recordParts(store, parts);
+  assert.ok(!out.includes("private-value"), out);
+});
+
+test("a fresh store over the same database (no raw carry-over) still redacts a split secret", () => {
+  newStore().record("s", [{ offset: 0, chunk: "MY_TOKEN=p" }]);
+  const restarted = newStore();
+  restarted.record("s", [{ offset: 1, chunk: "ssword" }]);
+  restarted.record("s", [{ offset: 2, chunk: "-more end" }]);
+  const out = allBytes(restarted, "s");
+  assert.ok(!out.includes("ssword"), out);
+  assert.ok(!out.includes("more"), out);
+  assert.ok(out.includes(" end"), out);
+});

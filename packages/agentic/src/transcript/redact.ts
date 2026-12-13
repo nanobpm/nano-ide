@@ -46,6 +46,21 @@ interface SecretPattern {
 /** Characters that continue a token (no quotes/backslashes, so JSON-encoded chunks stay well-formed). */
 const TOKEN_CHARS = "A-Za-z0-9_\\-.+/=~";
 
+/** A secret-bearing assignment name: TOKEN/SECRET/PASSWORD/KEY as a whole `_`-delimited segment. */
+const ENV_NAME =
+  "(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*";
+
+/**
+ * Each quoted-assignment opener and the value characters it admits: everything up to its
+ * own closing delimiter. A JSON-escaped quote (`\"`) also ends a single-quoted or
+ * JSON-escaped value, so a JSON-encoded event stays well-formed.
+ */
+const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string }[] = [
+  { open: '"', body: '[^"\\r\\n]' },
+  { open: '\\\\"', body: '(?:(?!\\\\")[^"\\r\\n])' },
+  { open: "'", body: "(?:(?!\\\\\")[^'\\r\\n])" },
+];
+
 /** The known secret shapes. Exported so the test suite iterates the canonical list. */
 export const SECRET_PATTERNS: readonly SecretPattern[] = [
   {
@@ -64,16 +79,17 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
     // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary
     // identifier (monkey, primaryKey, keyboard, tokenizer).
     kind: "env",
-    regex: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*=((?!\[REDACTED:)[^\s"'\\]+)/g,
+    regex: new RegExp(`${ENV_NAME}=((?!\\[REDACTED:)[^\\s"'\\\\]+)`, "g"),
     group: 1,
   },
-  {
-    // A quoted assignment value (`PASSWORD="hunter 2"`, `KEY='…'`, JSON-escaped `\"…\"`):
-    // the contents are redacted, the delimiters kept.
+  // A quoted assignment value (`PASSWORD="hunter 2"`, `KEY='…'`, JSON-escaped `\"…\"`):
+  // the contents are redacted through the *matching* closing delimiter (an apostrophe
+  // inside a double-quoted value is part of the secret), the delimiters kept.
+  ...QUOTED_OPENERS.map(({ open, body }) => ({
     kind: "env",
-    regex: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*=(?:\\?"|')((?!\[REDACTED:)[^"'\\\r\n]+)/g,
+    regex: new RegExp(`${ENV_NAME}=${open}((?!\\[REDACTED:)${body}+)`, "g"),
     group: 1,
-  },
+  })),
 ];
 
 const REGISTERED_KIND = "registered";
@@ -106,6 +122,8 @@ interface Span {
   start: number;
   end: number;
   kind: string;
+  /** The span continues a secret whose marker is in earlier text: emit no marker for it. */
+  continued?: boolean;
 }
 
 function findSpans(text: string, registered: readonly string[]): Span[] {
@@ -160,6 +178,10 @@ function mergeSpans(spans: Span[]): Span[] {
       if (s.end > last.end) {
         last.end = s.end;
         last.kind = s.kind;
+      } else if (s.end === last.end && s.kind === "env") {
+        // An assignment value that ends with a token-shaped value keeps the assignment's
+        // (wider) continuation rule, exactly as the same text in one chunk would.
+        last.kind = "env";
       }
     } else {
       out.push({ ...s });
@@ -217,10 +239,14 @@ function registeredContinuation(chunk: string, registered: readonly string[], af
   return len;
 }
 
-/** A quoted assignment's opening (`NAME="`, `NAME='`, JSON-escaped `NAME=\"`) right before its marker. */
-const QUOTED_ASSIGNMENT_OPEN = /=(?:\\?"|')$/;
-/** A quoted assignment value continues, through whitespace, up to its closing delimiter. */
-const QUOTED_CONTINUATION = /^[^"'\\\r\n]*/;
+/**
+ * A quoted assignment's value continues, through whitespace, up to its own closing
+ * delimiter — derived from {@link QUOTED_OPENERS} so the whole-text and split rules agree.
+ * Ordered so the JSON-escaped opener (`=\"`) is tried before the raw `"` one.
+ */
+const QUOTED_CONTINUATIONS = [...QUOTED_OPENERS]
+  .sort((a, b) => b.open.length - a.open.length)
+  .map(({ open, body }) => ({ opener: new RegExp(`=${open}$`), continuation: new RegExp(`^${body}*`) }));
 
 const MARKER_AT_END = /\[REDACTED:([a-z-]+)\]$/;
 
@@ -232,26 +258,73 @@ const MARKER_AT_END = /\[REDACTED:([a-z-]+)\]$/;
  * When the preceding text already ends with a redaction marker, the token that
  * continues it at the start of `chunk` is the secret's tail and is removed too.
  *
- * Returns the redacted chunk and the (possibly rewritten) previous segments.
+ * This is the *fallback* for already-redacted carry-over (e.g. after a restart): the
+ * continuation of a marker must be inferred, failing closed. When the raw carry-over is
+ * available, {@link redactRaw} redacts exactly as if the text arrived in one chunk.
+ *
+ * Returns the redacted chunk, the (possibly rewritten) previous segments and every
+ * redacted span (in the coordinates of the joined input).
  */
 export function redactAcross(
   previous: readonly string[],
   chunk: string,
   registry?: SecretRegistry,
-): { chunk: string; previous: string[] } {
+): { chunk: string; previous: string[]; spans: RedactionSpan[] } {
+  return redactCore(previous, chunk, registry, [], true);
+}
+
+/** A redacted range, in the coordinates of the raw text it was found in. */
+export interface RedactionSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly kind: string;
+  /** The span continues a secret whose marker is in earlier text: emit no marker for it. */
+  readonly continued?: boolean;
+}
+
+/**
+ * Redact `chunk` together with the *raw* (unredacted) carry-over `previous` segments.
+ * Spans are found in the raw text, so a split secret is redacted exactly like the same
+ * text in one chunk — no continuation guessing. `held` are spans already redacted in
+ * this raw text (coordinates relative to the start of `previous`; a span may start
+ * before it), re-applied so redaction is monotonic as context slides out of the window.
+ *
+ * `inferContinuation` is for a carry-over whose oldest segments are only available
+ * redacted (see {@link redactAcross}).
+ *
+ * Returns the redacted chunk, the rewritten previous segments and every span (in the
+ * same coordinates) for the caller to hold for the next append.
+ */
+export function redactRaw(
+  previous: readonly string[],
+  chunk: string,
+  registry: SecretRegistry | undefined,
+  held: readonly RedactionSpan[],
+  inferContinuation = false,
+): { chunk: string; previous: string[]; spans: RedactionSpan[] } {
+  return redactCore(previous, chunk, registry, held, inferContinuation);
+}
+
+function redactCore(
+  previous: readonly string[],
+  chunk: string,
+  registry: SecretRegistry | undefined,
+  held: readonly RedactionSpan[],
+  inferContinuation: boolean,
+): { chunk: string; previous: string[]; spans: RedactionSpan[] } {
   const segments = [...previous, chunk];
   const combined = segments.join("");
   const tailLength = combined.length - chunk.length;
-  const spans = findSpans(combined, registry?.values() ?? []);
+  const spans = [...findSpans(combined, registry?.values() ?? []), ...held.map((h) => ({ ...h }))];
 
   // Continuation of a secret already redacted at the end of the preceding text.
   const prior = combined.slice(0, tailLength);
-  const markerMatch = MARKER_AT_END.exec(prior);
+  const markerMatch = inferContinuation ? MARKER_AT_END.exec(prior) : null;
   if (markerMatch !== null) {
     const kind = markerMatch[1] ?? "";
     const before = prior.slice(0, prior.length - markerMatch[0].length);
-    const continuation =
-      kind === "env" && QUOTED_ASSIGNMENT_OPEN.test(before) ? QUOTED_CONTINUATION : CONTINUATIONS[kind];
+    const quoted = kind === "env" ? QUOTED_CONTINUATIONS.find(({ opener }) => opener.test(before)) : undefined;
+    const continuation = quoted?.continuation ?? CONTINUATIONS[kind];
     const len = Math.max(
       registeredContinuation(chunk, registry?.values() ?? [], kind),
       continuation === undefined ? 0 : (continuation.exec(chunk)?.[0].length ?? 0),
@@ -261,7 +334,7 @@ export function redactAcross(
     }
   }
   const merged = mergeSpans(spans);
-  if (merged.length === 0) return { chunk, previous: [...previous] };
+  if (merged.length === 0) return { chunk, previous: [...previous], spans: [] };
 
   // Rebuild each segment: keep its text outside spans; place a span's marker in the
   // segment where the span starts (unless that start is an existing marker we extend).
@@ -276,7 +349,7 @@ export function redactAcross(
       const s = Math.max(span.start, segStart);
       const e = Math.min(span.end, segEnd);
       pieces += combined.slice(cursor, s);
-      if (span.start >= segStart) pieces += redactionMarker(span.kind);
+      if (span.start >= segStart && span.continued !== true) pieces += redactionMarker(span.kind);
       cursor = e;
     }
     pieces += combined.slice(cursor, segEnd);
@@ -284,7 +357,7 @@ export function redactAcross(
     segStart = segEnd;
   }
   const redactedChunk = out.pop() ?? "";
-  return { chunk: redactedChunk, previous: out };
+  return { chunk: redactedChunk, previous: out, spans: merged };
 }
 
 /**

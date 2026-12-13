@@ -29,7 +29,14 @@ import {
   TRANSCRIPT_TURN_SCHEMA_SQL,
   TRANSCRIPT_TURN_TABLE,
 } from "./schema.ts";
-import { REDACTION_CARRY_MAX, REDACTION_CARRY_WINDOW, SecretRegistry, redactAcross, redactValue } from "./redact.ts";
+import {
+  REDACTION_CARRY_MAX,
+  REDACTION_CARRY_WINDOW,
+  type RedactionSpan,
+  SecretRegistry,
+  redactRaw,
+  redactValue,
+} from "./redact.ts";
 
 /**
  * The minimal synchronous SQLite handle the store needs — structurally the same
@@ -613,6 +620,19 @@ export class TranscriptLifecycleError extends Error {
 /** The most stored rows {@link TranscriptStore} re-reads as redaction carry-over per append. */
 export const CARRY_MAX_ROWS = 256;
 
+/** The most streams whose raw redaction carry-over {@link TranscriptStore} holds in memory (LRU). */
+export const RAW_CARRY_MAX_STREAMS = 256;
+
+/**
+ * A stream's raw (unredacted) carry-over, held in memory only: the raw text of its most
+ * recent non-empty rows, and the spans already redacted in it (coordinates relative to
+ * the first row; a span may start before it). Never persisted.
+ */
+interface RawCarry {
+  rows: { offset: number; raw: string }[];
+  spans: RedactionSpan[];
+}
+
 /** The largest delay Node/browser timers honour (2^31-1 ms); larger values clamp to 1ms. */
 export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
@@ -621,6 +641,8 @@ export class TranscriptStore {
   readonly #ephemeralRetentionMs: number;
   readonly #clock: Clock;
   readonly #secrets = new SecretRegistry();
+  /** Per-stream raw carry-over (LRU by insertion order), so split secrets are found in raw text. */
+  readonly #rawCarry = new Map<string, RawCarry>();
 
   constructor(db: SqliteDb, options: TranscriptStoreOptions = {}) {
     const retentionMs = options.ephemeralRetentionMs ?? DEFAULT_EPHEMERAL_RETENTION_MS;
@@ -770,11 +792,7 @@ export class TranscriptStore {
           );
         }
         const prior = this.#carryOver(stream, entry.offset);
-        const redacted = redactAcross(
-          prior.map((r) => r.chunk),
-          String(entry.chunk),
-          this.#secrets,
-        );
+        const redacted = this.#redactChunk(stream, prior, entry.offset, String(entry.chunk));
         prior.forEach((row, i) => {
           const rewritten = redacted.previous[i];
           if (rewritten !== undefined && rewritten !== row.chunk) {
@@ -1022,6 +1040,7 @@ export class TranscriptStore {
         this.#db.run(`DELETE FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ?`, [stream]);
         this.#db.run(`DELETE FROM ${TRANSCRIPT_TURN_TABLE} WHERE stream = ?`, [stream]);
         this.#db.run(`DELETE FROM ${TRANSCRIPT_STREAM_TABLE} WHERE stream = ?`, [stream]);
+        this.#rawCarry.delete(stream);
       }
       return removed;
     });
@@ -1053,6 +1072,56 @@ export class TranscriptStore {
     this.#expire();
     const rows = this.#db.all<{ n: number }>(`SELECT COUNT(*) AS n FROM ${TRANSCRIPT_STREAM_TABLE}`);
     return rows[0]?.n ?? 0;
+  }
+
+  /**
+   * Redact `chunk` (to be stored at `offset`) against the carry-over `prior` rows. When
+   * the raw text of exactly those rows is held in memory, the secret is found in raw text
+   * (exactly as if it arrived in one chunk); otherwise (e.g. after a restart) the stored,
+   * already-redacted rows are re-scanned and a marker's continuation is inferred, failing
+   * closed. Either way the raw carry-over is updated for the next append.
+   */
+  #redactChunk(stream: string, prior: DbChunkRow[], offset: number, chunk: string): { chunk: string; previous: string[] } {
+    const held = this.#rawCarry.get(stream);
+    this.#rawCarry.delete(stream); // re-inserted below: most recently used last
+    const heldRows = held?.rows ?? [];
+    // The newest `k` carry-over rows whose raw text is held (a run recorded since this
+    // store last lost its raw carry-over, e.g. a restart or a rolled-back batch).
+    let k = 0;
+    while (
+      k < prior.length &&
+      k < heldRows.length &&
+      heldRows[heldRows.length - 1 - k]?.offset === prior[prior.length - 1 - k]?.chunk_offset
+    ) {
+      k++;
+    }
+    const stored = prior.slice(0, prior.length - k).map((r) => r.chunk);
+    const raw = heldRows.slice(heldRows.length - k);
+    const storedLength = stored.reduce((n, t) => n + t.length, 0);
+    const dropped = heldRows.slice(0, heldRows.length - k).reduce((n, r) => n + r.raw.length, 0);
+    // Held spans, re-based onto the raw rows kept (after the stored prefix).
+    const keptSpans = k === 0 ? [] : (held?.spans ?? [])
+      .map((sp) => ({ ...sp, start: sp.start - dropped + storedLength, end: sp.end - dropped + storedLength }))
+      .filter((sp) => sp.end > storedLength)
+      // A span reaching back into the (redacted) stored prefix keeps its marker there.
+      .map((sp) => (sp.start < storedLength ? { ...sp, start: storedLength, continued: true } : sp));
+    // Wholly raw carry-over: find secrets exactly as if the text arrived in one chunk.
+    // Otherwise the stored prefix is already redacted, so a marker's continuation is
+    // inferred, failing closed.
+    const result = redactRaw([...stored, ...raw.map((r) => r.raw)], chunk, this.#secrets, keptSpans, k === 0);
+    // Hold every span that reaches the raw rows, re-based onto the first of them.
+    const spans = result.spans
+      .map((sp) => ({ ...sp, start: sp.start - storedLength, end: sp.end - storedLength }))
+      .filter((sp) => sp.end > 0);
+    let rows = raw;
+    if (chunk.length > 0) rows = [...rows, { offset, raw: chunk }];
+    this.#rawCarry.set(stream, { rows, spans });
+    while (this.#rawCarry.size > RAW_CARRY_MAX_STREAMS) {
+      const oldest = this.#rawCarry.keys().next().value;
+      if (oldest === undefined) break;
+      this.#rawCarry.delete(oldest);
+    }
+    return { chunk: result.chunk, previous: result.previous };
   }
 
   /**

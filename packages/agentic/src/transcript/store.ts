@@ -29,6 +29,15 @@ import {
   TRANSCRIPT_TURN_SCHEMA_SQL,
   TRANSCRIPT_TURN_TABLE,
 } from "./schema.ts";
+import {
+  REDACTION_CARRY_MAX,
+  REDACTION_CARRY_WINDOW,
+  type RedactionSpan,
+  SecretRegistry,
+  redactRaw,
+  redactText,
+  redactValue,
+} from "./redact.ts";
 
 /**
  * The minimal synchronous SQLite handle the store needs — structurally the same
@@ -216,6 +225,21 @@ export interface TranscriptStoreOptions {
   ephemeralRetentionMs?: number;
   /** Injectable clock for deterministic tests. Default {@link systemClock}. */
   clock?: Clock;
+  /**
+   * Exact secret values to redact from everything persisted (in addition to the
+   * built-in secret shapes). More can be added later via {@link TranscriptStore.registerSecrets}.
+   */
+  secrets?: Iterable<string>;
+  /**
+   * Retention sweeper started by the constructor, so an idle store still retires expired
+   * ephemeral transcripts at rest without a host call. Default: on, at the default
+   * interval of {@link TranscriptStore.startRetentionSweeper}. `false` disables it (the
+   * host then owns scheduling); a number sets the interval in ms. Stop it with
+   * {@link TranscriptStore.close}.
+   */
+  retentionSweep?: boolean | number;
+  /** Receives an error thrown by the automatic retention sweep (default: ignored). */
+  onSweepError?: (error: unknown) => void;
 }
 
 const DEFAULT_EPHEMERAL_RETENTION_MS = 86_400_000;
@@ -461,6 +485,39 @@ function toToolCall(value: unknown): TranscriptToolCall {
   return out;
 }
 
+/** A JSON-parsed array (the round-tripped canonical blocks/tool calls). */
+function toArray(value: unknown): unknown[] {
+  if (!Array.isArray(value)) throw new TranscriptCorruptionError(`expected an array, got ${JSON.stringify(value)}`);
+  return value;
+}
+
+/**
+ * Redact a canonical content block's payload only. The envelope (its keys and the
+ * `contentType` discriminant) is schema, not data: redacting it (e.g. a registered
+ * secret equal to `object`) would make the stored turn unreadable.
+ */
+function redactContentBlock(block: TranscriptContentBlock, registry: SecretRegistry): TranscriptContentBlock {
+  const { contentType } = block;
+  if (block.text !== undefined) return { contentType, text: redactText(block.text, registry) };
+  if (block.documentReference !== undefined) {
+    return { contentType, documentReference: redactText(block.documentReference, registry) };
+  }
+  if ("object" in block) return { contentType, object: redactValue(block.object, registry) };
+  return { contentType };
+}
+
+/** Redact a canonical tool call's values and user-defined argument keys, never its envelope keys. */
+function redactToolCall(call: TranscriptToolCall, registry: SecretRegistry): TranscriptToolCall {
+  const args = redactValue(call.arguments, registry);
+  if (!isPlainObject(args)) throw new TranscriptCorruptionError("redacted tool call arguments must be an object");
+  return {
+    toolCallId: redactText(call.toolCallId, registry),
+    toolName: redactText(call.toolName, registry),
+    ...(call.elementId === undefined ? {} : { elementId: redactText(call.elementId, registry) }),
+    arguments: args,
+  };
+}
+
 function readMetric(source: Record<string, unknown>, key: keyof TranscriptTurnMetrics): number {
   const value = source[key];
   if (!isNonNegInt(value)) {
@@ -604,10 +661,55 @@ export class TranscriptLifecycleError extends Error {
   }
 }
 
+/** The most stored rows {@link TranscriptStore} re-reads as redaction carry-over per append. */
+export const CARRY_MAX_ROWS = 256;
+
+/** The most streams whose raw redaction carry-over {@link TranscriptStore} holds in memory (LRU). */
+export const RAW_CARRY_MAX_STREAMS = 256;
+
+/**
+ * A stream's raw (unredacted) carry-over, held in memory only: the raw text of its most
+ * recent non-empty rows, and the spans already redacted in it (coordinates relative to
+ * the first row; a span may start before it). Never persisted.
+ */
+interface RawCarry {
+  rows: { offset: number; raw: string }[];
+  spans: RedactionSpan[];
+  /**
+   * The {@link TranscriptStore.truncateBefore} boundary: held rows below it were deleted
+   * from storage, but their raw text is still the context a later chunk may continue.
+   */
+  floor?: number;
+  /** The offset of the last chunk this handle recorded: a row between it and the next append is another handle's. */
+  last: number;
+  /**
+   * Set when the raw carry overflowed {@link REDACTION_CARRY_MAX} with a secret still open at
+   * its end: the redacted tail (ending in that secret's marker) the next chunk is inferred
+   * against, failing closed — independent of the stored rows, which truncation may remove.
+   */
+  context?: string;
+  /**
+   * The stored (redacted) text of every held row and of `last`, as this handle wrote it.
+   * Reuse of the carry requires the stored rows to still match: a caller's outer
+   * transaction can roll back this handle's writes (and another handle can then reuse
+   * those offsets) without this handle observing it.
+   */
+  stored?: ReadonlyMap<number, string>;
+}
+
+/** The largest delay Node/browser timers honour (2^31-1 ms); larger values clamp to 1ms. */
+export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** Max offsets per `IN (…)` lookup (well under SQLite's bound-parameter limit). */
+const ROWS_AT_BATCH = 500;
+
 export class TranscriptStore {
   readonly #db: SqliteDb;
   readonly #ephemeralRetentionMs: number;
   readonly #clock: Clock;
+  readonly #secrets = new SecretRegistry();
+  /** Per-stream raw carry-over (LRU by insertion order), so split secrets are found in raw text. */
+  readonly #rawCarry = new Map<string, RawCarry>();
 
   constructor(db: SqliteDb, options: TranscriptStoreOptions = {}) {
     const retentionMs = options.ephemeralRetentionMs ?? DEFAULT_EPHEMERAL_RETENTION_MS;
@@ -619,6 +721,57 @@ export class TranscriptStore {
     this.#db = db;
     this.#ephemeralRetentionMs = retentionMs;
     this.#clock = options.clock ?? systemClock;
+    if (options.secrets !== undefined) this.#secrets.register(options.secrets);
+    const sweep = options.retentionSweep ?? true;
+    if (sweep !== false) {
+      this.#stopSweeper = this.startRetentionSweeper(sweep === true ? undefined : sweep, options.onSweepError);
+    }
+  }
+
+  #stopSweeper: (() => void) | undefined;
+
+  /** Stop the automatic retention sweeper (idempotent). The database is the caller's to close. */
+  close(): void {
+    this.#stopSweeper?.();
+    this.#stopSweeper = undefined;
+  }
+
+  /**
+   * Register exact secret values (e.g. the credentials a worker resolved) so they are
+   * redacted to `[REDACTED:registered]` from every chunk and turn recorded afterwards.
+   * Values shorter than 6 characters are ignored.
+   */
+  registerSecrets(values: Iterable<string>): void {
+    this.#secrets.register(values);
+  }
+
+  /**
+   * Enforce ephemeral retention on a timer, so an idle store (no reads or writes) still
+   * retires expired transcripts. Runs {@link sweep} every `intervalMs` (default: the
+   * retention window, clamped to [1s, {@link MAX_TIMER_DELAY_MS}]) on an unref'd timer;
+   * call the returned function to stop. An explicit interval above the timer limit is
+   * rejected (Node would clamp it to 1ms and spin). A failing sweep never escapes the
+   * timer: it is handed to `onError` (default: ignored) and retried on the next interval.
+   */
+  startRetentionSweeper(
+    intervalMs: number = Math.min(MAX_TIMER_DELAY_MS, Math.max(1000, this.#ephemeralRetentionMs)),
+    onError: (error: unknown) => void = () => {},
+  ): () => void {
+    if (!(Number.isFinite(intervalMs) && intervalMs > 0 && intervalMs <= MAX_TIMER_DELAY_MS)) {
+      throw new RangeError(
+        `retention sweep interval must be a finite number in (0, ${MAX_TIMER_DELAY_MS}], got ${intervalMs}`,
+      );
+    }
+    const timer = setInterval(() => {
+      try {
+        this.sweep();
+      } catch (error) {
+        // Transient failures (e.g. SQLITE_BUSY) are reported and retried next interval.
+        onError(error);
+      }
+    }, intervalMs);
+    timer.unref?.();
+    return () => clearInterval(timer);
   }
 
   /** The completed-ephemeral retention window in ms. */
@@ -646,6 +799,7 @@ export class TranscriptStore {
    * the stored metadata row.
    */
   open(stream: string, lifecycle: TranscriptLifecycle): TranscriptStream {
+    this.#expire();
     this.#db.run(
       `INSERT INTO ${TRANSCRIPT_STREAM_TABLE} (stream, lifecycle, status, created_at, next_offset)
        VALUES (?, ?, 'open', ?, 0)
@@ -699,13 +853,44 @@ export class TranscriptStore {
             `transcript offset must be a non-negative safe integer below Number.MAX_SAFE_INTEGER, got ${entry.offset}`,
           );
         }
+        const exists = this.#db.all(
+          `SELECT 1 FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset = ?`,
+          [stream, entry.offset],
+        );
+        if (exists.length > 0) continue;
+        // Cross-chunk redaction only re-scans the chunks *before* an offset, so a chunk
+        // inserted behind an already-stored later chunk could leave a split secret's
+        // tail unredacted at rest. Fail closed: offsets must be appended monotonically.
+        const later = this.#db.all<{ chunk_offset: number }>(
+          `SELECT chunk_offset FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset > ? LIMIT 1`,
+          [stream, entry.offset],
+        );
+        if (later.length > 0) {
+          throw new RangeError(
+            `transcript offset ${entry.offset} is behind already-recorded offset ${later[0]?.chunk_offset}; offsets must be appended in order`,
+          );
+        }
+        const prior = this.#carryOver(stream, entry.offset);
+        const redacted = this.#redactChunk(stream, prior, entry.offset, String(entry.chunk));
+        const storedChunks = new Map(prior.map((row) => [row.chunk_offset, row.chunk]));
+        for (const { offset, chunk } of redacted.previous) {
+          // A row absent from `prior` is a held row stored empty.
+          if (chunk !== (storedChunks.get(offset) ?? "")) {
+            this.#db.run(`UPDATE ${TRANSCRIPT_CHUNK_TABLE} SET chunk = ? WHERE stream = ? AND chunk_offset = ?`, [
+              chunk,
+              stream,
+              offset,
+            ]);
+          }
+        }
         const { changes } = this.#db.run(
           `INSERT INTO ${TRANSCRIPT_CHUNK_TABLE} (stream, chunk_offset, chunk, appended_at)
            VALUES (?, ?, ?, ?)
            ON CONFLICT(stream, chunk_offset) DO NOTHING`,
-          [stream, entry.offset, entry.chunk, at],
+          [stream, entry.offset, redacted.chunk, at],
         );
         written += changes;
+        this.#snapshotCarry(stream);
       }
       this.#refreshWindow(stream);
       return written;
@@ -749,6 +934,7 @@ export class TranscriptStore {
    * the durable transcript.
    */
   since(stream: string, from: number): TranscriptSlice {
+    this.#expire();
     if (!isNonNegInt(from)) {
       throw new RangeError(`since(from) requires a non-negative safe integer, got ${from}`);
     }
@@ -772,6 +958,7 @@ export class TranscriptStore {
 
   /** Read a stream's whole durable transcript in offset order. */
   read(stream: string): TranscriptChunk[] {
+    this.#expire();
     return this.#db
       .all<DbChunkRow>(
         `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? ORDER BY chunk_offset`,
@@ -837,8 +1024,18 @@ export class TranscriptStore {
             `transcript turn toolCalls must be an array, got ${JSON.stringify(turn.toolCalls)}`,
           );
         }
-        const content = stringifyJson(turn.content.map(toContentBlock), "content");
-        const toolCalls = stringifyJson(turn.toolCalls.map(toToolCall), "toolCalls");
+        const content = stringifyJson(
+          toArray(JSON.parse(stringifyJson(turn.content.map(toContentBlock), "content"))).map((b) =>
+            redactContentBlock(toContentBlock(b), this.#secrets),
+          ),
+          "content",
+        );
+        const toolCalls = stringifyJson(
+          toArray(JSON.parse(stringifyJson(turn.toolCalls.map(toToolCall), "toolCalls"))).map((c) =>
+            redactToolCall(toToolCall(c), this.#secrets),
+          ),
+          "toolCalls",
+        );
         const metrics = turn.metrics === undefined ? null : stringifyJson(toMetrics(turn.metrics), "metrics");
         let producedAt: number | null = null;
         if (turn.producedAt !== undefined) {
@@ -864,6 +1061,7 @@ export class TranscriptStore {
 
   /** Read a stream's whole turn-structured transcript in `sequence` order. */
   readTurns(stream: string): TranscriptTurn[] {
+    this.#expire();
     return this.#db
       .all<DbTurnRow>(
         `SELECT turn_sequence, loop_iteration, role, content, tool_calls, metrics, produced_at
@@ -896,6 +1094,11 @@ export class TranscriptStore {
       `DELETE FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset < ?`,
       [stream, before],
     );
+    // Truncation drops stored rows, not the pending redaction context: a secret whose
+    // start (and marker) was in a dropped row is still continued by the next chunk, so
+    // the held raw rows stay usable as context below the new floor.
+    const held = this.#rawCarry.get(stream);
+    if (held !== undefined) held.floor = Math.max(held.floor ?? 0, before);
     if (changes > 0) this.#refreshWindow(stream);
     return changes;
   }
@@ -927,6 +1130,7 @@ export class TranscriptStore {
         this.#db.run(`DELETE FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ?`, [stream]);
         this.#db.run(`DELETE FROM ${TRANSCRIPT_TURN_TABLE} WHERE stream = ?`, [stream]);
         this.#db.run(`DELETE FROM ${TRANSCRIPT_STREAM_TABLE} WHERE stream = ?`, [stream]);
+        this.#rawCarry.delete(stream);
       }
       return removed;
     });
@@ -934,6 +1138,7 @@ export class TranscriptStore {
 
   /** Look up a single stream's transcript metadata. */
   get(stream: string): TranscriptStream | undefined {
+    this.#expire();
     const rows = this.#db.all<DbStreamRow>(
       `SELECT ${STREAM_METADATA_SELECT} FROM ${STREAM_METADATA_FROM_ONE} WHERE s.stream = ?`,
       [stream, stream],
@@ -944,6 +1149,7 @@ export class TranscriptStore {
 
   /** Every stream's metadata, ordered by first open then stream id. */
   list(): TranscriptStream[] {
+    this.#expire();
     return this.#db
       .all<DbStreamRow>(
         `SELECT ${STREAM_METADATA_SELECT} FROM ${STREAM_METADATA_FROM_ALL} ORDER BY s.created_at, s.stream`,
@@ -953,8 +1159,243 @@ export class TranscriptStore {
 
   /** Number of tracked streams. */
   count(): number {
+    this.#expire();
     const rows = this.#db.all<{ n: number }>(`SELECT COUNT(*) AS n FROM ${TRANSCRIPT_STREAM_TABLE}`);
     return rows[0]?.n ?? 0;
+  }
+
+  /**
+   * Redact `chunk` (to be stored at `offset`) against the carry-over `prior` rows. When
+   * the raw text of exactly those rows is held in memory, the secret is found in raw text
+   * (exactly as if it arrived in one chunk); otherwise (e.g. after a restart) the stored,
+   * already-redacted rows are re-scanned and a marker's continuation is inferred, failing
+   * closed. Either way the raw carry-over is updated for the next append.
+   */
+  #redactChunk(
+    stream: string,
+    prior: DbChunkRow[],
+    offset: number,
+    chunk: string,
+  ): { chunk: string; previous: { offset: number; chunk: string }[] } {
+    let held = this.#rawCarry.get(stream);
+    this.#rawCarry.delete(stream); // re-inserted below: most recently used last
+    // Another store handle appended (and may have rewritten earlier rows) since this
+    // handle's last append: its raw carry is stale, so fall back to the stored rows.
+    if (held !== undefined && !this.#carryCurrent(stream, held, offset)) held = undefined;
+    if (held?.context !== undefined) {
+      // Overflowed carry with an open secret: infer its continuation from the held tail.
+      const result = redactRaw([held.context], chunk, this.#secrets, [], true);
+      const end = held.context.length + chunk.length;
+      if (chunk.length === 0 || result.spans.some((sp) => sp.end >= end)) {
+        // Still open: its marker exists only in this redacted context (truncation removed
+        // the stored one), so keep the bounded redacted context until the value ends.
+        const keep = Math.max(REDACTION_CARRY_WINDOW, this.#secrets.maxLength);
+        const carry: RawCarry = { rows: [], spans: [], last: offset, context: (held.context + result.chunk).slice(-keep) };
+        // An empty chunk ends nothing: the open secret's context is kept as is.
+        if (held.floor !== undefined) carry.floor = held.floor;
+        this.#rawCarry.set(stream, carry);
+      } else {
+        this.#holdCarry(stream, result, held.context.length, [], offset, chunk, held.floor);
+      }
+      return { chunk: result.chunk, previous: [] };
+    }
+    const heldRows = held?.rows ?? [];
+    // Align the held raw rows with the newest carry-over rows. `prior` is every non-empty
+    // stored row back to its oldest, so a held row newer than the next unmatched prior row
+    // but absent from `prior` was stored empty (wholly redacted): its raw text is still
+    // needed, so it is kept rather than discarding the raw carry-over.
+    let i = heldRows.length - 1;
+    let j = prior.length - 1;
+    let oldestMatched = heldRows.length;
+    while (i >= 0) {
+      const h = heldRows[i];
+      const p = prior[j];
+      if (h === undefined) break;
+      if (p !== undefined && h.offset === p.chunk_offset) {
+        j--;
+        oldestMatched = i;
+      } else if (p === undefined && held?.floor !== undefined && h.offset < (prior[j + 1]?.chunk_offset ?? offset)) {
+        // Past the stored rows of a truncated stream: a truncated row (no longer stored)
+        // or an empty one after it — their raw text is still the preceding context.
+        oldestMatched = i;
+      } else if (!(p !== undefined && h.offset > p.chunk_offset && h.offset < (prior[j + 1]?.chunk_offset ?? offset))) {
+        break;
+      }
+      i--;
+    }
+    // The raw run must start at a matched row: an empty row directly after the stored
+    // (redacted) prefix may continue a marker there, which only inference can extend.
+    i = oldestMatched - 1;
+    const stored = prior.slice(0, j + 1).map((r) => r.chunk);
+    const raw = heldRows.slice(i + 1);
+    const k = raw.length;
+    const storedLength = stored.reduce((n, t) => n + t.length, 0);
+    const dropped = heldRows.slice(0, i + 1).reduce((n, r) => n + r.raw.length, 0);
+    // Held spans, re-based onto the raw rows kept (after the stored prefix).
+    const keptSpans = k === 0 ? [] : (held?.spans ?? [])
+      .map((sp) => ({ ...sp, start: sp.start - dropped + storedLength, end: sp.end - dropped + storedLength }))
+      .filter((sp) => sp.end > storedLength)
+      // A span reaching back into the (redacted) stored prefix keeps its marker there.
+      .map((sp) => (sp.start < storedLength ? { ...sp, start: storedLength, continued: true } : sp));
+    // Wholly raw carry-over: find secrets exactly as if the text arrived in one chunk.
+    // Otherwise the stored prefix is already redacted, so a marker's continuation is
+    // inferred, failing closed.
+    const inferContinuation = k === 0 || stored.length > 0;
+    const result = redactRaw([...stored, ...raw.map((r) => r.raw)], chunk, this.#secrets, keptSpans, inferContinuation);
+    this.#holdCarry(stream, result, storedLength, raw, offset, chunk, held?.floor);
+    const offsets = [...prior.slice(0, j + 1).map((r) => r.chunk_offset), ...raw.map((r) => r.offset)];
+    return {
+      chunk: result.chunk,
+      previous: result.previous.map((chunk, n) => ({ offset: offsets[n] ?? -1, chunk })),
+    };
+  }
+
+  /**
+   * Whether `held` still describes storage: no row between its last append and `offset`,
+   * and every row it remembers (at or above the truncation floor) still stored exactly
+   * as this handle wrote it. Fails closed: a carry without a stored snapshot is stale.
+   */
+  #carryCurrent(stream: string, held: RawCarry, offset: number): boolean {
+    if (held.stored === undefined) return false;
+    const floor = held.floor ?? 0;
+    const stored = held.stored;
+    // Every row the carry remembers — snapshotted or raw-only — is checked, below the
+    // floor too: a truncation can be rolled back, or another handle can refill a
+    // truncated offset, and either makes the remembered raw text stale.
+    const offsets = [...new Set([...stored.keys(), ...held.rows.map((r) => r.offset)])];
+    const foreign = this.#db.all<{ chunk_offset: number }>(
+      `SELECT chunk_offset FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ? LIMIT 1`,
+      [stream, held.last + 1, offset - 1],
+    );
+    if (foreign.length > 0) return false;
+    const actual = this.#rowsAt(stream, offsets);
+    return offsets.every((o) => {
+      const now = actual.get(o);
+      // Below the floor a remembered row may be gone (truncated), never different.
+      if (now === undefined && o < floor) return true;
+      return now === stored.get(o);
+    });
+  }
+
+  /**
+   * The stored text of exactly the rows at `offsets` (absent rows omitted), read in
+   * bounded batches — never the whole offset range, which empty chunks can make
+   * arbitrarily long.
+   */
+  #rowsAt(stream: string, offsets: readonly number[]): Map<number, string> {
+    const out = new Map<number, string>();
+    for (let i = 0; i < offsets.length; i += ROWS_AT_BATCH) {
+      const batch = offsets.slice(i, i + ROWS_AT_BATCH);
+      const rows = this.#db.all<{ chunk_offset: number; chunk: string }>(
+        `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset IN (${batch.map(() => "?").join(", ")})`,
+        [stream, ...batch],
+      );
+      for (const r of rows) out.set(r.chunk_offset, r.chunk);
+    }
+    return out;
+  }
+
+  /** Snapshot the stored text of the rows `stream`'s raw carry remembers (after a write). */
+  #snapshotCarry(stream: string): void {
+    const held = this.#rawCarry.get(stream);
+    if (held === undefined) return;
+    const offsets = new Set([...held.rows.map((r) => r.offset), held.last]);
+    const stored = this.#rowsAt(stream, [...offsets]);
+    // Replaced, never mutated in place: #atomic's rollback snapshot holds the old object.
+    this.#rawCarry.set(stream, { ...held, stored });
+  }
+
+  /** Diagnostics: the UTF-16 length of raw (unredacted) text held in memory for `stream`. */
+  rawCarryLength(stream: string): number {
+    const held = this.#rawCarry.get(stream);
+    return (held?.rows ?? []).reduce((n, r) => n + r.raw.length, 0) + (held?.context?.length ?? 0);
+  }
+
+  /**
+   * Hold the raw carry-over after redacting `chunk` at `offset`: the raw rows (after a
+   * redacted prefix of `prefixLength`) plus the chunk, and every span reaching them.
+   * Bounded including the new chunk: past {@link REDACTION_CARRY_MAX} the raw text is
+   * dropped — keeping only the redacted tail when a secret is still open at its end, so
+   * its continuation is redacted even if truncation removed the stored marker.
+   */
+  #holdCarry(
+    stream: string,
+    result: { chunk: string; previous: string[]; spans: RedactionSpan[] },
+    prefixLength: number,
+    raw: { offset: number; raw: string }[],
+    offset: number,
+    chunk: string,
+    floor: number | undefined,
+  ): void {
+    const rows = chunk.length > 0 ? [...raw, { offset, raw: chunk }] : raw;
+    const rawLength = rows.reduce((n, r) => n + r.raw.length, 0);
+    const end = prefixLength + rawLength;
+    let carry: RawCarry;
+    if (rawLength <= Math.max(REDACTION_CARRY_MAX, this.#secrets.maxLength)) {
+      const spans = result.spans
+        .map((sp) => ({ ...sp, start: sp.start - prefixLength, end: sp.end - prefixLength }))
+        .filter((sp) => sp.end > 0);
+      carry = { rows, spans, last: offset };
+    } else if (result.spans.some((sp) => sp.end >= end)) {
+      const redacted = result.previous.join("") + result.chunk;
+      const keep = Math.max(REDACTION_CARRY_WINDOW, this.#secrets.maxLength);
+      carry = { rows: [], spans: [], last: offset, context: redacted.slice(-keep) };
+    } else {
+      carry = { rows: [], spans: [], last: offset };
+    }
+    if (floor !== undefined) carry.floor = floor;
+    this.#rawCarry.set(stream, carry);
+    while (this.#rawCarry.size > RAW_CARRY_MAX_STREAMS) {
+      const oldest = this.#rawCarry.keys().next().value;
+      if (oldest === undefined) break;
+      this.#rawCarry.delete(oldest);
+    }
+  }
+
+  /**
+   * The stored chunks immediately preceding `offset` (oldest first), covering at least
+   * the redaction carry-over window — re-scanned with a new chunk so a secret split
+   * across a chunk boundary is still caught.
+   */
+  #carryOver(stream: string, offset: number): DbChunkRow[] {
+    const window = Math.max(REDACTION_CARRY_WINDOW, this.#secrets.maxLength);
+    // Bounded bulk tail reads (CARRY_MAX_ROWS per page), paged until the character
+    // window is covered: the row limit bounds each query, never the window itself, so
+    // many tiny chunks cannot push a split secret's start out of the carry-over. Empty
+    // chunks (compared with '' — SQLite's length() stops at a NUL) carry no text and are skipped, so they cannot hide a preceding marker.
+    const rows: DbChunkRow[] = [];
+    let total = 0;
+    let before = offset;
+    // Past the window, keep reading back (up to REDACTION_CARRY_MAX) until the oldest row
+    // read contains whitespace: the token run the new chunk may continue then starts
+    // inside the carry-over, so a long secret is re-scanned from its start.
+    const satisfied = () =>
+      total >= window && (total >= Math.max(window, REDACTION_CARRY_MAX) || /\s/.test(rows[0]?.chunk ?? " "));
+    while (!satisfied()) {
+      const page = this.#db.all<DbChunkRow>(
+        `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE}
+         WHERE stream = ? AND chunk_offset < ? AND chunk <> '' ORDER BY chunk_offset DESC LIMIT ?`,
+        [stream, before, CARRY_MAX_ROWS],
+      );
+      for (const row of page) {
+        if (satisfied()) break;
+        rows.unshift(row);
+        total += row.chunk.length;
+      }
+      const last = page[page.length - 1];
+      if (page.length < CARRY_MAX_ROWS || last === undefined) break;
+      before = last.chunk_offset;
+    }
+    return rows;
+  }
+
+  /**
+   * Enforce the ephemeral retention window on every read and write: expired completed
+   * ephemeral transcripts are retired before anything is served, so retention never
+   * depends on a host remembering to schedule {@link sweep} (nano-ide#683).
+   */
+  #expire(): void {
+    this.sweep();
   }
 
   /** Mark an ephemeral stream completed (idempotent), stamping `completed_at`. */
@@ -1012,6 +1453,9 @@ export class TranscriptStore {
    * whether or not an outer transaction is already open.
    */
   #atomic<T>(body: () => T): T {
+    // The in-memory raw carry-over mirrors what is stored, so it rolls back with the
+    // SAVEPOINT (entries, evictions and LRU order); its values are never mutated in place.
+    const carry = [...this.#rawCarry];
     this.#db.exec("SAVEPOINT nano_atomic");
     try {
       const result = body();
@@ -1020,6 +1464,8 @@ export class TranscriptStore {
     } catch (err) {
       this.#db.exec("ROLLBACK TO SAVEPOINT nano_atomic");
       this.#db.exec("RELEASE SAVEPOINT nano_atomic");
+      this.#rawCarry.clear();
+      for (const [stream, held] of carry) this.#rawCarry.set(stream, held);
       throw err;
     }
   }

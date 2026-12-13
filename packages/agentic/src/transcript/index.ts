@@ -33,6 +33,17 @@ export type {
 } from "./store.ts";
 
 export {
+  MIN_REGISTERED_SECRET_LENGTH,
+  REDACTION_CARRY_WINDOW,
+  SECRET_PATTERNS,
+  SecretRegistry,
+  redactAcross,
+  redactText,
+  redactValue,
+  redactionMarker,
+} from "./redact.ts";
+
+export {
   TRANSCRIPT_CHUNK_TABLE,
   TRANSCRIPT_SCHEMA_SQL,
   TRANSCRIPT_STREAM_TABLE,

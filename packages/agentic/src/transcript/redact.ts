@@ -195,17 +195,23 @@ const CONTINUATIONS: Readonly<Record<string, RegExp>> = {
  * and earlier appends may already have consumed part of the remainder — that progress
  * is not recoverable from the redacted text. So this fails closed: if `chunk` starts
  * with any proper suffix of a registered form (or is itself a prefix of one), that part
- * is treated as the secret's tail.
+ * is treated as the secret's tail — subject to a minimum overlap after non-registered markers.
  */
-function registeredContinuation(chunk: string, registered: readonly string[]): number {
+function registeredContinuation(chunk: string, registered: readonly string[], afterKind: string): number {
   if (chunk.length === 0) return 0;
+  // After a registered marker the hidden text is itself part of a registered value, so any
+  // overlap is the secret's tail (fail closed). After another kind's marker the link to a
+  // registered value is only inferred, so a short coincidental overlap (the `f` of `foo`)
+  // is benign text and must survive: require a non-trivial overlap.
+  const minOverlap = afterKind === REGISTERED_KIND ? 1 : MIN_REGISTERED_SECRET_LENGTH;
   let len = 0;
   for (const form of registeredForms(registered)) {
     for (let k = 1; k < form.length; k++) {
       const rest = form.slice(k);
       if (rest.length <= len) break; // shorter suffixes cannot extend the match
+      if (rest.length < minOverlap) break;
       if (chunk.startsWith(rest)) len = Math.max(len, rest.length);
-      else if (rest.startsWith(chunk)) len = Math.max(len, chunk.length);
+      else if (chunk.length >= minOverlap && rest.startsWith(chunk)) len = Math.max(len, chunk.length);
     }
   }
   return len;
@@ -247,7 +253,7 @@ export function redactAcross(
     const continuation =
       kind === "env" && QUOTED_ASSIGNMENT_OPEN.test(before) ? QUOTED_CONTINUATION : CONTINUATIONS[kind];
     const len = Math.max(
-      registeredContinuation(chunk, registry?.values() ?? []),
+      registeredContinuation(chunk, registry?.values() ?? [], kind),
       continuation === undefined ? 0 : (continuation.exec(chunk)?.[0].length ?? 0),
     );
     if (len > 0) {

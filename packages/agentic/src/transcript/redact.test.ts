@@ -500,3 +500,13 @@ test("a NUL-prefixed fragment still enters carry-over", () => {
   assert.ok(!out.replaceAll("[REDACTED:registered]", "").includes("registe"), out);
   assert.ok(!out.includes("credential"), out);
 });
+
+test("benign text after a non-registered marker keeps a short coincidental overlap with a registered value", async () => {
+  const { redactAcross, SecretRegistry } = await import("./redact.ts");
+  const registry = new SecretRegistry();
+  registry.register(["abcdef"]);
+  const prev = ["key [REDACTED:aws-access-key]"];
+  assert.equal(redactAcross(prev, " foo bar", registry).chunk, " foo bar");
+  assert.equal(redactAcross(prev, "foo bar", registry).chunk, "foo bar");
+  assert.equal(redactAcross(prev, "e", registry).chunk, "e");
+});

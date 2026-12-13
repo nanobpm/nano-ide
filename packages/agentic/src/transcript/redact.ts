@@ -52,13 +52,14 @@ const ENV_NAME =
 
 /**
  * Each quoted-assignment opener and the value characters it admits: everything up to its
- * own closing delimiter. A JSON-escaped quote (`\"`) also ends a single-quoted or
- * JSON-escaped value, so a JSON-encoded event stays well-formed.
+ * own closing delimiter. A JSON-escaped quote (`\"`) ends a JSON-escaped value; inside a
+ * single-quoted value an escape pair (`\"`, `\\`) is interior and consumed whole, so the
+ * secret is redacted through its closing `'` and a JSON-encoded event stays well-formed.
  */
 const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string }[] = [
   { open: '"', body: '[^"\\r\\n]' },
   { open: '\\\\"', body: '(?:(?!\\\\")[^"\\r\\n])' },
-  { open: "'", body: "(?:(?!\\\\\")[^'\\r\\n])" },
+  { open: "'", body: "(?:\\\\[^\\r\\n]|[^'\\r\\n\\\\])" },
 ];
 
 /** The known secret shapes. Exported so the test suite iterates the canonical list. */
@@ -73,7 +74,7 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
   { kind: "api-key", regex: /\bsk-[A-Za-z0-9_-]{16,}/g },
   { kind: "aws-access-key", regex: /\bAKIA[0-9A-Z]{16}/g },
   { kind: "jwt", regex: /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g },
-  { kind: "bearer", regex: /\bBearer\s+([A-Za-z0-9._~+/=-]{8,})/g, group: 1 },
+  { kind: "bearer", regex: /\bbearer\s+([A-Za-z0-9._~+/=-]{8,})/gi, group: 1 },
   {
     // The keyword must be a whole `_`-delimited segment of the name, all-upper or
     // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary

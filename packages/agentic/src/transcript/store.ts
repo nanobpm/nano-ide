@@ -35,6 +35,7 @@ import {
   type RedactionSpan,
   SecretRegistry,
   redactRaw,
+  redactText,
   redactValue,
 } from "./redact.ts";
 
@@ -474,6 +475,39 @@ function toToolCall(value: unknown): TranscriptToolCall {
   return out;
 }
 
+/** A JSON-parsed array (the round-tripped canonical blocks/tool calls). */
+function toArray(value: unknown): unknown[] {
+  if (!Array.isArray(value)) throw new TranscriptCorruptionError(`expected an array, got ${JSON.stringify(value)}`);
+  return value;
+}
+
+/**
+ * Redact a canonical content block's payload only. The envelope (its keys and the
+ * `contentType` discriminant) is schema, not data: redacting it (e.g. a registered
+ * secret equal to `object`) would make the stored turn unreadable.
+ */
+function redactContentBlock(block: TranscriptContentBlock, registry: SecretRegistry): TranscriptContentBlock {
+  const { contentType } = block;
+  if (block.text !== undefined) return { contentType, text: redactText(block.text, registry) };
+  if (block.documentReference !== undefined) {
+    return { contentType, documentReference: redactText(block.documentReference, registry) };
+  }
+  if ("object" in block) return { contentType, object: redactValue(block.object, registry) };
+  return { contentType };
+}
+
+/** Redact a canonical tool call's values and user-defined argument keys, never its envelope keys. */
+function redactToolCall(call: TranscriptToolCall, registry: SecretRegistry): TranscriptToolCall {
+  const args = redactValue(call.arguments, registry);
+  if (!isPlainObject(args)) throw new TranscriptCorruptionError("redacted tool call arguments must be an object");
+  return {
+    toolCallId: redactText(call.toolCallId, registry),
+    toolName: redactText(call.toolName, registry),
+    ...(call.elementId === undefined ? {} : { elementId: redactText(call.elementId, registry) }),
+    arguments: args,
+  };
+}
+
 function readMetric(source: Record<string, unknown>, key: keyof TranscriptTurnMetrics): number {
   const value = source[key];
   if (!isNonNegInt(value)) {
@@ -793,16 +827,17 @@ export class TranscriptStore {
         }
         const prior = this.#carryOver(stream, entry.offset);
         const redacted = this.#redactChunk(stream, prior, entry.offset, String(entry.chunk));
-        prior.forEach((row, i) => {
-          const rewritten = redacted.previous[i];
-          if (rewritten !== undefined && rewritten !== row.chunk) {
+        const storedChunks = new Map(prior.map((row) => [row.chunk_offset, row.chunk]));
+        for (const { offset, chunk } of redacted.previous) {
+          // A row absent from `prior` is a held row stored empty.
+          if (chunk !== (storedChunks.get(offset) ?? "")) {
             this.#db.run(`UPDATE ${TRANSCRIPT_CHUNK_TABLE} SET chunk = ? WHERE stream = ? AND chunk_offset = ?`, [
-              rewritten,
+              chunk,
               stream,
-              row.chunk_offset,
+              offset,
             ]);
           }
-        });
+        }
         const { changes } = this.#db.run(
           `INSERT INTO ${TRANSCRIPT_CHUNK_TABLE} (stream, chunk_offset, chunk, appended_at)
            VALUES (?, ?, ?, ?)
@@ -944,11 +979,15 @@ export class TranscriptStore {
           );
         }
         const content = stringifyJson(
-          redactValue(JSON.parse(stringifyJson(turn.content.map(toContentBlock), "content")), this.#secrets),
+          toArray(JSON.parse(stringifyJson(turn.content.map(toContentBlock), "content"))).map((b) =>
+            redactContentBlock(toContentBlock(b), this.#secrets),
+          ),
           "content",
         );
         const toolCalls = stringifyJson(
-          redactValue(JSON.parse(stringifyJson(turn.toolCalls.map(toToolCall), "toolCalls")), this.#secrets),
+          toArray(JSON.parse(stringifyJson(turn.toolCalls.map(toToolCall), "toolCalls"))).map((c) =>
+            redactToolCall(toToolCall(c), this.#secrets),
+          ),
           "toolCalls",
         );
         const metrics = turn.metrics === undefined ? null : stringifyJson(toMetrics(turn.metrics), "metrics");
@@ -1081,24 +1120,42 @@ export class TranscriptStore {
    * already-redacted rows are re-scanned and a marker's continuation is inferred, failing
    * closed. Either way the raw carry-over is updated for the next append.
    */
-  #redactChunk(stream: string, prior: DbChunkRow[], offset: number, chunk: string): { chunk: string; previous: string[] } {
+  #redactChunk(
+    stream: string,
+    prior: DbChunkRow[],
+    offset: number,
+    chunk: string,
+  ): { chunk: string; previous: { offset: number; chunk: string }[] } {
     const held = this.#rawCarry.get(stream);
     this.#rawCarry.delete(stream); // re-inserted below: most recently used last
     const heldRows = held?.rows ?? [];
-    // The newest `k` carry-over rows whose raw text is held (a run recorded since this
-    // store last lost its raw carry-over, e.g. a restart or a rolled-back batch).
-    let k = 0;
-    while (
-      k < prior.length &&
-      k < heldRows.length &&
-      heldRows[heldRows.length - 1 - k]?.offset === prior[prior.length - 1 - k]?.chunk_offset
-    ) {
-      k++;
+    // Align the held raw rows with the newest carry-over rows. `prior` is every non-empty
+    // stored row back to its oldest, so a held row newer than the next unmatched prior row
+    // but absent from `prior` was stored empty (wholly redacted): its raw text is still
+    // needed, so it is kept rather than discarding the raw carry-over.
+    let i = heldRows.length - 1;
+    let j = prior.length - 1;
+    let oldestMatched = heldRows.length;
+    while (i >= 0) {
+      const h = heldRows[i];
+      const p = prior[j];
+      if (h === undefined) break;
+      if (p !== undefined && h.offset === p.chunk_offset) {
+        j--;
+        oldestMatched = i;
+      } else if (!(p !== undefined && h.offset > p.chunk_offset && h.offset < (prior[j + 1]?.chunk_offset ?? offset))) {
+        break;
+      }
+      i--;
     }
-    const stored = prior.slice(0, prior.length - k).map((r) => r.chunk);
-    const raw = heldRows.slice(heldRows.length - k);
+    // The raw run must start at a matched row: an empty row directly after the stored
+    // (redacted) prefix may continue a marker there, which only inference can extend.
+    i = oldestMatched - 1;
+    const stored = prior.slice(0, j + 1).map((r) => r.chunk);
+    const raw = heldRows.slice(i + 1);
+    const k = raw.length;
     const storedLength = stored.reduce((n, t) => n + t.length, 0);
-    const dropped = heldRows.slice(0, heldRows.length - k).reduce((n, r) => n + r.raw.length, 0);
+    const dropped = heldRows.slice(0, i + 1).reduce((n, r) => n + r.raw.length, 0);
     // Held spans, re-based onto the raw rows kept (after the stored prefix).
     const keptSpans = k === 0 ? [] : (held?.spans ?? [])
       .map((sp) => ({ ...sp, start: sp.start - dropped + storedLength, end: sp.end - dropped + storedLength }))
@@ -1121,7 +1178,11 @@ export class TranscriptStore {
       if (oldest === undefined) break;
       this.#rawCarry.delete(oldest);
     }
-    return { chunk: result.chunk, previous: result.previous };
+    const offsets = [...prior.slice(0, j + 1).map((r) => r.chunk_offset), ...raw.map((r) => r.offset)];
+    return {
+      chunk: result.chunk,
+      previous: result.previous.map((chunk, n) => ({ offset: offsets[n] ?? -1, chunk })),
+    };
   }
 
   /**
@@ -1225,6 +1286,9 @@ export class TranscriptStore {
    * whether or not an outer transaction is already open.
    */
   #atomic<T>(body: () => T): T {
+    // The in-memory raw carry-over mirrors what is stored, so it rolls back with the
+    // SAVEPOINT (entries, evictions and LRU order); its values are never mutated in place.
+    const carry = [...this.#rawCarry];
     this.#db.exec("SAVEPOINT nano_atomic");
     try {
       const result = body();
@@ -1233,6 +1297,8 @@ export class TranscriptStore {
     } catch (err) {
       this.#db.exec("ROLLBACK TO SAVEPOINT nano_atomic");
       this.#db.exec("RELEASE SAVEPOINT nano_atomic");
+      this.#rawCarry.clear();
+      for (const [stream, held] of carry) this.#rawCarry.set(stream, held);
       throw err;
     }
   }

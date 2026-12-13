@@ -590,3 +590,79 @@ test("a fresh store over the same database (no raw carry-over) still redacts a s
   assert.ok(!out.includes("more"), out);
   assert.ok(out.includes(" end"), out);
 });
+
+test("a JSON-encoded single-quoted value with an escaped double quote is redacted to its closing quote", () => {
+  const text = JSON.stringify({ t: `DB_PASSWORD='ab"private-tail' end` });
+  for (let cut = 0; cut <= text.length; cut++) {
+    db.close();
+    db = openTestDb();
+    const out = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+    assert.ok(!out.includes("private-tail"), `cut ${cut}: ${out}`);
+    assert.ok(out.includes("end"), `cut ${cut}: ${out}`);
+  }
+  const whole = recordParts((db.close(), (db = openTestDb()), newStore()), [text]);
+  assert.doesNotThrow(() => JSON.parse(whole.split("\u0001")[1] ?? ""), whole);
+});
+
+for (const scheme of ["bearer", "BEARER", "BeArEr"]) {
+  test(`the bearer scheme is matched case-insensitively (${scheme})`, () => {
+    const out = recordParts(newStore(), [`Authorization: ${scheme} opaque-token-value-123\n`]);
+    assert.ok(!out.includes("opaque-token-value-123"), out);
+  });
+}
+
+for (const [label, secret] of [
+  ["object key", "object"],
+  ["arguments key", "arguments"],
+  ["contentType discriminant", "OBJECT"],
+  ["toolCallId key", "toolCallId"],
+  ["toolName key", "toolName"],
+] as const) {
+  test(`a registered secret equal to a turn envelope ${label} keeps the turn readable`, () => {
+    const store = newStore({ secrets: [secret] });
+    store.recordTurns("s", [
+      {
+        sequence: 0,
+        loopIteration: 0,
+        role: "TOOL_RESULT",
+        content: [
+          { contentType: "TEXT", text: `leak ${secret}` },
+          { contentType: "OBJECT", object: { [secret]: secret } },
+        ],
+        toolCalls: [{ toolCallId: "c", toolName: "sh", arguments: { cmd: `x ${secret}` } }],
+      },
+    ]);
+    const turns = store.readTurns("s");
+    assert.equal(turns.length, 1);
+    const served = JSON.stringify(turns[0]?.content.map((b) => [b.text, b.object])) + JSON.stringify(turns[0]?.toolCalls[0]?.arguments);
+    assert.ok(!served.includes(secret), served);
+  });
+}
+
+test("raw carry-over survives a row wholly redacted to empty", () => {
+  const out = recordParts(newStore({ secrets: ["ghp_abcdefghijklmnopqrst:private-suffix"] }), [
+    "ghp_abcdefghijklmnopqr",
+    "st",
+    ":pr",
+    "ivate-suffix end",
+  ]);
+  assert.ok(!out.includes("ivate"), out);
+  assert.ok(!out.includes("suffix"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("a failed record batch rolls back the raw carry-over with the database", () => {
+  const store = newStore({ secrets: ["ghp_abcdefghijklmnopqrst:private-suffix"] });
+  store.record("s", [{ offset: 0, chunk: "x ghp_abcdefghijklmnopqrst:private-" }]);
+  assert.throws(() =>
+    store.record("s", [
+      { offset: 1, chunk: "discarded" },
+      { offset: -1, chunk: "bad" },
+    ]),
+  );
+  store.record("s", [{ offset: 1, chunk: "suffix end" }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("suffix"), out);
+  assert.ok(!out.includes("discarded"), out);
+  assert.ok(out.includes(" end"), out);
+});

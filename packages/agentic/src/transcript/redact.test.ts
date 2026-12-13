@@ -1157,3 +1157,13 @@ test("a token after a JSON \\u-escaped control character is redacted (encoded bo
     assert.doesNotThrow(() => JSON.parse(out));
   }
 });
+
+test("a bearer token separated by a JSON \\u-escaped whitespace control is redacted (encoded separator class)", () => {
+  const secret = "abcdefgh12345678";
+  for (const ctl of ["\u000b", "\u000c", "\u001c", "\u001f"]) {
+    const encoded = JSON.stringify(`Bearer${ctl}${secret}`);
+    const out = redactText(encoded);
+    assert.ok(!out.includes(secret), `bearer leaked after ${JSON.stringify(ctl)}: ${out}`);
+    assert.doesNotThrow(() => JSON.parse(out));
+  }
+});

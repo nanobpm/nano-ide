@@ -130,8 +130,9 @@ function secretPatterns(jsonEnd: string | null): readonly SecretPattern[] {
   { kind: "aws-access-key", regex: new RegExp(`${BOUNDARY}AKIA[0-9A-Z]{16}`, "g") },
   // The payload may be short: an empty claims object `{}` encodes as `e30`.
   { kind: "jwt", regex: new RegExp(`${BOUNDARY}eyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{5,}`, "g") },
-  // The separator may be JSON-escaped whitespace (`Bearer\\t…` in an encoded event).
-  { kind: "bearer", regex: new RegExp(`${BOUNDARY}bearer(?:\\s|\\\\[nrtbf])+([A-Za-z0-9._~+/=-]{8,})`, "gi"), group: 1 },
+  // The separator may be JSON-escaped whitespace (`Bearer\\t…`, `Bearer\\u000b…` in an
+  // encoded event) — the same escape classes BOUNDARY accepts.
+  { kind: "bearer", regex: new RegExp(`${BOUNDARY}bearer(?:\\s|\\\\[nrtbf]|\\\\u00[01][0-9A-Fa-f])+([A-Za-z0-9._~+/=-]{8,})`, "gi"), group: 1 },
   {
     // The keyword must be a whole `_`-delimited segment of the name, all-upper or
     // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary

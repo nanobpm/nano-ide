@@ -55,7 +55,7 @@ const TOKEN_CHARS = "A-Za-z0-9_\\-.+/=~";
 const BOUNDARY = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrtbf]))";
 
 const ENV_NAME =
-  BOUNDARY + "(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*";
+  BOUNDARY + "(?:[A-Za-z0-9]*_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]*)*";
 
 /**
  * Each quoted-assignment opener and the value characters it admits: everything up to its
@@ -68,11 +68,13 @@ const ENV_NAME =
  * An unquoted assignment value's characters: anything but whitespace, quotes and
  * backslashes, plus interior backslash escape pairs — an escaped backslash or quote
  * (`\\`, `\"`, the JSON-encoded form of a raw `\` or `"`) or a backslash before any
- * other non-whitespace character. A JSON-escaped control character (`\n`, `\t`, …)
- * stands for whitespace and ends the value; a bare quote may be a JSON delimiter and
- * is never consumed.
+ * other non-whitespace character. A backslash-letter pair such as `\n` is consumed as
+ * part of the value: raw text (e.g. `env` output) cannot be told apart from a
+ * JSON-escaped event, and in raw text the pair is password data — so the value fails
+ * closed (over-redacting past a JSON-escaped newline is safe). A bare quote may be a
+ * JSON delimiter and is never consumed.
  */
-const UNQUOTED_BODY = '(?:[^\\s"\'\\\\]|\\\\[\\\\"]|\\\\[^\\s"\'\\\\nrtbf])';
+const UNQUOTED_BODY = '(?:[^\\s"\'\\\\]|\\\\[^\\s\'])';
 
 const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string }[] = [
   { open: '"', body: '(?:\\\\[^\\r\\n]|[^"\\r\\n\\\\])' },

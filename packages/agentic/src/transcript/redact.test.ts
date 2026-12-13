@@ -903,3 +903,33 @@ for (const [label, evict] of [["restart", false], ["raw-carry eviction", true]] 
     assert.ok(out.includes(" end"), out);
   });
 }
+
+test("secret names with leading, trailing or repeated underscores are redacted whole and split", () => {
+  for (const name of ["_API_KEY", "API_KEY_", "MY__TOKEN", "__secret__"]) {
+    const text = `${name}=private-credential end`;
+    const direct = redactText(text);
+    assert.ok(!direct.includes("private-credential"), direct);
+    assert.ok(direct.includes(" end"), direct);
+    db.close();
+    db = openTestDb();
+    const cut = text.indexOf("private") + 3;
+    const stored = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+    assert.ok(!stored.includes("credential"), stored);
+    assert.ok(stored.includes(" end"), stored);
+  }
+});
+
+test("a raw backslash-letter pair inside an unquoted value is secret data, not whitespace", () => {
+  for (const letter of ["n", "r", "t", "b", "f"]) {
+    const text = `DB_PASSWORD=prefix\\${letter}ewsecret end`;
+    const direct = redactText(text);
+    assert.ok(!direct.includes("ewsecret"), direct);
+    assert.ok(direct.includes(" end"), direct);
+    db.close();
+    db = openTestDb();
+    const cut = text.indexOf("\\") + 1;
+    const stored = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+    assert.ok(!stored.includes("ewsecret"), stored);
+    assert.ok(stored.includes(" end"), stored);
+  }
+});

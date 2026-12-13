@@ -1147,3 +1147,13 @@ function registryOf(secret: string): SecretRegistry {
   registry.register([secret]);
   return registry;
 }
+
+test("a token after a JSON \\u-escaped control character is redacted (encoded boundary class)", () => {
+  const token = "gho_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
+  for (const ctl of ["\u0000", "\u0001", "\u001f", "\u000b"]) {
+    const encoded = JSON.stringify(`x${ctl}${token}`);
+    const out = redactText(encoded);
+    assert.ok(!out.includes(token), `token leaked after ${JSON.stringify(ctl)}: ${out}`);
+    assert.doesNotThrow(() => JSON.parse(out));
+  }
+});

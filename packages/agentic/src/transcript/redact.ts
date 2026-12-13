@@ -49,9 +49,10 @@ const TOKEN_CHARS = "A-Za-z0-9_\\-.+/=~";
 /**
  * The start-of-token boundary every shape uses: no word character before it — or a
  * JSON-escaped control character (`\\n`, `\\t`, …), whose escape letter is a word
- * character in a serialized event yet stands for whitespace. The escape is not consumed.
+ * character in a serialized event yet stands for whitespace — or a `\\u00XX`-escaped
+ * control character (U+0000–U+001F). The escape is not consumed.
  */
-const BOUNDARY = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrtbf]))";
+const BOUNDARY = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrtbf])|(?<=\\\\u00[01][0-9A-Fa-f]))";
 
 /**
  * A secret-bearing assignment name: TOKEN/SECRET/PASSWORD/KEY as a `_`-delimited segment

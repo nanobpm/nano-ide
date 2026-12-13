@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { RAW_CARRY_MAX_STREAMS, TranscriptStore } from "./store.ts";
-import { REDACTION_CARRY_MAX, redactText } from "./redact.ts";
+import { REDACTION_CARRY_MAX, SecretRegistry, redactText } from "./redact.ts";
 import { TRANSCRIPT_CHUNK_TABLE, TRANSCRIPT_TURN_TABLE } from "./schema.ts";
 import { encodeTranscriptEvent, parseTranscriptEvent } from "./events.ts";
 import { openTestDb, type TestDb } from "./test-db.ts";
@@ -932,4 +932,38 @@ test("a raw backslash-letter pair inside an unquoted value is secret data, not w
     assert.ok(!stored.includes("ewsecret"), stored);
     assert.ok(stored.includes(" end"), stored);
   }
+});
+
+test("an unterminated quoted assignment inside a JSON event keeps the event parseable", () => {
+  for (const content of ["DB_PASSWORD='private-credential", "API_KEY=\"private-credential", "TOKEN=private-credential"]) {
+    const out = redactText(JSON.stringify({ content }));
+    assert.doesNotMatch(out, /private-credential/);
+    assert.equal(typeof JSON.parse(out).content, "string", out);
+  }
+  // A terminated single-quoted raw value still redacts through an interior double quote.
+  assert.equal(redactText(`PASSWORD='a"b c'`), `PASSWORD='[REDACTED:env]'`);
+});
+
+test("a registered value ending or starting with a quote does not consume JSON delimiters", () => {
+  for (const secret of ['abcdef"', '"abcdef', "abcdef\\"]) {
+    const registry = new SecretRegistry();
+    registry.register([secret]);
+    const encoded = JSON.stringify({ content: "abcdef" });
+    assert.ok(JSON.parse(redactText(encoded, registry)), secret);
+    // The plaintext secret's characters are still redacted.
+    assert.doesNotMatch(redactText(`x ${secret} y`, registry), /abcdef/);
+  }
+});
+
+test("an outer rollback of a handle's write cannot let its stale raw carry overwrite another handle's row", () => {
+  const a = newStore();
+  const b = newStore();
+  a.record("s", [{ offset: 0, chunk: "ghp_abcdefghijklmnopqr" }]);
+  db.exec("BEGIN");
+  a.record("s", [{ offset: 1, chunk: " " }]);
+  db.exec("ROLLBACK");
+  b.record("s", [{ offset: 1, chunk: "st" }]);
+  a.record("s", [{ offset: 2, chunk: "uvwxyz" }]);
+  const bytes = allBytes(a, "s");
+  assert.doesNotMatch(bytes, /ghp_|abcdefghij/);
 });

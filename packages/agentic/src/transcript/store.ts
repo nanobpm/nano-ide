@@ -678,6 +678,13 @@ interface RawCarry {
    * against, failing closed — independent of the stored rows, which truncation may remove.
    */
   context?: string;
+  /**
+   * The stored (redacted) text of every held row and of `last`, as this handle wrote it.
+   * Reuse of the carry requires the stored rows to still match: a caller's outer
+   * transaction can roll back this handle's writes (and another handle can then reuse
+   * those offsets) without this handle observing it.
+   */
+  stored?: ReadonlyMap<number, string>;
 }
 
 /** The largest delay Node/browser timers honour (2^31-1 ms); larger values clamp to 1ms. */
@@ -858,6 +865,7 @@ export class TranscriptStore {
           [stream, entry.offset, redacted.chunk, at],
         );
         written += changes;
+        this.#snapshotCarry(stream);
       }
       this.#refreshWindow(stream);
       return written;
@@ -1148,15 +1156,7 @@ export class TranscriptStore {
     this.#rawCarry.delete(stream); // re-inserted below: most recently used last
     // Another store handle appended (and may have rewritten earlier rows) since this
     // handle's last append: its raw carry is stale, so fall back to the stored rows.
-    if (
-      held !== undefined &&
-      this.#db.all(
-        `SELECT 1 FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ? LIMIT 1`,
-        [stream, held.last + 1, offset - 1],
-      ).length > 0
-    ) {
-      held = undefined;
-    }
+    if (held !== undefined && !this.#carryCurrent(stream, held, offset)) held = undefined;
     if (held?.context !== undefined) {
       // Overflowed carry with an open secret: infer its continuation from the held tail.
       const result = redactRaw([held.context], chunk, this.#secrets, [], true);
@@ -1223,6 +1223,41 @@ export class TranscriptStore {
       chunk: result.chunk,
       previous: result.previous.map((chunk, n) => ({ offset: offsets[n] ?? -1, chunk })),
     };
+  }
+
+  /**
+   * Whether `held` still describes storage: no row between its last append and `offset`,
+   * and every row it remembers (at or above the truncation floor) still stored exactly
+   * as this handle wrote it. Fails closed: a carry without a stored snapshot is stale.
+   */
+  #carryCurrent(stream: string, held: RawCarry, offset: number): boolean {
+    if (held.stored === undefined) return false;
+    const floor = held.floor ?? 0;
+    const offsets = [...held.stored.keys()].filter((o) => o >= floor);
+    const from = Math.min(held.last + 1, ...offsets);
+    const rows = this.#db.all<{ chunk_offset: number; chunk: string }>(
+      `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ?`,
+      [stream, from, offset - 1],
+    );
+    const actual = new Map(rows.map((r) => [r.chunk_offset, r.chunk]));
+    if (rows.some((r) => r.chunk_offset > held.last)) return false;
+    return offsets.every((o) => actual.get(o) === held.stored?.get(o));
+  }
+
+  /** Snapshot the stored text of the rows `stream`'s raw carry remembers (after a write). */
+  #snapshotCarry(stream: string): void {
+    const held = this.#rawCarry.get(stream);
+    if (held === undefined) return;
+    const offsets = new Set([...held.rows.map((r) => r.offset), held.last]);
+    const lo = Math.min(...offsets);
+    const rows = this.#db.all<{ chunk_offset: number; chunk: string }>(
+      `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ?`,
+      [stream, lo, held.last],
+    );
+    const stored = new Map<number, string>();
+    for (const r of rows) if (offsets.has(r.chunk_offset)) stored.set(r.chunk_offset, r.chunk);
+    // Replaced, never mutated in place: #atomic's rollback snapshot holds the old object.
+    this.#rawCarry.set(stream, { ...held, stored });
   }
 
   /** Diagnostics: the UTF-16 length of raw (unredacted) text held in memory for `stream`. */

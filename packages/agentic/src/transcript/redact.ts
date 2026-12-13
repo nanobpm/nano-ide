@@ -58,7 +58,7 @@ const ENV_NAME =
   BOUNDARY + "(?:[A-Za-z0-9]*_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]*)*";
 
 /**
- * Each quoted-assignment opener and the value characters it admits: everything up to its
+ * Each quoted-assignment opener and the value characters it admits (`value`: the whole value run, when not just `body+`): everything up to its
  * own closing delimiter. A backslash escape pair inside the value (`\"`, `\'`, `\\`) is
  * interior and consumed whole, in raw and JSON-escaped text alike (in a JSON-escaped value
  * an escaped raw quote is `\\\"`), so the secret is redacted through its real closing
@@ -76,7 +76,7 @@ const ENV_NAME =
  */
 const UNQUOTED_BODY = '(?:[^\\s"\'\\\\]|\\\\[^\\s\'])';
 
-const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string }[] = [
+const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string; readonly value?: string }[] = [
   { open: '"', body: '(?:\\\\[^\\r\\n]|[^"\\r\\n\\\\])' },
   {
     open: '\\\\"',
@@ -85,7 +85,13 @@ const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string }[
   // A JSON-escaped backslash before an apostrophe (`\\'`) is the encoded form of an
   // escaped apostrophe (`\'`): interior, so the value runs to its real closing quote
   // (in a raw value it is an escaped backslash then the close — over-redacting is safe).
-  { open: "'", body: "(?:\\\\\\\\'|\\\\[^\\r\\n]|[^'\\r\\n\\\\])" },
+  // A terminated value may hold raw double quotes; an unterminated one stops before a bare
+  // `"`, which may be the enclosing JSON string's closing delimiter.
+  {
+    open: "'",
+    body: "(?:\\\\\\\\'|\\\\[^\\r\\n]|[^'\\r\\n\\\\])",
+    value: "(?:(?:\\\\\\\\'|\\\\[^\\r\\n]|[^'\\r\\n\\\\])+(?=')|(?:\\\\\\\\'|\\\\[^\\r\\n]|[^'\"\\r\\n\\\\])+)",
+  },
 ];
 
 /** The known secret shapes. Exported so the test suite iterates the canonical list. */
@@ -114,9 +120,9 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
   // A quoted assignment value (`PASSWORD="hunter 2"`, `KEY='…'`, JSON-escaped `\"…\"`):
   // the contents are redacted through the *matching* closing delimiter (an apostrophe
   // inside a double-quoted value is part of the secret), the delimiters kept.
-  ...QUOTED_OPENERS.map(({ open, body }) => ({
+  ...QUOTED_OPENERS.map(({ open, body, value }) => ({
     kind: "env",
-    regex: new RegExp(`${ENV_NAME}=${open}((?!\\[REDACTED:)${body}+)`, "g"),
+    regex: new RegExp(`${ENV_NAME}=${open}((?!\\[REDACTED:)${value ?? `${body}+`})`, "g"),
     group: 1,
   })),
 ];
@@ -167,16 +173,28 @@ function findSpans(text: string, registered: readonly string[]): Span[] {
       spans.push({ start, end: start + part.length, kind });
     }
   }
+  const escaped = new Set(registered.map((v) => JSON.stringify(v).slice(1, -1)));
   for (const value of registeredForms(registered)) {
+    // A raw form differing from its escaped form may meet JSON-encoded text: its edge
+    // quotes (and a trailing backslash) can be the enclosing string's delimiter or an
+    // escape's lead, so they are kept — the secret's characters are still redacted.
+    const [lead, trail] = escaped.has(value) ? [0, 0] : jsonEdges(value);
     let from = 0;
     for (;;) {
       const at = text.indexOf(value, from);
       if (at < 0) break;
-      spans.push({ start: at, end: at + value.length, kind: REGISTERED_KIND });
+      if (value.length - lead - trail > 0) {
+        spans.push({ start: at + lead, end: at + value.length - trail, kind: REGISTERED_KIND });
+      }
       from = at + 1;
     }
   }
   return mergeSpans(spans);
+}
+
+/** How many edge characters of a raw registered form to keep: a leading `"`, a trailing `"` or `\\`. */
+function jsonEdges(value: string): [number, number] {
+  return [value.startsWith('"') ? 1 : 0, /["\\]$/.test(value) ? 1 : 0];
 }
 
 /**

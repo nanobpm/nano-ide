@@ -613,6 +613,9 @@ export class TranscriptLifecycleError extends Error {
 /** The most stored rows {@link TranscriptStore} re-reads as redaction carry-over per append. */
 export const CARRY_MAX_ROWS = 256;
 
+/** The largest delay Node/browser timers honour (2^31-1 ms); larger values clamp to 1ms. */
+export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
 export class TranscriptStore {
   readonly #db: SqliteDb;
   readonly #ephemeralRetentionMs: number;
@@ -644,13 +647,28 @@ export class TranscriptStore {
   /**
    * Enforce ephemeral retention on a timer, so an idle store (no reads or writes) still
    * retires expired transcripts. Runs {@link sweep} every `intervalMs` (default: the
-   * retention window, at least 1s) on an unref'd timer; call the returned function to stop.
+   * retention window, clamped to [1s, {@link MAX_TIMER_DELAY_MS}]) on an unref'd timer;
+   * call the returned function to stop. An explicit interval above the timer limit is
+   * rejected (Node would clamp it to 1ms and spin). A failing sweep never escapes the
+   * timer: the sweeper stops itself and hands the error to `onError` (default: ignored).
    */
-  startRetentionSweeper(intervalMs: number = Math.max(1000, this.#ephemeralRetentionMs)): () => void {
-    if (!(Number.isFinite(intervalMs) && intervalMs > 0)) {
-      throw new RangeError(`retention sweep interval must be a finite positive number, got ${intervalMs}`);
+  startRetentionSweeper(
+    intervalMs: number = Math.min(MAX_TIMER_DELAY_MS, Math.max(1000, this.#ephemeralRetentionMs)),
+    onError: (error: unknown) => void = () => {},
+  ): () => void {
+    if (!(Number.isFinite(intervalMs) && intervalMs > 0 && intervalMs <= MAX_TIMER_DELAY_MS)) {
+      throw new RangeError(
+        `retention sweep interval must be a finite number in (0, ${MAX_TIMER_DELAY_MS}], got ${intervalMs}`,
+      );
     }
-    const timer = setInterval(() => this.sweep(), intervalMs);
+    const timer = setInterval(() => {
+      try {
+        this.sweep();
+      } catch (error) {
+        clearInterval(timer);
+        onError(error);
+      }
+    }, intervalMs);
     timer.unref?.();
     return () => clearInterval(timer);
   }

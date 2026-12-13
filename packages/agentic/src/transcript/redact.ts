@@ -229,7 +229,10 @@ export function redactAcross(
  * so `toJSON()`, boxed strings and class instances cannot emit unscanned text at
  * serialisation time. Output objects are null-prototype, so a `__proto__` key stays
  * an own property. When two keys redact to the same name the later one is kept under
- * a numbered suffix, so no value is silently dropped.
+ * a numbered suffix (`<key>#2`, `#3`, … — the first free name in insertion order),
+ * so no value is silently dropped. Suffixed names are order-dependent and may coincide
+ * with a literal input key spelt the same way; the suffix loop then moves on, so
+ * values are never overwritten, but readers must not infer provenance from the suffix.
  */
 export function redactValue(value: unknown, registry?: SecretRegistry): unknown {
   if (typeof value === "string") return redactText(value, registry);

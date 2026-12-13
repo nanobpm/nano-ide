@@ -301,6 +301,44 @@ test("an idle store retires expired ephemeral transcripts via the retention swee
   assert.equal(raw.length, 0);
 });
 
+test("the default sweep interval is clamped to the timer limit for long retention windows", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const store = newStore({ retentionMs: 30 * 24 * 3600 * 1000 });
+  let sweeps = 0;
+  store.sweep = () => {
+    sweeps++;
+    return [];
+  };
+  const stop = store.startRetentionSweeper();
+  t.mock.timers.tick(1000);
+  assert.equal(sweeps, 0);
+  t.mock.timers.tick(2 ** 31 - 1);
+  stop();
+  assert.equal(sweeps, 1);
+});
+
+test("an explicit sweep interval above the timer limit is rejected", () => {
+  const store = newStore();
+  assert.throws(() => store.startRetentionSweeper(2 ** 31), RangeError);
+});
+
+test("a failing sweep stops the sweeper and reports instead of throwing", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const store = newStore();
+  let sweeps = 0;
+  store.sweep = () => {
+    sweeps++;
+    throw new Error("db closed");
+  };
+  const errors: unknown[] = [];
+  const stop = store.startRetentionSweeper(1000, (e) => errors.push(e));
+  t.mock.timers.tick(1000);
+  t.mock.timers.tick(1000);
+  stop();
+  assert.equal(sweeps, 1);
+  assert.equal(errors.length, 1);
+});
+
 test("carry-over reads a bounded tail in one query regardless of history", () => {
   const store = newStore();
   let queries = 0;

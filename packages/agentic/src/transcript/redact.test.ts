@@ -14,6 +14,7 @@ beforeEach(() => {
 
 function newStore(opts: { secrets?: string[]; retentionMs?: number; clock?: { now(): number } } = {}): TranscriptStore {
   const store = new TranscriptStore(db, {
+    retentionSweep: false,
     secrets: opts.secrets,
     ephemeralRetentionMs: opts.retentionMs,
     clock: opts.clock,
@@ -966,4 +967,52 @@ test("an outer rollback of a handle's write cannot let its stale raw carry overw
   a.record("s", [{ offset: 2, chunk: "uvwxyz" }]);
   const bytes = allBytes(a, "s");
   assert.doesNotMatch(bytes, /ghp_|abcdefghij/);
+});
+
+test("credential names with an upper-case keyword glued to a prefix are redacted (PGPASSWORD, GHTOKEN, APIKEY)", () => {
+  for (const name of ["PGPASSWORD", "GHTOKEN", "APIKEY", "MYSQL_ROOTPASSWORD"]) {
+    const text = `${name}=postgres-credential end`;
+    const direct = redactText(text);
+    assert.ok(!direct.includes("postgres-credential"), direct);
+    const cut = text.indexOf("credential");
+    const stored = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+    assert.ok(!stored.includes("credential"), stored);
+  }
+  // Lower-case keywords stay whole segments: ordinary identifiers are untouched.
+  assert.equal(redactText("monkey=banana primaryKey=x"), "monkey=banana primaryKey=x");
+});
+
+test("a quoted value spanning a real newline is redacted through its closing quote, whole and split", () => {
+  for (const q of ['"', "'"]) {
+    const text = `DB_PASSWORD=${q}first\nprivate-tail${q} end`;
+    const direct = redactText(text);
+    assert.ok(!direct.includes("private-tail"), direct);
+    assert.ok(direct.includes(" end"), direct);
+    const cut = text.indexOf("private");
+    const stored = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+    assert.ok(!stored.includes("private-tail"), stored);
+    assert.ok(stored.includes(" end"), stored);
+  }
+});
+
+test("a single-quoted value never runs past its enclosing JSON string into a later field", () => {
+  const encoded = JSON.stringify({ content: "PASSWORD='private-credential", callId: "don't" });
+  const direct = redactText(encoded);
+  assert.ok(!direct.includes("private-credential"), direct);
+  assert.equal(JSON.parse(direct).callId, "don't");
+});
+
+test("appends after a text prefix and many empty chunks read a bounded number of rows", () => {
+  const store = newStore();
+  store.record("s", [{ offset: 0, chunk: "hello world " }]);
+  const all = db.all.bind(db);
+  let maxRows = 0;
+  db.all = <T,>(sql: string, params?: unknown[]): T[] => {
+    const rows = all<T>(sql, params);
+    maxRows = Math.max(maxRows, rows.length);
+    return rows;
+  };
+  for (let i = 1; i < 400; i++) store.record("s", [{ offset: i, chunk: "" }]);
+  db.all = all;
+  assert.ok(maxRows <= 4, `a single query returned ${maxRows} rows`);
 });

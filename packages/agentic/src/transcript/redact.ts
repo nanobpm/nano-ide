@@ -46,7 +46,6 @@ interface SecretPattern {
 /** Characters that continue a token (no quotes/backslashes, so JSON-encoded chunks stay well-formed). */
 const TOKEN_CHARS = "A-Za-z0-9_\\-.+/=~";
 
-/** A secret-bearing assignment name: TOKEN/SECRET/PASSWORD/KEY as a whole `_`-delimited segment. */
 /**
  * The start-of-token boundary every shape uses: no word character before it — or a
  * JSON-escaped control character (`\\n`, `\\t`, …), whose escape letter is a word
@@ -54,8 +53,15 @@ const TOKEN_CHARS = "A-Za-z0-9_\\-.+/=~";
  */
 const BOUNDARY = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrtbf]))";
 
+/**
+ * A secret-bearing assignment name: TOKEN/SECRET/PASSWORD/KEY as a `_`-delimited segment
+ * (API_KEY, client_secret) — or, upper-case, glued to an upper-case/digit prefix
+ * (PGPASSWORD, GHTOKEN, APIKEY). A lower-case keyword stays a whole segment, so ordinary
+ * identifiers (monkey, primaryKey, keyboard) never match.
+ */
 const ENV_NAME =
-  BOUNDARY + "(?:[A-Za-z0-9]*_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]*)*";
+  BOUNDARY +
+  "(?:[A-Za-z0-9]*_)*(?:[A-Z0-9]*(?:TOKEN|SECRET|PASSWORD|KEY)|token|secret|password|key)(?:_[A-Za-z0-9]*)*";
 
 /**
  * Each quoted-assignment opener and the value characters it admits (`value`: the whole value run, when not just `body+`): everything up to its
@@ -77,7 +83,7 @@ const ENV_NAME =
 const UNQUOTED_BODY = '(?:[^\\s"\'\\\\]|\\\\[^\\s\'])';
 
 const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string; readonly value?: string }[] = [
-  { open: '"', body: '(?:\\\\[^\\r\\n]|[^"\\r\\n\\\\])' },
+  { open: '"', body: '(?:\\\\[\\s\\S]|[^"\\\\])' },
   {
     open: '\\\\"',
     body: '(?:\\\\\\\\(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])|\\\\[^"\\\\\\r\\n]|[^"\\\\\\r\\n])',
@@ -85,12 +91,14 @@ const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string; r
   // A JSON-escaped backslash before an apostrophe (`\\'`) is the encoded form of an
   // escaped apostrophe (`\'`): interior, so the value runs to its real closing quote
   // (in a raw value it is an escaped backslash then the close — over-redacting is safe).
-  // A terminated value may hold raw double quotes; an unterminated one stops before a bare
-  // `"`, which may be the enclosing JSON string's closing delimiter.
+  // A terminated value may hold raw double quotes, except one followed by JSON structure
+  // (`,` `:` `}` `]`) — that is the enclosing JSON string's closing delimiter, and the
+  // value must not run on into a later field. An unterminated one stops before any bare `"`.
+  // Quoted values run through newlines to their closing delimiter (multiline passwords).
   {
     open: "'",
-    body: "(?:\\\\\\\\'|\\\\[^\\r\\n]|[^'\\r\\n\\\\])",
-    value: "(?:(?:\\\\\\\\'|\\\\[^\\r\\n]|[^'\\r\\n\\\\])+(?=')|(?:\\\\\\\\'|\\\\[^\\r\\n]|[^'\"\\r\\n\\\\])+)",
+    body: "(?:\\\\\\\\'|\\\\[\\s\\S]|\"(?![,:}\\]])|[^'\"\\\\])",
+    value: "(?:(?:\\\\\\\\'|\\\\[\\s\\S]|\"(?![,:}\\]])|[^'\"\\\\])+(?=')|(?:\\\\\\\\'|\\\\[\\s\\S]|[^'\"\\\\])+)",
   },
 ];
 

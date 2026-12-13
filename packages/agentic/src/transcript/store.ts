@@ -230,6 +230,16 @@ export interface TranscriptStoreOptions {
    * built-in secret shapes). More can be added later via {@link TranscriptStore.registerSecrets}.
    */
   secrets?: Iterable<string>;
+  /**
+   * Retention sweeper started by the constructor, so an idle store still retires expired
+   * ephemeral transcripts at rest without a host call. Default: on, at the default
+   * interval of {@link TranscriptStore.startRetentionSweeper}. `false` disables it (the
+   * host then owns scheduling); a number sets the interval in ms. Stop it with
+   * {@link TranscriptStore.close}.
+   */
+  retentionSweep?: boolean | number;
+  /** Receives an error thrown by the automatic retention sweep (default: ignored). */
+  onSweepError?: (error: unknown) => void;
 }
 
 const DEFAULT_EPHEMERAL_RETENTION_MS = 86_400_000;
@@ -690,6 +700,9 @@ interface RawCarry {
 /** The largest delay Node/browser timers honour (2^31-1 ms); larger values clamp to 1ms. */
 export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
+/** Max offsets per `IN (…)` lookup (well under SQLite's bound-parameter limit). */
+const ROWS_AT_BATCH = 500;
+
 export class TranscriptStore {
   readonly #db: SqliteDb;
   readonly #ephemeralRetentionMs: number;
@@ -709,6 +722,18 @@ export class TranscriptStore {
     this.#ephemeralRetentionMs = retentionMs;
     this.#clock = options.clock ?? systemClock;
     if (options.secrets !== undefined) this.#secrets.register(options.secrets);
+    const sweep = options.retentionSweep ?? true;
+    if (sweep !== false) {
+      this.#stopSweeper = this.startRetentionSweeper(sweep === true ? undefined : sweep, options.onSweepError);
+    }
+  }
+
+  #stopSweeper: (() => void) | undefined;
+
+  /** Stop the automatic retention sweeper (idempotent). The database is the caller's to close. */
+  close(): void {
+    this.#stopSweeper?.();
+    this.#stopSweeper = undefined;
   }
 
   /**
@@ -1234,14 +1259,31 @@ export class TranscriptStore {
     if (held.stored === undefined) return false;
     const floor = held.floor ?? 0;
     const offsets = [...held.stored.keys()].filter((o) => o >= floor);
-    const from = Math.min(held.last + 1, ...offsets);
-    const rows = this.#db.all<{ chunk_offset: number; chunk: string }>(
-      `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ?`,
-      [stream, from, offset - 1],
+    const foreign = this.#db.all<{ chunk_offset: number }>(
+      `SELECT chunk_offset FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ? LIMIT 1`,
+      [stream, held.last + 1, offset - 1],
     );
-    const actual = new Map(rows.map((r) => [r.chunk_offset, r.chunk]));
-    if (rows.some((r) => r.chunk_offset > held.last)) return false;
+    if (foreign.length > 0) return false;
+    const actual = this.#rowsAt(stream, offsets);
     return offsets.every((o) => actual.get(o) === held.stored?.get(o));
+  }
+
+  /**
+   * The stored text of exactly the rows at `offsets` (absent rows omitted), read in
+   * bounded batches — never the whole offset range, which empty chunks can make
+   * arbitrarily long.
+   */
+  #rowsAt(stream: string, offsets: readonly number[]): Map<number, string> {
+    const out = new Map<number, string>();
+    for (let i = 0; i < offsets.length; i += ROWS_AT_BATCH) {
+      const batch = offsets.slice(i, i + ROWS_AT_BATCH);
+      const rows = this.#db.all<{ chunk_offset: number; chunk: string }>(
+        `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset IN (${batch.map(() => "?").join(", ")})`,
+        [stream, ...batch],
+      );
+      for (const r of rows) out.set(r.chunk_offset, r.chunk);
+    }
+    return out;
   }
 
   /** Snapshot the stored text of the rows `stream`'s raw carry remembers (after a write). */
@@ -1249,13 +1291,7 @@ export class TranscriptStore {
     const held = this.#rawCarry.get(stream);
     if (held === undefined) return;
     const offsets = new Set([...held.rows.map((r) => r.offset), held.last]);
-    const lo = Math.min(...offsets);
-    const rows = this.#db.all<{ chunk_offset: number; chunk: string }>(
-      `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ?`,
-      [stream, lo, held.last],
-    );
-    const stored = new Map<number, string>();
-    for (const r of rows) if (offsets.has(r.chunk_offset)) stored.set(r.chunk_offset, r.chunk);
+    const stored = this.#rowsAt(stream, [...offsets]);
     // Replaced, never mutated in place: #atomic's rollback snapshot holds the old object.
     this.#rawCarry.set(stream, { ...held, stored });
   }

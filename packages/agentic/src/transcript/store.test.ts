@@ -19,6 +19,7 @@ beforeEach(() => {
 
 function newStore(opts: { retentionMs?: number; clock?: { now(): number } } = {}): TranscriptStore {
   const store = new TranscriptStore(db, {
+    retentionSweep: false,
     ephemeralRetentionMs: opts.retentionMs,
     clock: opts.clock,
   });
@@ -357,4 +358,23 @@ test("a fully-swept reattach is empty and gap-free (nothing was lost)", () => {
   const slice = store.since("eph", 0);
   assert.deepEqual(slice.entries, []);
   assert.equal(slice.gap, false);
+});
+
+test("the constructor starts a retention sweeper that close() stops; retentionSweep: false opts out", async () => {
+  let now = 0;
+  const clock = { now: () => now };
+  const store = new TranscriptStore(db, { ephemeralRetentionMs: 1, clock, retentionSweep: 5 });
+  store.ensureSchema();
+  store.flush("s", { since: () => ({ entries: [{ offset: 0, chunk: "x" }] }), nextOffset: 1 }, "ephemeral");
+  now = 1000;
+  await new Promise((r) => setTimeout(r, 30));
+  const n = db.all<{ n: number }>(`SELECT COUNT(*) AS n FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = 's'`)[0]?.n;
+  assert.equal(n, 0);
+  store.close();
+  const manual = new TranscriptStore(db, { ephemeralRetentionMs: 1, clock, retentionSweep: false });
+  manual.flush("t", { since: () => ({ entries: [{ offset: 0, chunk: "x" }] }), nextOffset: 1 }, "ephemeral");
+  now = 5000;
+  await new Promise((r) => setTimeout(r, 30));
+  const m = db.all<{ n: number }>(`SELECT COUNT(*) AS n FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = 't'`)[0]?.n;
+  assert.equal(m, 1);
 });

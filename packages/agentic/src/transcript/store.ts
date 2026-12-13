@@ -29,6 +29,7 @@ import {
   TRANSCRIPT_TURN_SCHEMA_SQL,
   TRANSCRIPT_TURN_TABLE,
 } from "./schema.ts";
+import { REDACTION_CARRY_WINDOW, SecretRegistry, redactAcross, redactValue } from "./redact.ts";
 
 /**
  * The minimal synchronous SQLite handle the store needs — structurally the same
@@ -216,6 +217,11 @@ export interface TranscriptStoreOptions {
   ephemeralRetentionMs?: number;
   /** Injectable clock for deterministic tests. Default {@link systemClock}. */
   clock?: Clock;
+  /**
+   * Exact secret values to redact from everything persisted (in addition to the
+   * built-in secret shapes). More can be added later via {@link TranscriptStore.registerSecrets}.
+   */
+  secrets?: Iterable<string>;
 }
 
 const DEFAULT_EPHEMERAL_RETENTION_MS = 86_400_000;
@@ -608,6 +614,7 @@ export class TranscriptStore {
   readonly #db: SqliteDb;
   readonly #ephemeralRetentionMs: number;
   readonly #clock: Clock;
+  readonly #secrets = new SecretRegistry();
 
   constructor(db: SqliteDb, options: TranscriptStoreOptions = {}) {
     const retentionMs = options.ephemeralRetentionMs ?? DEFAULT_EPHEMERAL_RETENTION_MS;
@@ -619,6 +626,16 @@ export class TranscriptStore {
     this.#db = db;
     this.#ephemeralRetentionMs = retentionMs;
     this.#clock = options.clock ?? systemClock;
+    if (options.secrets !== undefined) this.#secrets.register(options.secrets);
+  }
+
+  /**
+   * Register exact secret values (e.g. the credentials a worker resolved) so they are
+   * redacted to `[REDACTED:registered]` from every chunk and turn recorded afterwards.
+   * Values shorter than 6 characters are ignored.
+   */
+  registerSecrets(values: Iterable<string>): void {
+    this.#secrets.register(values);
   }
 
   /** The completed-ephemeral retention window in ms. */
@@ -646,6 +663,7 @@ export class TranscriptStore {
    * the stored metadata row.
    */
   open(stream: string, lifecycle: TranscriptLifecycle): TranscriptStream {
+    this.#expire();
     this.#db.run(
       `INSERT INTO ${TRANSCRIPT_STREAM_TABLE} (stream, lifecycle, status, created_at, next_offset)
        VALUES (?, ?, 'open', ?, 0)
@@ -699,11 +717,32 @@ export class TranscriptStore {
             `transcript offset must be a non-negative safe integer below Number.MAX_SAFE_INTEGER, got ${entry.offset}`,
           );
         }
+        const exists = this.#db.all(
+          `SELECT 1 FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset = ?`,
+          [stream, entry.offset],
+        );
+        if (exists.length > 0) continue;
+        const prior = this.#carryOver(stream, entry.offset);
+        const redacted = redactAcross(
+          prior.map((r) => r.chunk),
+          String(entry.chunk),
+          this.#secrets,
+        );
+        prior.forEach((row, i) => {
+          const rewritten = redacted.previous[i];
+          if (rewritten !== undefined && rewritten !== row.chunk) {
+            this.#db.run(`UPDATE ${TRANSCRIPT_CHUNK_TABLE} SET chunk = ? WHERE stream = ? AND chunk_offset = ?`, [
+              rewritten,
+              stream,
+              row.chunk_offset,
+            ]);
+          }
+        });
         const { changes } = this.#db.run(
           `INSERT INTO ${TRANSCRIPT_CHUNK_TABLE} (stream, chunk_offset, chunk, appended_at)
            VALUES (?, ?, ?, ?)
            ON CONFLICT(stream, chunk_offset) DO NOTHING`,
-          [stream, entry.offset, entry.chunk, at],
+          [stream, entry.offset, redacted.chunk, at],
         );
         written += changes;
       }
@@ -749,6 +788,7 @@ export class TranscriptStore {
    * the durable transcript.
    */
   since(stream: string, from: number): TranscriptSlice {
+    this.#expire();
     if (!isNonNegInt(from)) {
       throw new RangeError(`since(from) requires a non-negative safe integer, got ${from}`);
     }
@@ -772,6 +812,7 @@ export class TranscriptStore {
 
   /** Read a stream's whole durable transcript in offset order. */
   read(stream: string): TranscriptChunk[] {
+    this.#expire();
     return this.#db
       .all<DbChunkRow>(
         `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? ORDER BY chunk_offset`,
@@ -837,8 +878,14 @@ export class TranscriptStore {
             `transcript turn toolCalls must be an array, got ${JSON.stringify(turn.toolCalls)}`,
           );
         }
-        const content = stringifyJson(turn.content.map(toContentBlock), "content");
-        const toolCalls = stringifyJson(turn.toolCalls.map(toToolCall), "toolCalls");
+        const content = stringifyJson(
+          redactValue(turn.content.map(toContentBlock), this.#secrets),
+          "content",
+        );
+        const toolCalls = stringifyJson(
+          redactValue(turn.toolCalls.map(toToolCall), this.#secrets),
+          "toolCalls",
+        );
         const metrics = turn.metrics === undefined ? null : stringifyJson(toMetrics(turn.metrics), "metrics");
         let producedAt: number | null = null;
         if (turn.producedAt !== undefined) {
@@ -864,6 +911,7 @@ export class TranscriptStore {
 
   /** Read a stream's whole turn-structured transcript in `sequence` order. */
   readTurns(stream: string): TranscriptTurn[] {
+    this.#expire();
     return this.#db
       .all<DbTurnRow>(
         `SELECT turn_sequence, loop_iteration, role, content, tool_calls, metrics, produced_at
@@ -934,6 +982,7 @@ export class TranscriptStore {
 
   /** Look up a single stream's transcript metadata. */
   get(stream: string): TranscriptStream | undefined {
+    this.#expire();
     const rows = this.#db.all<DbStreamRow>(
       `SELECT ${STREAM_METADATA_SELECT} FROM ${STREAM_METADATA_FROM_ONE} WHERE s.stream = ?`,
       [stream, stream],
@@ -944,6 +993,7 @@ export class TranscriptStore {
 
   /** Every stream's metadata, ordered by first open then stream id. */
   list(): TranscriptStream[] {
+    this.#expire();
     return this.#db
       .all<DbStreamRow>(
         `SELECT ${STREAM_METADATA_SELECT} FROM ${STREAM_METADATA_FROM_ALL} ORDER BY s.created_at, s.stream`,
@@ -953,8 +1003,42 @@ export class TranscriptStore {
 
   /** Number of tracked streams. */
   count(): number {
+    this.#expire();
     const rows = this.#db.all<{ n: number }>(`SELECT COUNT(*) AS n FROM ${TRANSCRIPT_STREAM_TABLE}`);
     return rows[0]?.n ?? 0;
+  }
+
+  /**
+   * The stored chunks immediately preceding `offset` (oldest first), covering at least
+   * the redaction carry-over window — re-scanned with a new chunk so a secret split
+   * across a chunk boundary is still caught.
+   */
+  #carryOver(stream: string, offset: number): DbChunkRow[] {
+    const window = Math.max(REDACTION_CARRY_WINDOW, this.#secrets.maxLength);
+    const rows: DbChunkRow[] = [];
+    let total = 0;
+    let before = offset;
+    while (total < window) {
+      const row = this.#db.all<DbChunkRow>(
+        `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE}
+         WHERE stream = ? AND chunk_offset < ? ORDER BY chunk_offset DESC LIMIT 1`,
+        [stream, before],
+      )[0];
+      if (row === undefined) break;
+      rows.unshift(row);
+      total += row.chunk.length;
+      before = row.chunk_offset;
+    }
+    return rows;
+  }
+
+  /**
+   * Enforce the ephemeral retention window on every read and write: expired completed
+   * ephemeral transcripts are retired before anything is served, so retention never
+   * depends on a host remembering to schedule {@link sweep} (nano-ide#683).
+   */
+  #expire(): void {
+    this.sweep();
   }
 
   /** Mark an ephemeral stream completed (idempotent), stamping `completed_at`. */

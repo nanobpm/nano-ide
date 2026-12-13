@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, test } from "node:test";
+import { TranscriptStore } from "./store.ts";
+import { TRANSCRIPT_CHUNK_TABLE } from "./schema.ts";
+import { encodeTranscriptEvent, parseTranscriptEvent } from "./events.ts";
+import { openTestDb, type TestDb } from "./test-db.ts";
+
+let db: TestDb;
+afterEach(() => db.close());
+beforeEach(() => {
+  db = openTestDb();
+});
+
+function newStore(opts: { secrets?: string[]; retentionMs?: number; clock?: { now(): number } } = {}): TranscriptStore {
+  const store = new TranscriptStore(db, {
+    secrets: opts.secrets,
+    ephemeralRetentionMs: opts.retentionMs,
+    clock: opts.clock,
+  });
+  store.ensureSchema();
+  return store;
+}
+
+/** Every byte the store has at rest for a stream, plus every byte it serves. */
+function allBytes(store: TranscriptStore, stream: string): string {
+  const raw = db
+    .all<{ chunk: string }>(`SELECT chunk FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ?`, [stream])
+    .map((r) => r.chunk)
+    .join("\u0000");
+  const served = store.read(stream).map((c) => c.chunk).join("");
+  const sliced = store.since(stream, 0).entries.map((c) => c.chunk).join("");
+  return `${raw}\u0001${served}\u0001${sliced}`;
+}
+
+const PEM = [
+  "-----BEGIN RSA PRIVATE KEY-----",
+  "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun",
+  "VTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u+qKhbwKfBstIs+bMY2Zkp18gnTxK",
+  "-----END RSA PRIVATE KEY-----",
+].join("\n");
+
+/** Each secret shape: the secret bytes that must never be stored, inside realistic text. */
+const SHAPES: { kind: string; secret: string; text: (s: string) => string }[] = [
+  { kind: "gho", secret: "gho_16C7e42F292c6912E7710c838347Ae178B4a", text: (s) => `token: ${s}\n` },
+  { kind: "ghp", secret: "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789", text: (s) => `x ${s} y` },
+  { kind: "ghs", secret: "ghs_0123456789abcdefghijABCDEFGHIJ012345", text: (s) => `${s}` },
+  { kind: "ghu", secret: "ghu_0123456789abcdefghijABCDEFGHIJ012345", text: (s) => `(${s})` },
+  { kind: "github_pat", secret: "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz", text: (s) => `pat=${s}` },
+  { kind: "sk", secret: "sk-proj-abcdefghijklmnopqrstuvwxyz012345", text: (s) => `OPENAI ${s}.` },
+  { kind: "akia", secret: "AKIAIOSFODNN7EXAMPLE", text: (s) => `aws ${s} ok` },
+  {
+    kind: "jwt",
+    secret: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    text: (s) => `jwt ${s}`,
+  },
+  { kind: "bearer", secret: "opaqueBearerValue.12345678", text: (s) => `Authorization: Bearer ${s}\n` },
+  { kind: "pem", secret: "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun", text: () => `key:\n${PEM}\ndone` },
+  { kind: "env-token", secret: "s3cr3tvalue-xyz", text: (s) => `MY_API_TOKEN=${s}\nOTHER=1\n` },
+  { kind: "env-password", secret: "hunter2hunter2", text: (s) => `DB_PASSWORD=${s} ` },
+  { kind: "env-secret", secret: "abc/def+ghi==", text: (s) => `client_secret=${s}\n` },
+  { kind: "env-key", secret: "keyvalue123456", text: (s) => `export SIGNING_KEY=${s}` },
+];
+
+for (const shape of SHAPES) {
+  test(`redacts ${shape.kind} on append (whole chunk)`, () => {
+    const store = newStore();
+    store.record("s", [{ offset: 0, chunk: shape.text(shape.secret) }]);
+    const bytes = allBytes(store, "s");
+    assert.ok(!bytes.includes(shape.secret), `${shape.kind} leaked: ${bytes}`);
+    assert.match(store.read("s")[0]?.chunk ?? "", /\[REDACTED:[a-z-]+\]/);
+  });
+
+  test(`redacts ${shape.kind} split across every chunk boundary`, () => {
+    const full = shape.text(shape.secret);
+    const at = full.indexOf(shape.secret);
+    for (let cut = at + 1; cut < at + shape.secret.length; cut++) {
+      const store = newStore();
+      const stream = `s${cut}`;
+      store.record(stream, [
+        { offset: 0, chunk: full.slice(0, cut) },
+        { offset: 1, chunk: full.slice(cut) },
+      ]);
+      // Strip the markers themselves (e.g. "github-token") before hunting for secret fragments.
+      const bytes = allBytes(store, stream).replace(/\[REDACTED:[a-z-]+\]/g, "");
+      // Neither the whole secret nor any of its halves (>= 4 chars) may remain.
+      assert.ok(!bytes.includes(shape.secret), `${shape.kind}@${cut} leaked whole: ${bytes}`);
+      const head = shape.secret.slice(0, cut - at);
+      const tail = shape.secret.slice(cut - at);
+      for (const half of [head, tail]) {
+        if (half.length >= 6) assert.ok(!bytes.includes(half), `${shape.kind}@${cut} leaked "${half}": ${bytes}`);
+      }
+    }
+  });
+}
+
+test("a secret split across separate record() calls (and three chunks) is still caught", () => {
+  const secret = "gho_16C7e42F292c6912E7710c838347Ae178B4a";
+  const store = newStore();
+  store.record("s", [{ offset: 0, chunk: `GH=${secret.slice(0, 3)}` }]);
+  store.record("s", [{ offset: 1, chunk: secret.slice(3, 10) }]);
+  store.record("s", [{ offset: 2, chunk: `${secret.slice(10)} end` }]);
+  const bytes = allBytes(store, "s");
+  assert.ok(!bytes.includes(secret.slice(10)), bytes);
+  assert.ok(!bytes.includes(secret.slice(3, 10)), bytes);
+});
+
+test("the `env` leak from 2026-12-11: GH_TOKEN in env output inside JSON-encoded events", () => {
+  const secret = "gho_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
+  const store = newStore();
+  const ev = encodeTranscriptEvent({
+    offset: 0,
+    kind: "tool-result",
+    callId: "t1",
+    ok: true,
+    content: `PATH=/usr/bin\nGH_TOKEN=${secret}\nHOME=/root\n`,
+  });
+  store.record("s", [{ offset: 0, chunk: ev }]);
+  const stored = store.read("s")[0]?.chunk ?? "";
+  assert.ok(!stored.includes(secret.slice(4)));
+  // Redaction keeps the encoded event well-formed.
+  const parsed = parseTranscriptEvent({ offset: 0, chunk: stored });
+  assert.equal(parsed.kind, "tool-result");
+});
+
+test("non-secret text is stored byte-for-byte", () => {
+  const store = newStore({ secrets: ["registered-value"] });
+  const text = "Hello world — the KEY idea is skill-based. TOKEN count: 42. sk-short";
+  store.record("s", [{ offset: 0, chunk: text }]);
+  assert.equal(store.read("s")[0]?.chunk, text);
+});
+
+test("registered secrets are redacted in turns (content, tool call arguments)", () => {
+  const secret = "my-resolved-credential-0xdeadbeef";
+  const store = newStore();
+  store.registerSecrets([secret]);
+  store.recordTurns("s", [
+    {
+      sequence: 0,
+      loopIteration: 0,
+      role: "TOOL_RESULT",
+      content: [
+        { contentType: "TEXT", text: `env shows ${secret}` },
+        { contentType: "OBJECT", object: { nested: [`x${secret}`, "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"] } },
+      ],
+      toolCalls: [{ toolCallId: "c", toolName: "sh", arguments: { cmd: `curl -H "Authorization: Bearer ${secret}"` } }],
+    },
+  ]);
+  const served = JSON.stringify(store.readTurns("s"));
+  assert.ok(!served.includes(secret), served);
+  assert.ok(!served.includes("ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"), served);
+  assert.match(served, /\[REDACTED:registered\]/);
+});
+
+/** A tiny deterministic PRNG (mulberry32) so the property test is reproducible. */
+function prng(seed: number): () => number {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("property: a random registered secret never appears in read() output", () => {
+  const rand = prng(0x683);
+  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./+=:@ \n\"'{}";
+  const pick = (n: number): string => Array.from({ length: n }, () => alphabet[Math.floor(rand() * alphabet.length)]).join("");
+  for (let run = 0; run < 300; run++) {
+    const secret = pick(8 + Math.floor(rand() * 40));
+    const text = `${pick(Math.floor(rand() * 80))}${secret}${pick(Math.floor(rand() * 40))}${secret}${pick(Math.floor(rand() * 80))}`;
+    // Chop into random-size chunks (1..12 chars) so the secret straddles boundaries.
+    const parts: string[] = [];
+    for (let i = 0; i < text.length; ) {
+      const n = 1 + Math.floor(rand() * 12);
+      parts.push(text.slice(i, i + n));
+      i += n;
+    }
+    const store = newStore({ secrets: [secret] });
+    const stream = `p${run}`;
+    // Alternate between one batch and per-chunk record() calls.
+    if (run % 2 === 0) {
+      store.record(stream, parts.map((chunk, offset) => ({ offset, chunk })));
+    } else {
+      parts.forEach((chunk, offset) => store.record(stream, [{ offset, chunk }]));
+    }
+    const served = store.read(stream).map((c) => c.chunk).join("");
+    assert.ok(!served.includes(secret), `run ${run}: secret ${JSON.stringify(secret)} leaked in ${JSON.stringify(served)}`);
+  }
+});
+
+test("retention: a completed ephemeral stream is gone once its window elapses, without an explicit sweep()", () => {
+  let now = 1_000_000;
+  const clock = { now: () => now };
+  const store = newStore({ retentionMs: 86_400_000, clock });
+  store.flush("eph", { since: () => ({ entries: [{ offset: 0, chunk: "hi" }] }), nextOffset: 1 }, "ephemeral");
+  store.record("live", [{ offset: 0, chunk: "x" }]);
+  now += 86_400_000 - 1;
+  assert.equal(store.read("eph").length, 1, "still within the window");
+  now += 2;
+  // No sweep() call: every read path enforces retention.
+  assert.equal(store.get("eph"), undefined);
+  assert.deepEqual(store.read("eph"), []);
+  assert.deepEqual(store.since("eph", 0).entries, []);
+  assert.deepEqual(
+    store.list().map((s) => s.stream),
+    ["live"],
+  );
+  assert.equal(db.all(`SELECT 1 FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = 'eph'`).length, 0, "purged at rest");
+});

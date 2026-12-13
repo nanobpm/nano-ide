@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { TranscriptLifecycleError, TranscriptStore } from "./store.ts";
-import { TRANSCRIPT_STREAM_TABLE } from "./schema.ts";
+import { TRANSCRIPT_CHUNK_TABLE, TRANSCRIPT_STREAM_TABLE } from "./schema.ts";
 import { utf8ByteLength } from "./events.ts";
 import { openTestDb, type TestDb } from "./test-db.ts";
 
@@ -343,10 +343,9 @@ test("sweep is atomic — a mid-sweep delete failure rolls the whole sweep back"
 
   // Nothing was swept: both streams and all their chunks survive intact, so the
   // returned list can never claim a deletion that did not actually happen.
-  const check = newStore({ retentionMs: 0, clock });
-  assert.equal(check.count(), 2);
-  assert.equal(check.read("a").length, 2);
-  assert.equal(check.read("b").length, 2);
+  // Inspect the raw tables (the store's own readers enforce retention on read).
+  assert.equal(db.all<{ n: number }>(`SELECT COUNT(*) AS n FROM ${TRANSCRIPT_STREAM_TABLE}`)[0]?.n, 2);
+  assert.equal(db.all<{ n: number }>(`SELECT COUNT(*) AS n FROM ${TRANSCRIPT_CHUNK_TABLE}`)[0]?.n, 4);
 });
 
 test("a fully-swept reattach is empty and gap-free (nothing was lost)", () => {

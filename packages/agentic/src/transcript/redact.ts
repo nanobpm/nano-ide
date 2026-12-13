@@ -181,9 +181,11 @@ function findSpans(text: string, registered: readonly string[]): Span[] {
       spans.push({ start, end: start + part.length, kind });
     }
   }
-  const escaped = new Set(registered.map((v) => JSON.stringify(v).slice(1, -1)));
+  const raw = new Set(registered);
+  const escaped = new Set(registeredForms(registered).filter((f) => !raw.has(f)));
   for (const value of registeredForms(registered)) {
-    // A raw form differing from its escaped form may meet JSON-encoded text: its edge
+    // Every generated encoded form (escaped once or nested) is matched whole. A raw
+    // form differing from its escaped form may meet JSON-encoded text: its edge
     // quotes (and a trailing backslash) can be the enclosing string's delimiter or an
     // escape's lead, so they are kept — the secret's characters are still redacted.
     const [lead, trail] = escaped.has(value) ? [0, 0] : jsonEdges(value);

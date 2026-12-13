@@ -331,6 +331,7 @@ test("a transiently failing sweep is reported and retried on the next interval",
   store.sweep = () => {
     sweeps++;
     if (sweeps === 1) throw new Error("SQLITE_BUSY");
+    return [];
   };
   const errors: unknown[] = [];
   const stop = store.startRetentionSweeper(1000, (e) => errors.push(e));
@@ -374,6 +375,21 @@ test("a registered secret is redacted from a nested-serialized object tool resul
   const decoded = JSON.parse(JSON.parse(out).content);
   assert.ok(!JSON.stringify(decoded).includes("password-x"), out);
 });
+
+for (const secret of ['abcdef\\', 'abcdef"', '"abcdef', 'ab\\cd"ef\\']) {
+  test(`a nested-serialized registered secret ${JSON.stringify(secret)} keeps the event parseable`, () => {
+    const registry = new SecretRegistry();
+    registry.register([secret]);
+    const content = JSON.stringify({ credential: secret });
+    const event = JSON.stringify({ type: "tool_result", content });
+    const out = redactText(event, registry);
+    const outer = JSON.parse(out);
+    const inner = JSON.parse(outer.content);
+    assert.ok(!String(inner.credential).includes("abcdef"), out);
+    const once = JSON.stringify({ type: "tool_result", content: secret });
+    assert.ok(!String(JSON.parse(redactText(once, registry)).content).includes("abcdef"));
+  });
+}
 
 test("carry-over reads a bounded tail in one query regardless of history", () => {
   const store = newStore();

@@ -450,3 +450,53 @@ test("an encrypted PEM block with headers is redacted through END", () => {
     assert.ok(!out.includes("3F17F5316E2BAC89"), out);
   }
 });
+
+test("a quoted assignment split at whitespace stays redacted through the closing quote", () => {
+  const store = newStore();
+  store.record("s", [{ offset: 0, chunk: 'DB_PASSWORD="initial' }]);
+  store.record("s", [{ offset: 1, chunk: ' sensitive passphrase" end' }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("sensitive"), out);
+  assert.ok(!out.includes("passphrase"), out);
+  assert.ok(out.includes('" end'), out);
+});
+
+test("a registered value's progress survives several appends", () => {
+  const store = newStore({ secrets: ["abcdef", "abcdef:private-suffix"] });
+  for (const [o, chunk] of ["x abcdef", ":private-", "suffix end"].entries()) store.record("s", [{ offset: o, chunk }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("suffix"), out);
+  assert.ok(!out.includes("private"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("a registered value whose prefix is a built-in shape is redacted across a split", () => {
+  const secret = "ghp_abcdefghijklmnopqrst:private-suffix";
+  const store = newStore({ secrets: [secret] });
+  store.record("s", [{ offset: 0, chunk: `x ${secret.slice(0, secret.indexOf(":"))}` }]);
+  store.record("s", [{ offset: 1, chunk: `${secret.slice(secret.indexOf(":"))} end` }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("private-suffix"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("a long JWT appended in small chunks is redacted (window reaches the token start)", () => {
+  const b64 = (s: string) => Buffer.from(s).toString("base64url");
+  const jwt = `${b64('{"alg":"HS256","typ":"JWT"}')}.${b64(JSON.stringify({ claim: "p".repeat(1200) }))}.${"S".repeat(43)}`;
+  const text = `token ${jwt} end`;
+  const store = newStore();
+  for (let i = 0, o = 0; i < text.length; i += 100, o++) store.record("s", [{ offset: o, chunk: text.slice(i, i + 100) }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("eyJhbGci"), out);
+  assert.ok(!out.includes("SSSSSSSS"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("a NUL-prefixed fragment still enters carry-over", () => {
+  const store = newStore({ secrets: ["registered-credential"] });
+  store.record("s", [{ offset: 0, chunk: "\u0000registe" }]);
+  store.record("s", [{ offset: 1, chunk: "red-credential end" }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.replaceAll("[REDACTED:registered]", "").includes("registe"), out);
+  assert.ok(!out.includes("credential"), out);
+});

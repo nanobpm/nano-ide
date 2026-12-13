@@ -29,7 +29,7 @@ import {
   TRANSCRIPT_TURN_SCHEMA_SQL,
   TRANSCRIPT_TURN_TABLE,
 } from "./schema.ts";
-import { REDACTION_CARRY_WINDOW, SecretRegistry, redactAcross, redactValue } from "./redact.ts";
+import { REDACTION_CARRY_MAX, REDACTION_CARRY_WINDOW, SecretRegistry, redactAcross, redactValue } from "./redact.ts";
 
 /**
  * The minimal synchronous SQLite handle the store needs — structurally the same
@@ -1065,18 +1065,23 @@ export class TranscriptStore {
     // Bounded bulk tail reads (CARRY_MAX_ROWS per page), paged until the character
     // window is covered: the row limit bounds each query, never the window itself, so
     // many tiny chunks cannot push a split secret's start out of the carry-over. Empty
-    // chunks carry no text and are skipped, so they cannot hide a preceding marker.
+    // chunks (compared with '' — SQLite's length() stops at a NUL) carry no text and are skipped, so they cannot hide a preceding marker.
     const rows: DbChunkRow[] = [];
     let total = 0;
     let before = offset;
-    while (total < window) {
+    // Past the window, keep reading back (up to REDACTION_CARRY_MAX) until the oldest row
+    // read contains whitespace: the token run the new chunk may continue then starts
+    // inside the carry-over, so a long secret is re-scanned from its start.
+    const satisfied = () =>
+      total >= window && (total >= Math.max(window, REDACTION_CARRY_MAX) || /\s/.test(rows[0]?.chunk ?? " "));
+    while (!satisfied()) {
       const page = this.#db.all<DbChunkRow>(
         `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE}
-         WHERE stream = ? AND chunk_offset < ? AND length(chunk) > 0 ORDER BY chunk_offset DESC LIMIT ?`,
+         WHERE stream = ? AND chunk_offset < ? AND chunk <> '' ORDER BY chunk_offset DESC LIMIT ?`,
         [stream, before, CARRY_MAX_ROWS],
       );
       for (const row of page) {
-        if (total >= window) break;
+        if (satisfied()) break;
         rows.unshift(row);
         total += row.chunk.length;
       }

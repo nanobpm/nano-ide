@@ -28,6 +28,14 @@ export const MIN_REGISTERED_SECRET_LENGTH = 6;
 /** The carry-over window (in UTF-16 code units) of prior text re-scanned with a new chunk. */
 export const REDACTION_CARRY_WINDOW = 512;
 
+/**
+ * The hard cap (UTF-16 code units) on how far the carry-over extends past
+ * {@link REDACTION_CARRY_WINDOW} to reach the start of the whitespace-free run the new
+ * chunk continues, so a long token (a JWT whose shape is only recognisable once its
+ * signature arrives) is re-scanned from its start.
+ */
+export const REDACTION_CARRY_MAX = 64 * 1024;
+
 interface SecretPattern {
   readonly kind: string;
   /** A global regex; the redacted span is capture group `group` (default the whole match). */
@@ -181,25 +189,32 @@ const CONTINUATIONS: Readonly<Record<string, RegExp>> = {
 };
 
 /**
- * How far `chunk` continues a registered marker: when one registered form is a prefix
- * of a longer one, a redacted shorter value may be the start of the longer credential,
- * so the longer value's remainder at the start of `chunk` (or all of `chunk`, when the
- * chunk is itself a prefix of such a remainder) is its tail. Otherwise nothing.
+ * How far `chunk` may continue a registered secret whose start is already redacted.
+ * A marker of *any* kind can hide the start of a registered value (a shorter registered
+ * prefix, or a built-in shape such as a GitHub token that is itself the value's prefix),
+ * and earlier appends may already have consumed part of the remainder — that progress
+ * is not recoverable from the redacted text. So this fails closed: if `chunk` starts
+ * with any proper suffix of a registered form (or is itself a prefix of one), that part
+ * is treated as the secret's tail.
  */
 function registeredContinuation(chunk: string, registered: readonly string[]): number {
   if (chunk.length === 0) return 0;
-  const forms = registeredForms(registered);
   let len = 0;
-  for (const short of forms) {
-    for (const long of forms) {
-      if (long.length <= short.length || !long.startsWith(short)) continue;
-      const rest = long.slice(short.length);
+  for (const form of registeredForms(registered)) {
+    for (let k = 1; k < form.length; k++) {
+      const rest = form.slice(k);
+      if (rest.length <= len) break; // shorter suffixes cannot extend the match
       if (chunk.startsWith(rest)) len = Math.max(len, rest.length);
       else if (rest.startsWith(chunk)) len = Math.max(len, chunk.length);
     }
   }
   return len;
 }
+
+/** A quoted assignment's opening (`NAME="`, `NAME='`, JSON-escaped `NAME=\"`) right before its marker. */
+const QUOTED_ASSIGNMENT_OPEN = /=(?:\\?"|')$/;
+/** A quoted assignment value continues, through whitespace, up to its closing delimiter. */
+const QUOTED_CONTINUATION = /^[^"'\\\r\n]*/;
 
 const MARKER_AT_END = /\[REDACTED:([a-z-]+)\]$/;
 
@@ -228,13 +243,13 @@ export function redactAcross(
   const markerMatch = MARKER_AT_END.exec(prior);
   if (markerMatch !== null) {
     const kind = markerMatch[1] ?? "";
-    const continuation = CONTINUATIONS[kind];
-    const len =
-      kind === REGISTERED_KIND
-        ? registeredContinuation(chunk, registry?.values() ?? [])
-        : continuation === undefined
-          ? 0
-          : (continuation.exec(chunk)?.[0].length ?? 0);
+    const before = prior.slice(0, prior.length - markerMatch[0].length);
+    const continuation =
+      kind === "env" && QUOTED_ASSIGNMENT_OPEN.test(before) ? QUOTED_CONTINUATION : CONTINUATIONS[kind];
+    const len = Math.max(
+      registeredContinuation(chunk, registry?.values() ?? []),
+      continuation === undefined ? 0 : (continuation.exec(chunk)?.[0].length ?? 0),
+    );
     if (len > 0) {
       spans.push({ start: tailLength - markerMatch[0].length, end: tailLength + len, kind: markerMatch[1] ?? "env" });
     }

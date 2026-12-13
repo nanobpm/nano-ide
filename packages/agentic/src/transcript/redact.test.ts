@@ -1108,3 +1108,42 @@ test("a rolled-back truncation below the floor, refilled by another handle, inva
   a.record("r", [{ offset: 2, chunk: "uvwxyz" }]);
   assert.doesNotMatch(allBytes(a, "r"), /ghp_|abcdefghij/);
 });
+
+for (const [label, prim] of [["number", "123"], ["negative number", "-4.5"], ["true", "true"], ["false", "false"], ["null", "null"]] as const) {
+  test(`a single-quoted value stops at its JSON string boundary before a ${label} array element`, () => {
+    const encoded = `["PASSWORD='private",${prim},"x'"]`;
+    const out = redactAcross([], encoded).chunk;
+    assert.ok(!out.includes("private"), out);
+    assert.deepEqual(JSON.parse(out).slice(1), [JSON.parse(prim), "x'"]);
+  });
+}
+
+test("an unterminated private key before an escaped quote keeps a JSON-encoded event parseable, whole and split", () => {
+  const encoded = JSON.stringify({ content: '-----BEGIN PRIVATE KEY-----\nYWJj\n"done"' });
+  const out = redactAcross([], encoded).chunk;
+  assert.ok(!out.includes("YWJj"), out);
+  assert.match(JSON.parse(out).content, /"done"$/);
+  const store = newStore();
+  const cut = encoded.indexOf("YWJj") + 2;
+  store.record("pk", [{ offset: 0, chunk: encoded.slice(0, cut) }]);
+  store.record("pk", [{ offset: cut, chunk: encoded.slice(cut) }]);
+  const bytes = allBytes(store, "pk");
+  assert.ok(!bytes.includes("YWJj"), bytes);
+  assert.match(JSON.parse(store.read("pk").map((c) => c.chunk).join("")).content, /"done"$/);
+});
+
+for (const secret of ['abcdef\\"', '\\"abcdef', "abcdef\\\\"]) {
+  test(`a registered raw form ${JSON.stringify(secret)} never splits a JSON escape pair`, () => {
+    const decoded = secret.replace(/\\(["\\])/g, "$1");
+    const encoded = JSON.stringify({ content: `x${decoded}y` });
+    const out = redactAcross([], encoded, registryOf(secret)).chunk;
+    assert.ok(!out.includes("abcdef"), out);
+    JSON.parse(out);
+  });
+}
+
+function registryOf(secret: string): SecretRegistry {
+  const registry = new SecretRegistry();
+  registry.register([secret]);
+  return registry;
+}

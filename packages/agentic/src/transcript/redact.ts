@@ -85,11 +85,11 @@ const UNQUOTED_BODY = '(?:[^\\s"\'\\\\]|\\\\[^\\s\'])';
 /**
  * The enclosing-JSON-string delimiter a single-quoted value must not run past, in text
  * that may be a JSON-encoded event: a bare `"` followed by JSON structure that goes on to
- * another value, or closes a container at a structural boundary (`","b":…`, `"}` at the end or before `,` `}` `]`). Any other raw `"` (e.g.
+ * another value (string, container, number, `true`, `false` or `null`), or closes a container at a structural boundary (`","b":…`, `"}` at the end or before `,` `}` `]`). Any other raw `"` (e.g.
  * `'prefix",tail'`) is value data. Decoded payloads have no enclosing envelope, so they
  * use matching-quote termination only (`null`).
  */
-const JSON_STRING_END = '"(?=\\s*(?:[,:]\\s*["{\\[]|[}\\]]\\s*(?:[,}\\]]|$)))';
+const JSON_STRING_END = '"(?=\\s*(?:[,:]\\s*(?:["{\\[]|-?\\d|(?:true|false|null)\\b)|[}\\]]\\s*(?:[,}\\]]|$)))';
 
 /** The quoted-assignment openers, derived for encoded (`jsonEnd` set) or decoded text. */
 function quotedOpeners(jsonEnd: string | null): readonly { readonly open: string; readonly body: string; readonly value?: string }[] {
@@ -118,9 +118,11 @@ function secretPatterns(jsonEnd: string | null): readonly SecretPattern[] {
   return [
   {
     kind: "private-key",
+    // A backslash is consumed only as an escape pair (`\n`, `\\`) and never before a
+    // quote, so an unterminated key cannot split a JSON `\"` escape.
     // The body runs to the END delimiter and includes RFC 1421 header lines
     // (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: AES-128-CBC,…`) of encrypted keys.
-    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?!-----END)[A-Za-z0-9+/=\s\\:,-])*(?:-----END [A-Z ]*PRIVATE KEY-----)?/g,
+    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?!-----END)(?:\\[^"]|[A-Za-z0-9+/=\s:,-]))*(?:-----END [A-Z ]*PRIVATE KEY-----)?/g,
   },
   { kind: "github-token", regex: new RegExp(`${BOUNDARY}(?:gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`, "g") },
   { kind: "api-key", regex: new RegExp(`${BOUNDARY}sk-[A-Za-z0-9_-]{16,}`, "g") },
@@ -224,9 +226,13 @@ function findSpans(text: string, registered: readonly string[], patterns: readon
   return mergeSpans(spans);
 }
 
-/** How many edge characters of a raw registered form to keep: a leading `"`, a trailing `"` or `\\`. */
+/**
+ * How many edge characters of a raw registered form to keep: every leading and trailing
+ * `"` / `\\`, so a span never splits a JSON escape pair (`\"`, `\\`) or an enclosing
+ * string delimiter.
+ */
 function jsonEdges(value: string): [number, number] {
-  return [value.startsWith('"') ? 1 : 0, /["\\]$/.test(value) ? 1 : 0];
+  return [/^["\\]*/.exec(value)?.[0].length ?? 0, /["\\]*$/.exec(value)?.[0].length ?? 0];
 }
 
 /**
@@ -286,7 +292,7 @@ export function redactText(text: string, registry?: SecretRegistry): string {
  * `env` values continue with any character the env pattern itself accepts.
  */
 const CONTINUATIONS: Readonly<Record<string, RegExp>> = {
-  "private-key": /^(?:(?!-----END)[A-Za-z0-9+/=\s\\:,-])*(?:-----END [A-Z ]*PRIVATE KEY-----)?/,
+  "private-key": /^(?:(?!-----END)(?:\\[^"]|[A-Za-z0-9+/=\s:,-]))*(?:-----END [A-Z ]*PRIVATE KEY-----)?/,
   "github-token": /^[A-Za-z0-9_]*/,
   "api-key": /^[A-Za-z0-9_-]*/,
   jwt: /^[A-Za-z0-9_.-]*/,

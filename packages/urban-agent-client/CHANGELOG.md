@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.19](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-agent-client-0.1.18...@nanobpm/urban-agent-client-0.1.19) (2026-12-13)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/agentic bumped from ^0.16.0 to ^0.16.1
+
 ## [0.1.18](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-agent-client-0.1.17...@nanobpm/urban-agent-client-0.1.18) (2026-11-29)
 
 

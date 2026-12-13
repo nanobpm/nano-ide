@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/agentic-0.16.0...@nanobpm/agentic-0.16.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **agentic:** redact secrets on transcript append + enforce ephemeral retention ([#684](https://github.com/nanobpm/nano-ide/issues/684)) ([a56a939](https://github.com/nanobpm/nano-ide/commit/a56a93943799541d8a5c63cb556a7d2e33d300af))
+
 ## [0.16.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/agentic-0.15.1...@nanobpm/agentic-0.16.0) (2026-11-09)
 
 

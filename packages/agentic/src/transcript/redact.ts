@@ -52,13 +52,17 @@ const ENV_NAME =
 
 /**
  * Each quoted-assignment opener and the value characters it admits: everything up to its
- * own closing delimiter. A JSON-escaped quote (`\"`) ends a JSON-escaped value; inside a
- * single-quoted value an escape pair (`\"`, `\\`) is interior and consumed whole, so the
- * secret is redacted through its closing `'` and a JSON-encoded event stays well-formed.
+ * own closing delimiter. A backslash escape pair inside the value (`\"`, `\'`, `\\`) is
+ * interior and consumed whole, in raw and JSON-escaped text alike (in a JSON-escaped value
+ * an escaped raw quote is `\\\"`), so the secret is redacted through its real closing
+ * delimiter and a JSON-encoded event stays well-formed.
  */
 const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string }[] = [
-  { open: '"', body: '[^"\\r\\n]' },
-  { open: '\\\\"', body: '(?:(?!\\\\")[^"\\r\\n])' },
+  { open: '"', body: '(?:\\\\[^\\r\\n]|[^"\\r\\n\\\\])' },
+  {
+    open: '\\\\"',
+    body: '(?:\\\\\\\\(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])|\\\\[^"\\\\\\r\\n]|[^"\\\\\\r\\n])',
+  },
   { open: "'", body: "(?:\\\\[^\\r\\n]|[^'\\r\\n\\\\])" },
 ];
 
@@ -220,24 +224,28 @@ const CONTINUATIONS: Readonly<Record<string, RegExp>> = {
  * with any proper suffix of a registered form (or is itself a prefix of one), that part
  * is treated as the secret's tail — subject to a minimum overlap after non-registered markers.
  */
-function registeredContinuation(chunk: string, registered: readonly string[], afterKind: string): number {
+function registeredContinuation(chunk: string, registered: readonly string[], afterKind: string, lead = ""): number {
   if (chunk.length === 0) return 0;
   // After a registered marker the hidden text is itself part of a registered value, so any
   // overlap is the secret's tail (fail closed). After another kind's marker the link to a
   // registered value is only inferred, so a short coincidental overlap (the `f` of `foo`)
   // is benign text and must survive: require a non-trivial overlap.
+  // `lead` is stored text already between the marker and `chunk`: it must itself be the
+  // start of the secret's remainder, and only the part of the match past it is returned.
   const minOverlap = afterKind === REGISTERED_KIND ? 1 : MIN_REGISTERED_SECRET_LENGTH;
+  const text = lead + chunk;
   let len = 0;
   for (const form of registeredForms(registered)) {
     for (let k = 1; k < form.length; k++) {
       const rest = form.slice(k);
       if (rest.length <= len) break; // shorter suffixes cannot extend the match
       if (rest.length < minOverlap) break;
-      if (chunk.startsWith(rest)) len = Math.max(len, rest.length);
-      else if (chunk.length >= minOverlap && rest.startsWith(chunk)) len = Math.max(len, chunk.length);
+      if (!rest.startsWith(lead) || rest.length <= lead.length) continue;
+      if (text.startsWith(rest)) len = Math.max(len, rest.length);
+      else if (text.length >= minOverlap && rest.startsWith(text)) len = Math.max(len, text.length);
     }
   }
-  return len;
+  return Math.max(0, len - lead.length);
 }
 
 /**
@@ -250,6 +258,9 @@ const QUOTED_CONTINUATIONS = [...QUOTED_OPENERS]
   .map(({ open, body }) => ({ opener: new RegExp(`=${open}$`), continuation: new RegExp(`^${body}*`) }));
 
 const MARKER_AT_END = /\[REDACTED:([a-z-]+)\]$/;
+
+/** The last redaction marker in a text, with any text after it. */
+const LAST_MARKER = /\[REDACTED:([a-z-]+)\](?![\s\S]*\[REDACTED:)([\s\S]*)$/;
 
 /**
  * Redact `chunk` together with the carry-over `previous` segments (the stored text
@@ -332,6 +343,17 @@ function redactCore(
     );
     if (len > 0) {
       spans.push({ start: tailLength - markerMatch[0].length, end: tailLength + len, kind: markerMatch[1] ?? "env" });
+    }
+  }
+  // A registered secret whose start is hidden by an earlier marker and whose middle is
+  // already stored after it (`[REDACTED:github-token]:private-` then `suffix`): the stored
+  // middle and the chunk's tail are both part of the secret, so both are removed.
+  const lastMarker = inferContinuation && markerMatch === null ? LAST_MARKER.exec(prior) : null;
+  if (lastMarker !== null) {
+    const lead = lastMarker[2] ?? "";
+    const len = registeredContinuation(chunk, registry?.values() ?? [], lastMarker[1] ?? "", lead);
+    if (len > 0) {
+      spans.push({ start: tailLength - lead.length, end: tailLength + len, kind: lastMarker[1] ?? "", continued: true });
     }
   }
   const merged = mergeSpans(spans);

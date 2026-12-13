@@ -1151,6 +1151,15 @@ export class TranscriptStore {
     // The raw run must start at a matched row: an empty row directly after the stored
     // (redacted) prefix may continue a marker there, which only inference can extend.
     i = oldestMatched - 1;
+    // Bound the raw carry independently of the stored lengths: rows stored empty (a long
+    // run of token chunks continuing a redacted assignment) never leave `prior`, so the
+    // alignment alone would keep them forever. Past the cap the raw carry is dropped and
+    // the stored (redacted) rows are re-scanned with inferred continuation, failing closed.
+    const rawLength = heldRows.slice(i + 1).reduce((n, r) => n + r.raw.length, 0);
+    if (rawLength > Math.max(REDACTION_CARRY_MAX, this.#secrets.maxLength)) {
+      i = heldRows.length - 1;
+      j = prior.length - 1;
+    }
     const stored = prior.slice(0, j + 1).map((r) => r.chunk);
     const raw = heldRows.slice(i + 1);
     const k = raw.length;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
-import { TranscriptStore } from "./store.ts";
+import { RAW_CARRY_MAX_STREAMS, TranscriptStore } from "./store.ts";
+import { REDACTION_CARRY_MAX } from "./redact.ts";
 import { TRANSCRIPT_CHUNK_TABLE, TRANSCRIPT_TURN_TABLE } from "./schema.ts";
 import { encodeTranscriptEvent, parseTranscriptEvent } from "./events.ts";
 import { openTestDb, type TestDb } from "./test-db.ts";
@@ -665,4 +666,64 @@ test("a failed record batch rolls back the raw carry-over with the database", ()
   assert.ok(!out.includes("suffix"), out);
   assert.ok(!out.includes("discarded"), out);
   assert.ok(out.includes(" end"), out);
+});
+
+// Round-7 regressions (nano-ide#684).
+
+for (const [label, text, hidden] of [
+  ["double-quoted with escaped quote", `DB_PASSWORD="ab\\"private-tail" end`, "private-tail"],
+  ["JSON-escaped with escaped quote", JSON.stringify({ t: `DB_PASSWORD="ab\\"private-tail" end` }), "private-tail"],
+  ["JSON-escaped with escaped backslash", JSON.stringify({ t: `DB_PASSWORD="ab\\\\private-tail" end` }), "private-tail"],
+] as const) {
+  test(`an escaped quote is interior to a quoted value (${label}), whole and split`, () => {
+    for (let cut = 0; cut <= text.length; cut++) {
+      db.close();
+      db = openTestDb();
+      const out = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+      assert.ok(!out.includes(hidden), `cut ${cut}: ${out}`);
+      assert.ok(out.includes("end"), `cut ${cut}: ${out}`);
+    }
+    if (text.startsWith("{")) {
+      const store = newStore();
+      store.record("j", [{ offset: 0, chunk: text }]);
+      JSON.parse(store.read("j").map((c) => c.chunk).join(""));
+    }
+  });
+}
+
+test("a registered secret whose middle was stored after a marker is redacted after a restart", () => {
+  const secrets = ["ghp_abcdefghijklmnopqrst:private-suffix"];
+  newStore({ secrets }).record("s", [{ offset: 0, chunk: "x ghp_abcdefghijklmnopqrst:private-" }]);
+  const restarted = newStore({ secrets });
+  restarted.record("s", [{ offset: 1, chunk: "suffix end" }]);
+  const out = allBytes(restarted, "s");
+  assert.ok(!out.includes("suffix"), out);
+  assert.ok(!out.includes("private"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("a registered secret whose middle was stored after a marker is redacted after raw-carry eviction", () => {
+  const store = newStore({ secrets: ["ghp_abcdefghijklmnopqrst:private-suffix"] });
+  store.record("s", [{ offset: 0, chunk: "x ghp_abcdefghijklmnopqrst:private-" }]);
+  for (let n = 0; n <= RAW_CARRY_MAX_STREAMS; n++) store.record(`other-${n}`, [{ offset: 0, chunk: "noise" }]);
+  store.record("s", [{ offset: 1, chunk: "suffix end" }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("suffix"), out);
+  assert.ok(!out.includes("private"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+// Past REDACTION_CARRY_MAX the raw carry is dropped; the inferred-continuation fallback must
+// still redact the token run it was carrying.
+test("the raw carry-over stays bounded when token-only chunks are stored empty", () => {
+  const store = newStore();
+  store.record("s", [{ offset: 0, chunk: "MY_TOKEN=a" }]);
+  const piece = "b".repeat(1024);
+  const total = 2 * REDACTION_CARRY_MAX;
+  let offset = 1;
+  for (let sent = 0; sent < total; sent += piece.length) store.record("s", [{ offset: offset++, chunk: piece }]);
+  store.record("s", [{ offset: offset++, chunk: " end" }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("bbbb"), "token continuation leaked");
+  assert.ok(out.includes(" end"), out.slice(-200));
 });

@@ -1160,7 +1160,18 @@ export class TranscriptStore {
     if (held?.context !== undefined) {
       // Overflowed carry with an open secret: infer its continuation from the held tail.
       const result = redactRaw([held.context], chunk, this.#secrets, [], true);
-      this.#holdCarry(stream, result, held.context.length, [], offset, chunk, held.floor);
+      const end = held.context.length + chunk.length;
+      if (chunk.length === 0 || result.spans.some((sp) => sp.end >= end)) {
+        // Still open: its marker exists only in this redacted context (truncation removed
+        // the stored one), so keep the bounded redacted context until the value ends.
+        const keep = Math.max(REDACTION_CARRY_WINDOW, this.#secrets.maxLength);
+        const carry: RawCarry = { rows: [], spans: [], last: offset, context: (held.context + result.chunk).slice(-keep) };
+        // An empty chunk ends nothing: the open secret's context is kept as is.
+        if (held.floor !== undefined) carry.floor = held.floor;
+        this.#rawCarry.set(stream, carry);
+      } else {
+        this.#holdCarry(stream, result, held.context.length, [], offset, chunk, held.floor);
+      }
       return { chunk: result.chunk, previous: [] };
     }
     const heldRows = held?.rows ?? [];

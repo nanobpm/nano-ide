@@ -829,6 +829,26 @@ test("truncation followed by exceeding the raw carry cap still redacts the conti
   assert.ok(out.includes(" end"), out.slice(-200));
 });
 
+for (const tails of [
+  ["sensitive", "more-private-tail end"],
+  ["sens", "itive", "more", "-private-tail end"],
+]) {
+  test(`truncation + carry overflow keeps the open-secret context across ${tails.length} continuation chunks`, () => {
+    const store = newStore();
+    store.open("s", "long-lived");
+    store.record("s", [{ offset: 0, chunk: "MY_TOKEN=p" }]);
+    store.truncateBefore("s", 1);
+    store.record("s", [{ offset: 1, chunk: "b".repeat(REDACTION_CARRY_MAX) }]);
+    tails.forEach((chunk, n) => store.record("s", [{ offset: 2 + n, chunk }]));
+    const out = allBytes(store, "s");
+    for (const secret of ["sens", "itive", "more", "private-tail"]) assert.ok(!out.includes(secret), out.slice(-200));
+    assert.ok(out.endsWith(" end"), out.slice(-200));
+    // Once the value terminates, later text is stored verbatim.
+    store.record("s", [{ offset: 2 + tails.length, chunk: " visible" }]);
+    assert.ok(allBytes(store, "s").endsWith(" end visible"));
+  });
+}
+
 test("a single oversized append is not retained whole in the raw carry, yet its continuation is redacted", () => {
   const store = newStore();
   store.record("s", [{ offset: 0, chunk: `x ${"y ".repeat(REDACTION_CARRY_MAX)}MY_TOKEN=p` }]);

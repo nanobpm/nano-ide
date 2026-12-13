@@ -610,6 +610,9 @@ export class TranscriptLifecycleError extends Error {
   }
 }
 
+/** The most stored rows {@link TranscriptStore} re-reads as redaction carry-over per append. */
+export const CARRY_MAX_ROWS = 256;
+
 export class TranscriptStore {
   readonly #db: SqliteDb;
   readonly #ephemeralRetentionMs: number;
@@ -636,6 +639,20 @@ export class TranscriptStore {
    */
   registerSecrets(values: Iterable<string>): void {
     this.#secrets.register(values);
+  }
+
+  /**
+   * Enforce ephemeral retention on a timer, so an idle store (no reads or writes) still
+   * retires expired transcripts. Runs {@link sweep} every `intervalMs` (default: the
+   * retention window, at least 1s) on an unref'd timer; call the returned function to stop.
+   */
+  startRetentionSweeper(intervalMs: number = Math.max(1000, this.#ephemeralRetentionMs)): () => void {
+    if (!(Number.isFinite(intervalMs) && intervalMs > 0)) {
+      throw new RangeError(`retention sweep interval must be a finite positive number, got ${intervalMs}`);
+    }
+    const timer = setInterval(() => this.sweep(), intervalMs);
+    timer.unref?.();
+    return () => clearInterval(timer);
   }
 
   /** The completed-ephemeral retention window in ms. */
@@ -891,11 +908,11 @@ export class TranscriptStore {
           );
         }
         const content = stringifyJson(
-          redactValue(turn.content.map(toContentBlock), this.#secrets),
+          redactValue(JSON.parse(stringifyJson(turn.content.map(toContentBlock), "content")), this.#secrets),
           "content",
         );
         const toolCalls = stringifyJson(
-          redactValue(turn.toolCalls.map(toToolCall), this.#secrets),
+          redactValue(JSON.parse(stringifyJson(turn.toolCalls.map(toToolCall), "toolCalls")), this.#secrets),
           "toolCalls",
         );
         const metrics = turn.metrics === undefined ? null : stringifyJson(toMetrics(turn.metrics), "metrics");
@@ -1027,19 +1044,19 @@ export class TranscriptStore {
    */
   #carryOver(stream: string, offset: number): DbChunkRow[] {
     const window = Math.max(REDACTION_CARRY_WINDOW, this.#secrets.maxLength);
+    // One bounded bulk tail read per append: at most CARRY_MAX_ROWS rows, trimmed to
+    // the character window — never a query per historical (possibly empty) row.
+    const tail = this.#db.all<DbChunkRow>(
+      `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE}
+       WHERE stream = ? AND chunk_offset < ? ORDER BY chunk_offset DESC LIMIT ?`,
+      [stream, offset, CARRY_MAX_ROWS],
+    );
     const rows: DbChunkRow[] = [];
     let total = 0;
-    let before = offset;
-    while (total < window) {
-      const row = this.#db.all<DbChunkRow>(
-        `SELECT chunk_offset, chunk FROM ${TRANSCRIPT_CHUNK_TABLE}
-         WHERE stream = ? AND chunk_offset < ? ORDER BY chunk_offset DESC LIMIT 1`,
-        [stream, before],
-      )[0];
-      if (row === undefined) break;
+    for (const row of tail) {
+      if (total >= window) break;
       rows.unshift(row);
       total += row.chunk.length;
-      before = row.chunk_offset;
     }
     return rows;
   }

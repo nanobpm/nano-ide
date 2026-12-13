@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { TranscriptStore } from "./store.ts";
-import { TRANSCRIPT_CHUNK_TABLE } from "./schema.ts";
+import { TRANSCRIPT_CHUNK_TABLE, TRANSCRIPT_TURN_TABLE } from "./schema.ts";
 import { encodeTranscriptEvent, parseTranscriptEvent } from "./events.ts";
 import { openTestDb, type TestDb } from "./test-db.ts";
 
@@ -223,4 +223,94 @@ test("rejects an out-of-order offset, so a split secret cannot bypass cross-chun
   store.record("s", [{ offset: 1, chunk: secret.slice(10) }]);
   assert.throws(() => store.record("s", [{ offset: 0, chunk: `tok ${secret.slice(0, 10)}` }]), RangeError);
   assert.equal(store.read("s").length, 1);
+});
+
+test("cross-call: an env value continuing with non-token characters is fully redacted", () => {
+  const store = newStore();
+  store.record("s", [{ offset: 0, chunk: "MY_TOKEN=p" }]);
+  store.record("s", [{ offset: 1, chunk: "@ssw%rd done" }]);
+  const bytes = allBytes(store, "s");
+  assert.ok(!bytes.includes("ssw%rd"), bytes);
+  assert.ok(bytes.includes(" done"));
+});
+
+for (const [label, secret, next] of [
+  ["registered", "hunter2-registered-value", "followup_text"],
+  ["aws-access-key", "AKIAABCDEFGHIJKLMNOP", "Zmore_text"],
+] as const) {
+  test(`cross-call: text after a complete ${label} secret is preserved`, () => {
+    const store = newStore({ secrets: ["hunter2-registered-value"] });
+    store.record("s", [{ offset: 0, chunk: `x ${secret}` }]);
+    store.record("s", [{ offset: 1, chunk: next }]);
+    const served = store.read("s").map((c) => c.chunk).join("");
+    assert.ok(served.endsWith(next), served);
+    assert.ok(!served.includes(secret));
+  });
+}
+
+for (const secret of ['my"password-x', "back\\slash-x\\", "new\nline-secret"]) {
+  test(`registered secret is redacted inside a JSON-encoded event: ${JSON.stringify(secret)}`, () => {
+    const store = newStore({ secrets: [secret] });
+    const encoded = JSON.stringify({ type: "tool-result", text: `value ${secret} end` });
+    store.record("s", [{ offset: 0, chunk: encoded }]);
+    const stored = store.read("s").map((c) => c.chunk).join("");
+    assert.ok(!stored.includes(JSON.stringify(secret).slice(1, -1)));
+    const parsed: { text: string } = JSON.parse(stored);
+    assert.ok(!parsed.text.includes(secret));
+  });
+}
+
+const SECRET = "registered-secret-value-123";
+const payloadCases: Array<[string, () => unknown]> = [
+  ["object key", () => ({ [SECRET]: "present" })],
+  ["toJSON()", () => ({ nested: { toJSON: () => ({ credential: SECRET }) } })],
+  ["boxed string", () => ({ s: new String(SECRET) })],
+  ["class instance", () => ({ c: new (class { v = SECRET })() })],
+];
+for (const [label, make] of payloadCases) {
+  test(`turn payload cannot leak a registered secret via ${label}`, () => {
+    const store = newStore({ secrets: [SECRET] });
+    store.recordTurns("s", [
+      { sequence: 0, loopIteration: 0, role: "TOOL_RESULT", content: [], toolCalls: [{ toolCallId: "c", toolName: "t", arguments: { v: make() } }] },
+    ]);
+    const raw = db.all<{ c: string }>(`SELECT tool_calls AS c FROM ${TRANSCRIPT_TURN_TABLE}`).map((r) => r.c).join("");
+    assert.ok(!raw.includes(SECRET), raw);
+  });
+}
+
+test("a __proto__ key in a turn payload round-trips as an own property", () => {
+  const store = newStore();
+  const args: Record<string, unknown> = JSON.parse('{"__proto__":{"x":1}}');
+  store.recordTurns("s", [
+    { sequence: 0, loopIteration: 0, role: "TOOL_RESULT", content: [], toolCalls: [{ toolCallId: "c", toolName: "t", arguments: args }] },
+  ]);
+  const raw = db.all<{ c: string }>(`SELECT tool_calls AS c FROM ${TRANSCRIPT_TURN_TABLE}`).map((r) => r.c).join("");
+  assert.ok(raw.includes('"__proto__":{"x":1}'), raw);
+});
+
+test("an idle store retires expired ephemeral transcripts via the retention sweeper", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let now = 0;
+  const store = newStore({ retentionMs: 1000, clock: { now: () => now } });
+  store.flush("s", { since: () => ({ entries: [{ offset: 0, chunk: "hello" }] }), nextOffset: 1 }, "ephemeral");
+  const stop = store.startRetentionSweeper(1000);
+  now = 5000;
+  t.mock.timers.tick(1000);
+  const raw = db.all(`SELECT 1 FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ?`, ["s"]);
+  stop();
+  assert.equal(raw.length, 0);
+});
+
+test("carry-over reads a bounded tail in one query regardless of history", () => {
+  const store = newStore();
+  let queries = 0;
+  const all = db.all.bind(db);
+  for (let i = 0; i < 600; i++) store.record("s", [{ offset: i, chunk: "" }]);
+  db.all = ((sql: string, params?: unknown[]) => {
+    if (sql.includes("chunk_offset < ?")) queries++;
+    return all(sql, params);
+  }) satisfies typeof db.all;
+  store.record("s", [{ offset: 600, chunk: "x" }]);
+  db.all = all;
+  assert.equal(queries, 1);
 });

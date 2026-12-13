@@ -103,7 +103,7 @@ function findSpans(text: string, registered: readonly string[]): Span[] {
       spans.push({ start, end: start + part.length, kind });
     }
   }
-  for (const value of registered) {
+  for (const value of registeredForms(registered)) {
     let from = 0;
     for (;;) {
       const at = text.indexOf(value, from);
@@ -113,6 +113,20 @@ function findSpans(text: string, registered: readonly string[]): Span[] {
     }
   }
   return mergeSpans(spans);
+}
+
+/**
+ * Every form a registered secret can take in stored text: the raw value and its
+ * JSON-string-escaped form (chunks are often JSON-encoded events, so a value with a
+ * quote, backslash or newline appears escaped). Longest first.
+ */
+function registeredForms(registered: readonly string[]): string[] {
+  const forms = new Set<string>();
+  for (const value of registered) {
+    forms.add(value);
+    forms.add(JSON.stringify(value).slice(1, -1));
+  }
+  return [...forms].sort((a, b) => b.length - a.length);
 }
 
 /** Merge overlapping/adjacent spans; the earliest-starting span names the merged kind. */
@@ -134,6 +148,21 @@ function mergeSpans(spans: Span[]): Span[] {
 export function redactText(text: string, registry?: SecretRegistry): string {
   return redactAcross([], text, registry).chunk;
 }
+
+/**
+ * How a redacted secret at the end of the stored text may continue into the next chunk,
+ * per kind. Kinds whose match is already complete when found — an exact registered
+ * value, a fixed-length AWS key id — have no continuation, so text after them is kept.
+ * `env` values continue with any character the env pattern itself accepts.
+ */
+const CONTINUATIONS: Readonly<Record<string, RegExp>> = {
+  "private-key": /^[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?/,
+  "github-token": /^[A-Za-z0-9_]*/,
+  "api-key": /^[A-Za-z0-9_-]*/,
+  jwt: /^[A-Za-z0-9_.-]*/,
+  bearer: new RegExp(`^[${TOKEN_CHARS}]*`),
+  env: /^[^\s"'\\[]*/,
+};
 
 const MARKER_AT_END = /\[REDACTED:([a-z-]+)\]$/;
 
@@ -161,11 +190,8 @@ export function redactAcross(
   const prior = combined.slice(0, tailLength);
   const markerMatch = MARKER_AT_END.exec(prior);
   if (markerMatch !== null) {
-    const continuation =
-      markerMatch[1] === "private-key"
-        ? /^[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?/
-        : new RegExp(`^[${TOKEN_CHARS}]*`);
-    const len = continuation.exec(chunk)?.[0].length ?? 0;
+    const continuation = CONTINUATIONS[markerMatch[1] ?? ""];
+    const len = continuation === undefined ? 0 : (continuation.exec(chunk)?.[0].length ?? 0);
     if (len > 0) {
       spans.push({ start: tailLength - markerMatch[0].length, end: tailLength + len, kind: markerMatch[1] ?? "env" });
     }
@@ -197,15 +223,24 @@ export function redactAcross(
   return { chunk: redactedChunk, previous: out };
 }
 
-/** Deep-redact every string inside a JSON-shaped value. */
+/**
+ * Deep-redact every string inside a JSON value — property names as well as values.
+ * Callers must pass the value's *JSON representation* (a JSON serialise-then-parse round trip)
+ * so `toJSON()`, boxed strings and class instances cannot emit unscanned text at
+ * serialisation time. Output objects are null-prototype, so a `__proto__` key stays
+ * an own property. When two keys redact to the same name the later one is kept under
+ * a numbered suffix, so no value is silently dropped.
+ */
 export function redactValue(value: unknown, registry?: SecretRegistry): unknown {
   if (typeof value === "string") return redactText(value, registry);
   if (Array.isArray(value)) return value.map((v) => redactValue(v, registry));
   if (typeof value === "object" && value !== null) {
-    const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) return value;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = redactValue(v, registry);
+    const out: Record<string, unknown> = Object.create(null);
+    for (const [k, v] of Object.entries(value)) {
+      let key = redactText(k, registry);
+      for (let n = 2; Object.hasOwn(out, key); n++) key = `${redactText(k, registry)}#${n}`;
+      out[key] = redactValue(v, registry);
+    }
     return out;
   }
   return value;

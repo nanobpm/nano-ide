@@ -208,3 +208,19 @@ test("retention: a completed ephemeral stream is gone once its window elapses, w
   );
   assert.equal(db.all(`SELECT 1 FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = 'eph'`).length, 0, "purged at rest");
 });
+
+for (const text of ["monkey=banana", "primaryKey=id", "keyboard=us", "tokenizer=bpe", "KEYBOARD=us", "secretary=jane"]) {
+  test(`does not over-redact an ordinary identifier: ${text}`, () => {
+    const store = newStore();
+    store.record("s", [{ offset: 0, chunk: text }]);
+    assert.equal(store.read("s")[0]?.chunk, text);
+  });
+}
+
+test("rejects an out-of-order offset, so a split secret cannot bypass cross-chunk redaction", () => {
+  const store = newStore();
+  const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+  store.record("s", [{ offset: 1, chunk: secret.slice(10) }]);
+  assert.throws(() => store.record("s", [{ offset: 0, chunk: `tok ${secret.slice(0, 10)}` }]), RangeError);
+  assert.equal(store.read("s").length, 1);
+});

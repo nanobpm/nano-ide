@@ -50,8 +50,11 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
   { kind: "jwt", regex: /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g },
   { kind: "bearer", regex: /\bBearer\s+([A-Za-z0-9._~+/=-]{8,})/g, group: 1 },
   {
+    // The keyword must be a whole `_`-delimited segment of the name, all-upper or
+    // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary
+    // identifier (monkey, primaryKey, keyboard, tokenizer).
     kind: "env",
-    regex: /\b[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY)[A-Za-z0-9_]*=([^\s"'\\[]+)/gi,
+    regex: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*(?:TOKEN|SECRET|PASSWORD|KEY|token|secret|password|key)(?:_[A-Za-z0-9]+)*=([^\s"'\\[]+)/g,
     group: 1,
   },
 ];

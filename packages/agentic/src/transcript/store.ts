@@ -722,6 +722,18 @@ export class TranscriptStore {
           [stream, entry.offset],
         );
         if (exists.length > 0) continue;
+        // Cross-chunk redaction only re-scans the chunks *before* an offset, so a chunk
+        // inserted behind an already-stored later chunk could leave a split secret's
+        // tail unredacted at rest. Fail closed: offsets must be appended monotonically.
+        const later = this.#db.all<{ chunk_offset: number }>(
+          `SELECT chunk_offset FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset > ? LIMIT 1`,
+          [stream, entry.offset],
+        );
+        if (later.length > 0) {
+          throw new RangeError(
+            `transcript offset ${entry.offset} is behind already-recorded offset ${later[0]?.chunk_offset}; offsets must be appended in order`,
+          );
+        }
         const prior = this.#carryOver(stream, entry.offset);
         const redacted = redactAcross(
           prior.map((r) => r.chunk),

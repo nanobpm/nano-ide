@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.102.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.102.0...@nanobpm/urban-0.102.1) (2026-12-13)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/agentic bumped from ^0.16.0 to ^0.16.1
+
 ## [0.102.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.101.2...@nanobpm/urban-0.102.0) (2026-12-11)
 
 

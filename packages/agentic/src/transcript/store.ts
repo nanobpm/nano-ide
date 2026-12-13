@@ -751,7 +751,7 @@ export class TranscriptStore {
    * retention window, clamped to [1s, {@link MAX_TIMER_DELAY_MS}]) on an unref'd timer;
    * call the returned function to stop. An explicit interval above the timer limit is
    * rejected (Node would clamp it to 1ms and spin). A failing sweep never escapes the
-   * timer: the sweeper stops itself and hands the error to `onError` (default: ignored).
+   * timer: it is handed to `onError` (default: ignored) and retried on the next interval.
    */
   startRetentionSweeper(
     intervalMs: number = Math.min(MAX_TIMER_DELAY_MS, Math.max(1000, this.#ephemeralRetentionMs)),
@@ -766,7 +766,7 @@ export class TranscriptStore {
       try {
         this.sweep();
       } catch (error) {
-        clearInterval(timer);
+        // Transient failures (e.g. SQLITE_BUSY) are reported and retried next interval.
         onError(error);
       }
     }, intervalMs);

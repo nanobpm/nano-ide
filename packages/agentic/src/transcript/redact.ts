@@ -61,7 +61,7 @@ const BOUNDARY = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrtbf]))";
  */
 const ENV_NAME =
   BOUNDARY +
-  "(?:[A-Za-z0-9]*_)*(?:[A-Z0-9]*(?:TOKEN|SECRET|PASSWORD|KEY)|token|secret|password|key)(?:_[A-Za-z0-9]*)*";
+  "(?:[A-Za-z0-9]*_)*(?:[A-Z0-9]*(?:TOKEN|SECRET|PASSWORD|KEY)|token|secret|password|key)[0-9]*(?:_[A-Za-z0-9]*)*";
 
 /**
  * Each quoted-assignment opener and the value characters it admits (`value`: the whole value run, when not just `body+`): everything up to its
@@ -122,7 +122,7 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
     // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary
     // identifier (monkey, primaryKey, keyboard, tokenizer).
     kind: "env",
-    regex: new RegExp(`${ENV_NAME}=((?!\\[REDACTED:)${UNQUOTED_BODY}+)`, "g"),
+    regex: new RegExp(`${ENV_NAME}=(${UNQUOTED_BODY}+)`, "g"),
     group: 1,
   },
   // A quoted assignment value (`PASSWORD="hunter 2"`, `KEY='…'`, JSON-escaped `\"…\"`):
@@ -130,7 +130,7 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
   // inside a double-quoted value is part of the secret), the delimiters kept.
   ...QUOTED_OPENERS.map(({ open, body, value }) => ({
     kind: "env",
-    regex: new RegExp(`${ENV_NAME}=${open}((?!\\[REDACTED:)${value ?? `${body}+`})`, "g"),
+    regex: new RegExp(`${ENV_NAME}=${open}(${value ?? `${body}+`})`, "g"),
     group: 1,
   })),
 ];
@@ -213,8 +213,13 @@ function jsonEdges(value: string): [number, number] {
 function registeredForms(registered: readonly string[]): string[] {
   const forms = new Set<string>();
   for (const value of registered) {
-    forms.add(value);
-    forms.add(JSON.stringify(value).slice(1, -1));
+    // Raw, JSON-escaped, and nested-serialized forms (an object tool result is
+    // serialized into `content`, then the event is serialized again).
+    let form = value;
+    for (let depth = 0; depth < 3; depth++) {
+      forms.add(form);
+      form = JSON.stringify(form).slice(1, -1);
+    }
   }
   return [...forms].sort((a, b) => b.length - a.length);
 }

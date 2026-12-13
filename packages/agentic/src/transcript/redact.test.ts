@@ -324,21 +324,55 @@ test("an explicit sweep interval above the timer limit is rejected", () => {
   assert.throws(() => store.startRetentionSweeper(2 ** 31), RangeError);
 });
 
-test("a failing sweep stops the sweeper and reports instead of throwing", (t) => {
+test("a transiently failing sweep is reported and retried on the next interval", (t) => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const store = newStore();
   let sweeps = 0;
   store.sweep = () => {
     sweeps++;
-    throw new Error("db closed");
+    if (sweeps === 1) throw new Error("SQLITE_BUSY");
   };
   const errors: unknown[] = [];
   const stop = store.startRetentionSweeper(1000, (e) => errors.push(e));
   t.mock.timers.tick(1000);
   t.mock.timers.tick(1000);
+  t.mock.timers.tick(1000);
   stop();
-  assert.equal(sweeps, 1);
+  t.mock.timers.tick(1000);
+  assert.equal(sweeps, 3);
   assert.equal(errors.length, 1);
+});
+
+test("credential names with numeric suffixes are redacted", () => {
+  for (const name of ["API_KEY1", "GH_TOKEN2", "DB_PASSWORD10", "client_secret2"]) {
+    const out = redactText(`${name}=opaque-credential-value`);
+    assert.ok(!out.includes("opaque-credential-value"), out);
+    const quoted = redactText(`${name}="opaque credential value"`);
+    assert.ok(!quoted.includes("opaque credential"), quoted);
+  }
+});
+
+test("a marker-prefixed assignment value cannot bypass redaction, and redaction stays idempotent", () => {
+  for (const input of [
+    "PASSWORD=[REDACTED:env]private-credential",
+    'PASSWORD="[REDACTED:env]private credential"',
+    "PASSWORD='[REDACTED:env]private credential'",
+  ]) {
+    const once = redactText(input);
+    assert.ok(!once.includes("private"), once);
+    assert.equal(redactText(once), once);
+  }
+});
+
+test("a registered secret is redacted from a nested-serialized object tool result", () => {
+  const registry = new SecretRegistry();
+  const secret = 'my"password-x';
+  registry.register([secret]);
+  const content = JSON.stringify({ credential: secret });
+  const event = JSON.stringify({ type: "tool_result", content });
+  const out = redactText(event, registry);
+  const decoded = JSON.parse(JSON.parse(out).content);
+  assert.ok(!JSON.stringify(decoded).includes("password-x"), out);
 });
 
 test("carry-over reads a bounded tail in one query regardless of history", () => {

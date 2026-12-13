@@ -70,7 +70,10 @@ const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string }[
     open: '\\\\"',
     body: '(?:\\\\\\\\(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])|\\\\[^"\\\\\\r\\n]|[^"\\\\\\r\\n])',
   },
-  { open: "'", body: "(?:\\\\[^\\r\\n]|[^'\\r\\n\\\\])" },
+  // A JSON-escaped backslash before an apostrophe (`\\'`) is the encoded form of an
+  // escaped apostrophe (`\'`): interior, so the value runs to its real closing quote
+  // (in a raw value it is an escaped backslash then the close — over-redacting is safe).
+  { open: "'", body: "(?:\\\\\\\\'|\\\\[^\\r\\n]|[^'\\r\\n\\\\])" },
 ];
 
 /** The known secret shapes. Exported so the test suite iterates the canonical list. */
@@ -86,7 +89,8 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
   { kind: "aws-access-key", regex: new RegExp(`${BOUNDARY}AKIA[0-9A-Z]{16}`, "g") },
   // The payload may be short: an empty claims object `{}` encodes as `e30`.
   { kind: "jwt", regex: new RegExp(`${BOUNDARY}eyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{5,}`, "g") },
-  { kind: "bearer", regex: new RegExp(`${BOUNDARY}bearer\\s+([A-Za-z0-9._~+/=-]{8,})`, "gi"), group: 1 },
+  // The separator may be JSON-escaped whitespace (`Bearer\\t…` in an encoded event).
+  { kind: "bearer", regex: new RegExp(`${BOUNDARY}bearer(?:\\s|\\\\[nrtbf])+([A-Za-z0-9._~+/=-]{8,})`, "gi"), group: 1 },
   {
     // The keyword must be a whole `_`-delimited segment of the name, all-upper or
     // all-lower (API_KEY, client_secret, password) — never a substring of an ordinary

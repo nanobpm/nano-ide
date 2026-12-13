@@ -670,6 +670,14 @@ interface RawCarry {
    * from storage, but their raw text is still the context a later chunk may continue.
    */
   floor?: number;
+  /** The offset of the last chunk this handle recorded: a row between it and the next append is another handle's. */
+  last: number;
+  /**
+   * Set when the raw carry overflowed {@link REDACTION_CARRY_MAX} with a secret still open at
+   * its end: the redacted tail (ending in that secret's marker) the next chunk is inferred
+   * against, failing closed — independent of the stored rows, which truncation may remove.
+   */
+  context?: string;
 }
 
 /** The largest delay Node/browser timers honour (2^31-1 ms); larger values clamp to 1ms. */
@@ -1136,8 +1144,25 @@ export class TranscriptStore {
     offset: number,
     chunk: string,
   ): { chunk: string; previous: { offset: number; chunk: string }[] } {
-    const held = this.#rawCarry.get(stream);
+    let held = this.#rawCarry.get(stream);
     this.#rawCarry.delete(stream); // re-inserted below: most recently used last
+    // Another store handle appended (and may have rewritten earlier rows) since this
+    // handle's last append: its raw carry is stale, so fall back to the stored rows.
+    if (
+      held !== undefined &&
+      this.#db.all(
+        `SELECT 1 FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ? LIMIT 1`,
+        [stream, held.last + 1, offset - 1],
+      ).length > 0
+    ) {
+      held = undefined;
+    }
+    if (held?.context !== undefined) {
+      // Overflowed carry with an open secret: infer its continuation from the held tail.
+      const result = redactRaw([held.context], chunk, this.#secrets, [], true);
+      this.#holdCarry(stream, result, held.context.length, [], offset, chunk, held.floor);
+      return { chunk: result.chunk, previous: [] };
+    }
     const heldRows = held?.rows ?? [];
     // Align the held raw rows with the newest carry-over rows. `prior` is every non-empty
     // stored row back to its oldest, so a held row newer than the next unmatched prior row
@@ -1165,15 +1190,6 @@ export class TranscriptStore {
     // The raw run must start at a matched row: an empty row directly after the stored
     // (redacted) prefix may continue a marker there, which only inference can extend.
     i = oldestMatched - 1;
-    // Bound the raw carry independently of the stored lengths: rows stored empty (a long
-    // run of token chunks continuing a redacted assignment) never leave `prior`, so the
-    // alignment alone would keep them forever. Past the cap the raw carry is dropped and
-    // the stored (redacted) rows are re-scanned with inferred continuation, failing closed.
-    const rawLength = heldRows.slice(i + 1).reduce((n, r) => n + r.raw.length, 0);
-    if (rawLength > Math.max(REDACTION_CARRY_MAX, this.#secrets.maxLength)) {
-      i = heldRows.length - 1;
-      j = prior.length - 1;
-    }
     const stored = prior.slice(0, j + 1).map((r) => r.chunk);
     const raw = heldRows.slice(i + 1);
     const k = raw.length;
@@ -1189,23 +1205,59 @@ export class TranscriptStore {
     // Otherwise the stored prefix is already redacted, so a marker's continuation is
     // inferred, failing closed.
     const result = redactRaw([...stored, ...raw.map((r) => r.raw)], chunk, this.#secrets, keptSpans, k === 0);
-    // Hold every span that reaches the raw rows, re-based onto the first of them.
-    const spans = result.spans
-      .map((sp) => ({ ...sp, start: sp.start - storedLength, end: sp.end - storedLength }))
-      .filter((sp) => sp.end > 0);
-    let rows = raw;
-    if (chunk.length > 0) rows = [...rows, { offset, raw: chunk }];
-    this.#rawCarry.set(stream, held?.floor === undefined ? { rows, spans } : { rows, spans, floor: held.floor });
-    while (this.#rawCarry.size > RAW_CARRY_MAX_STREAMS) {
-      const oldest = this.#rawCarry.keys().next().value;
-      if (oldest === undefined) break;
-      this.#rawCarry.delete(oldest);
-    }
+    this.#holdCarry(stream, result, storedLength, raw, offset, chunk, held?.floor);
     const offsets = [...prior.slice(0, j + 1).map((r) => r.chunk_offset), ...raw.map((r) => r.offset)];
     return {
       chunk: result.chunk,
       previous: result.previous.map((chunk, n) => ({ offset: offsets[n] ?? -1, chunk })),
     };
+  }
+
+  /** Diagnostics: the UTF-16 length of raw (unredacted) text held in memory for `stream`. */
+  rawCarryLength(stream: string): number {
+    const held = this.#rawCarry.get(stream);
+    return (held?.rows ?? []).reduce((n, r) => n + r.raw.length, 0) + (held?.context?.length ?? 0);
+  }
+
+  /**
+   * Hold the raw carry-over after redacting `chunk` at `offset`: the raw rows (after a
+   * redacted prefix of `prefixLength`) plus the chunk, and every span reaching them.
+   * Bounded including the new chunk: past {@link REDACTION_CARRY_MAX} the raw text is
+   * dropped — keeping only the redacted tail when a secret is still open at its end, so
+   * its continuation is redacted even if truncation removed the stored marker.
+   */
+  #holdCarry(
+    stream: string,
+    result: { chunk: string; previous: string[]; spans: RedactionSpan[] },
+    prefixLength: number,
+    raw: { offset: number; raw: string }[],
+    offset: number,
+    chunk: string,
+    floor: number | undefined,
+  ): void {
+    const rows = chunk.length > 0 ? [...raw, { offset, raw: chunk }] : raw;
+    const rawLength = rows.reduce((n, r) => n + r.raw.length, 0);
+    const end = prefixLength + rawLength;
+    let carry: RawCarry;
+    if (rawLength <= Math.max(REDACTION_CARRY_MAX, this.#secrets.maxLength)) {
+      const spans = result.spans
+        .map((sp) => ({ ...sp, start: sp.start - prefixLength, end: sp.end - prefixLength }))
+        .filter((sp) => sp.end > 0);
+      carry = { rows, spans, last: offset };
+    } else if (result.spans.some((sp) => sp.end >= end)) {
+      const redacted = result.previous.join("") + result.chunk;
+      const keep = Math.max(REDACTION_CARRY_WINDOW, this.#secrets.maxLength);
+      carry = { rows: [], spans: [], last: offset, context: redacted.slice(-keep) };
+    } else {
+      carry = { rows: [], spans: [], last: offset };
+    }
+    if (floor !== undefined) carry.floor = floor;
+    this.#rawCarry.set(stream, carry);
+    while (this.#rawCarry.size > RAW_CARRY_MAX_STREAMS) {
+      const oldest = this.#rawCarry.keys().next().value;
+      if (oldest === undefined) break;
+      this.#rawCarry.delete(oldest);
+    }
   }
 
   /**

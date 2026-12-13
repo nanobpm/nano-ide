@@ -786,3 +786,55 @@ test("truncating the marker row keeps the pending redaction context for the next
   assert.ok(!out.includes("sensitive"), out);
   assert.ok(out.includes(" end"), out);
 });
+
+test("a JSON-encoded single-quoted value with an escaped apostrophe is redacted through its closing quote", () => {
+  const encoded = JSON.stringify({ t: "DB_PASSWORD='ab\\'private-tail' end" });
+  const direct = redactText(encoded);
+  assert.ok(!direct.includes("private-tail"), direct);
+  assert.doesNotThrow(() => JSON.parse(direct), direct);
+  const cut = encoded.indexOf("private");
+  const stored = recordParts(newStore(), [encoded.slice(0, cut), encoded.slice(cut)]);
+  assert.ok(!stored.includes("private-tail"), stored);
+});
+
+test("JSON-encoded whitespace between Bearer and its value is a separator", () => {
+  for (const esc of ["\t", "\n", "\r"]) {
+    const encoded = JSON.stringify({ t: `Authorization: Bearer${esc}opaque-token-value-123` });
+    const direct = redactText(encoded);
+    assert.ok(!direct.includes("opaque-token"), direct);
+    assert.doesNotThrow(() => JSON.parse(direct), direct);
+  }
+});
+
+test("an interleaved store handle's redaction is not undone by another handle's stale raw carry", () => {
+  const a = newStore();
+  const b = newStore();
+  a.record("s", [{ offset: 0, chunk: "ghp_abcdefghijklmnopqr" }]);
+  b.record("s", [{ offset: 1, chunk: "st" }]);
+  a.record("s", [{ offset: 2, chunk: " end" }]);
+  const out = allBytes(a, "s");
+  assert.ok(!out.includes("ghp_abcdefghijklmnopqr"), out);
+  assert.ok(out.includes(" end"), out);
+});
+
+test("truncation followed by exceeding the raw carry cap still redacts the continuation", () => {
+  const store = newStore();
+  store.open("s", "long-lived");
+  store.record("s", [{ offset: 0, chunk: "MY_TOKEN=p" }]);
+  store.truncateBefore("s", 1);
+  store.record("s", [{ offset: 1, chunk: "b".repeat(REDACTION_CARRY_MAX) }]);
+  store.record("s", [{ offset: 2, chunk: "sensitive end" }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("sensitive"), out.slice(-200));
+  assert.ok(out.includes(" end"), out.slice(-200));
+});
+
+test("a single oversized append is not retained whole in the raw carry, yet its continuation is redacted", () => {
+  const store = newStore();
+  store.record("s", [{ offset: 0, chunk: `x ${"y ".repeat(REDACTION_CARRY_MAX)}MY_TOKEN=p` }]);
+  store.record("s", [{ offset: 1, chunk: "sensitive end" }]);
+  const out = allBytes(store, "s");
+  assert.ok(!out.includes("sensitive"), out.slice(-200));
+  assert.ok(out.includes(" end"), out.slice(-200));
+  assert.ok(store.rawCarryLength("s") <= REDACTION_CARRY_MAX, String(store.rawCarryLength("s")));
+});

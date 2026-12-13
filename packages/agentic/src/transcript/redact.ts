@@ -82,28 +82,40 @@ const ENV_NAME =
  */
 const UNQUOTED_BODY = '(?:[^\\s"\'\\\\]|\\\\[^\\s\'])';
 
-const QUOTED_OPENERS: readonly { readonly open: string; readonly body: string; readonly value?: string }[] = [
-  { open: '"', body: '(?:\\\\[\\s\\S]|[^"\\\\])' },
-  {
-    open: '\\\\"',
-    body: '(?:\\\\\\\\(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])|\\\\[^"\\\\\\r\\n]|[^"\\\\\\r\\n])',
-  },
-  // A JSON-escaped backslash before an apostrophe (`\\'`) is the encoded form of an
-  // escaped apostrophe (`\'`): interior, so the value runs to its real closing quote
-  // (in a raw value it is an escaped backslash then the close — over-redacting is safe).
-  // A terminated value may hold raw double quotes, except one followed by JSON structure
-  // (`,` `:` `}` `]`) — that is the enclosing JSON string's closing delimiter, and the
-  // value must not run on into a later field. An unterminated one stops before any bare `"`.
-  // Quoted values run through newlines to their closing delimiter (multiline passwords).
-  {
-    open: "'",
-    body: "(?:\\\\\\\\'|\\\\[\\s\\S]|\"(?![,:}\\]])|[^'\"\\\\])",
-    value: "(?:(?:\\\\\\\\'|\\\\[\\s\\S]|\"(?![,:}\\]])|[^'\"\\\\])+(?=')|(?:\\\\\\\\'|\\\\[\\s\\S]|[^'\"\\\\])+)",
-  },
-];
+/**
+ * The enclosing-JSON-string delimiter a single-quoted value must not run past, in text
+ * that may be a JSON-encoded event: a bare `"` followed by JSON structure that goes on to
+ * another value, or closes a container at a structural boundary (`","b":…`, `"}` at the end or before `,` `}` `]`). Any other raw `"` (e.g.
+ * `'prefix",tail'`) is value data. Decoded payloads have no enclosing envelope, so they
+ * use matching-quote termination only (`null`).
+ */
+const JSON_STRING_END = '"(?=\\s*(?:[,:]\\s*["{\\[]|[}\\]]\\s*(?:[,}\\]]|$)))';
 
-/** The known secret shapes. Exported so the test suite iterates the canonical list. */
-export const SECRET_PATTERNS: readonly SecretPattern[] = [
+/** The quoted-assignment openers, derived for encoded (`jsonEnd` set) or decoded text. */
+function quotedOpeners(jsonEnd: string | null): readonly { readonly open: string; readonly body: string; readonly value?: string }[] {
+  const dq = jsonEnd === null ? '"' : `(?!${jsonEnd})"`;
+  const sqTerminated = `(?:\\\\\\\\'|\\\\[\\s\\S]|${dq}|[^'"\\\\])+(?=')`;
+  return [
+    { open: '"', body: '(?:\\\\[\\s\\S]|[^"\\\\])' },
+    {
+      open: '\\\\"',
+      body: '(?:\\\\\\\\(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])|\\\\[^"\\\\\\r\\n]|[^"\\\\\\r\\n])',
+    },
+    // A JSON-escaped backslash before an apostrophe (`\\'`) is the encoded form of an
+    // escaped apostrophe (`\'`): interior, so the value runs to its real closing quote.
+    // A terminated value may hold raw double quotes (in encoded text, except the
+    // enclosing JSON string's own closing delimiter). An unterminated one stops before
+    // any bare `"`. Quoted values run through newlines to their closing delimiter.
+    {
+      open: "'",
+      body: `(?:\\\\\\\\'|\\\\[\\s\\S]|${dq}|[^'"\\\\])`,
+      value: `(?:${sqTerminated}|(?:\\\\\\\\'|\\\\[\\s\\S]|[^'"\\\\])+)`,
+    },
+  ];
+}
+
+function secretPatterns(jsonEnd: string | null): readonly SecretPattern[] {
+  return [
   {
     kind: "private-key",
     // The body runs to the END delimiter and includes RFC 1421 header lines
@@ -128,12 +140,22 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
   // A quoted assignment value (`PASSWORD="hunter 2"`, `KEY='…'`, JSON-escaped `\"…\"`):
   // the contents are redacted through the *matching* closing delimiter (an apostrophe
   // inside a double-quoted value is part of the secret), the delimiters kept.
-  ...QUOTED_OPENERS.map(({ open, body, value }) => ({
+  ...quotedOpeners(jsonEnd).map(({ open, body, value }) => ({
     kind: "env",
     regex: new RegExp(`${ENV_NAME}=${open}(${value ?? `${body}+`})`, "g"),
     group: 1,
   })),
-];
+  ];
+}
+
+/**
+ * The known secret shapes for stored chunk text (which may be JSON-encoded events).
+ * Exported so the test suite iterates the canonical list.
+ */
+export const SECRET_PATTERNS: readonly SecretPattern[] = secretPatterns(JSON_STRING_END);
+
+/** The same shapes for a decoded payload string: quoted values end only at their matching quote. */
+const DECODED_SECRET_PATTERNS: readonly SecretPattern[] = secretPatterns(null);
 
 const REGISTERED_KIND = "registered";
 
@@ -169,9 +191,9 @@ interface Span {
   continued?: boolean;
 }
 
-function findSpans(text: string, registered: readonly string[]): Span[] {
+function findSpans(text: string, registered: readonly string[], patterns: readonly SecretPattern[] = SECRET_PATTERNS): Span[] {
   const spans: Span[] = [];
-  for (const { kind, regex, group } of SECRET_PATTERNS) {
+  for (const { kind, regex, group } of patterns) {
     regex.lastIndex = 0;
     for (const m of text.matchAll(regex)) {
       const whole = m[0];
@@ -254,7 +276,7 @@ function mergeSpans(spans: Span[]): Span[] {
 
 /** Redact a standalone string (no carry-over). */
 export function redactText(text: string, registry?: SecretRegistry): string {
-  return redactAcross([], text, registry).chunk;
+  return redactCore([], text, registry, [], true, DECODED_SECRET_PATTERNS).chunk;
 }
 
 /**
@@ -307,10 +329,10 @@ function registeredContinuation(chunk: string, registered: readonly string[], af
 
 /**
  * A quoted assignment's value continues, through whitespace, up to its own closing
- * delimiter — derived from {@link QUOTED_OPENERS} so the whole-text and split rules agree.
+ * delimiter — derived from {@link quotedOpeners} (encoded-text rules) so the whole-text and split rules agree.
  * Ordered so the JSON-escaped opener (`=\"`) is tried before the raw `"` one.
  */
-const QUOTED_CONTINUATIONS = [...QUOTED_OPENERS]
+const QUOTED_CONTINUATIONS = [...quotedOpeners(JSON_STRING_END)]
   .sort((a, b) => b.open.length - a.open.length)
   .map(({ open, body }) => ({ opener: new RegExp(`=${open}$`), continuation: new RegExp(`^${body}*`) }));
 
@@ -381,11 +403,12 @@ function redactCore(
   registry: SecretRegistry | undefined,
   held: readonly RedactionSpan[],
   inferContinuation: boolean,
+  patterns: readonly SecretPattern[] = SECRET_PATTERNS,
 ): { chunk: string; previous: string[]; spans: RedactionSpan[] } {
   const segments = [...previous, chunk];
   const combined = segments.join("");
   const tailLength = combined.length - chunk.length;
-  const spans = [...findSpans(combined, registry?.values() ?? []), ...held.map((h) => ({ ...h }))];
+  const spans = [...findSpans(combined, registry?.values() ?? [], patterns), ...held.map((h) => ({ ...h }))];
 
   // Continuation of a secret already redacted at the end of the preceding text.
   const prior = combined.slice(0, tailLength);

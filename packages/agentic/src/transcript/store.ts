@@ -1258,14 +1258,23 @@ export class TranscriptStore {
   #carryCurrent(stream: string, held: RawCarry, offset: number): boolean {
     if (held.stored === undefined) return false;
     const floor = held.floor ?? 0;
-    const offsets = [...held.stored.keys()].filter((o) => o >= floor);
+    const stored = held.stored;
+    // Every row the carry remembers — snapshotted or raw-only — is checked, below the
+    // floor too: a truncation can be rolled back, or another handle can refill a
+    // truncated offset, and either makes the remembered raw text stale.
+    const offsets = [...new Set([...stored.keys(), ...held.rows.map((r) => r.offset)])];
     const foreign = this.#db.all<{ chunk_offset: number }>(
       `SELECT chunk_offset FROM ${TRANSCRIPT_CHUNK_TABLE} WHERE stream = ? AND chunk_offset BETWEEN ? AND ? LIMIT 1`,
       [stream, held.last + 1, offset - 1],
     );
     if (foreign.length > 0) return false;
     const actual = this.#rowsAt(stream, offsets);
-    return offsets.every((o) => actual.get(o) === held.stored?.get(o));
+    return offsets.every((o) => {
+      const now = actual.get(o);
+      // Below the floor a remembered row may be gone (truncated), never different.
+      if (now === undefined && o < floor) return true;
+      return now === stored.get(o);
+    });
   }
 
   /**

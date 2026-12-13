@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { RAW_CARRY_MAX_STREAMS, TranscriptStore } from "./store.ts";
-import { REDACTION_CARRY_MAX, SecretRegistry, redactText } from "./redact.ts";
+import { REDACTION_CARRY_MAX, SecretRegistry, redactAcross, redactText, redactValue } from "./redact.ts";
 import { TRANSCRIPT_CHUNK_TABLE, TRANSCRIPT_TURN_TABLE } from "./schema.ts";
 import { encodeTranscriptEvent, parseTranscriptEvent } from "./events.ts";
 import { openTestDb, type TestDb } from "./test-db.ts";
@@ -568,9 +568,12 @@ test("benign text after a non-registered marker keeps a short coincidental overl
 // the raw (unredacted) carry-over in memory and re-scans it, so a split append redacts
 // exactly like the same text in one chunk.
 
+let partsStream = 0;
+/** Record `parts` on a fresh stream, so every call exercises its own split (no offset reuse). */
 function recordParts(store: TranscriptStore, parts: readonly string[]): string {
-  parts.forEach((chunk, offset) => store.record("s", [{ offset, chunk }]));
-  return allBytes(store, "s");
+  const stream = `parts-${partsStream++}`;
+  parts.forEach((chunk, offset) => store.record(stream, [{ offset, chunk }]));
+  return allBytes(store, stream);
 }
 
 for (const [label, text, hidden] of [
@@ -1047,7 +1050,7 @@ test("a quoted value spanning a real newline is redacted through its closing quo
 
 test("a single-quoted value never runs past its enclosing JSON string into a later field", () => {
   const encoded = JSON.stringify({ content: "PASSWORD='private-credential", callId: "don't" });
-  const direct = redactText(encoded);
+  const direct = redactAcross([], encoded).chunk;
   assert.ok(!direct.includes("private-credential"), direct);
   assert.equal(JSON.parse(direct).callId, "don't");
 });
@@ -1065,4 +1068,43 @@ test("appends after a text prefix and many empty chunks read a bounded number of
   for (let i = 1; i < 400; i++) store.record("s", [{ offset: i, chunk: "" }]);
   db.all = all;
   assert.ok(maxRows <= 4, `a single query returned ${maxRows} rows`);
+});
+
+// Round-17 regressions (nano-ide#684).
+
+for (const [label, text] of [
+  ["comma", `DB_PASSWORD='prefix",private-credential-tail' end`],
+  ["colon", `DB_PASSWORD='prefix":private-credential-tail' end`],
+  ["brace", `DB_PASSWORD='prefix"}private-credential-tail' end`],
+] as const) {
+  test(`a single-quoted value holding a raw '"' + ${label} is redacted to its matching quote, whole and split`, () => {
+    for (const out of [redactText(text), redactValue({ t: text }), JSON.stringify(redactValue([text]))]) {
+      const s = typeof out === "string" ? out : JSON.stringify(out);
+      assert.ok(!s.includes("private-credential"), s);
+      assert.ok(s.includes(" end"), s);
+    }
+    for (let cut = 0; cut <= text.length; cut++) {
+      const out = recordParts(newStore(), [text.slice(0, cut), text.slice(cut)]);
+      assert.ok(!out.includes("private-credential"), `cut ${cut}: ${out}`);
+      assert.ok(out.includes(" end"), `cut ${cut}: ${out}`);
+    }
+  });
+}
+
+test("a JSON-encoded event keeps its envelope around an unterminated single-quoted value", () => {
+  const event = JSON.stringify({ a: "DB_PASSWORD='abc", b: "x'" });
+  assert.deepEqual(Object.keys(JSON.parse(redactAcross([], event).chunk)), ["a", "b"]);
+});
+
+test("a rolled-back truncation below the floor, refilled by another handle, invalidates the raw carry", () => {
+  const a = newStore();
+  const b = newStore();
+  a.record("r", [{ offset: 0, chunk: "ghp_abcdefghijklmnopqr" }]);
+  db.exec("BEGIN");
+  a.record("r", [{ offset: 1, chunk: " " }]);
+  a.truncateBefore("r", 2);
+  db.exec("ROLLBACK");
+  b.record("r", [{ offset: 1, chunk: "st" }]);
+  a.record("r", [{ offset: 2, chunk: "uvwxyz" }]);
+  assert.doesNotMatch(allBytes(a, "r"), /ghp_|abcdefghij/);
 });

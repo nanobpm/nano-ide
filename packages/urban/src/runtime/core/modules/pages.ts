@@ -1231,16 +1231,27 @@ const CANONICAL_NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?$/;
  * never equals `'1'`. Each value is therefore matched as text AND — when it is a
  * canonical number literal — as a bound number. Non-canonical digit strings
  * (`"007"`) are matched as text only, so leading-zero TEXT values keep exact
- * semantics. Shared by the rows and `?count=1` paths.
+ * semantics; the numeric branch is restricted to values stored as INTEGER/REAL and
+ * to exactly-representable numbers (no unsafe integers). Shared by the rows and `?count=1` paths.
  */
 export function whereEqualsPredicate(
   column: string,
   values: readonly string[],
 ): { sql: string; params: unknown[] } {
-  const numbers = values.filter((v) => CANONICAL_NUMBER.test(v)).map(Number);
+  // Only exactly-representable numbers: an integer literal beyond 2^53 would round
+  // onto a neighbour (9007199254740993 -> ...992), so it stays text-only.
+  const numbers = values
+    .filter((v) => CANONICAL_NUMBER.test(v))
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && (!Number.isInteger(n) || Number.isSafeInteger(n)));
   const marks = (n: number) => Array.from({ length: n }, () => "?").join(", ");
   const textSql = values.length === 1 ? `${column} = ?` : `${column} IN (${marks(values.length)})`;
   if (numbers.length === 0) return { sql: textSql, params: [...values] };
   const numSql = numbers.length === 1 ? `${column} = ?` : `${column} IN (${marks(numbers.length)})`;
-  return { sql: `(${textSql} OR ${numSql})`, params: [...values, ...numbers] };
+  // The numeric alternative applies only to values *stored* as numbers; otherwise a
+  // TEXT-affinity column coerces the bound number back to text ('7.50' -> 7.5 -> '7.5').
+  return {
+    sql: `(${textSql} OR (typeof(${column}) IN ('integer', 'real') AND ${numSql}))`,
+    params: [...values, ...numbers],
+  };
 }

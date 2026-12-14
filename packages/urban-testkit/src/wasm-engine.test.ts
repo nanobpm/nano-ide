@@ -1684,6 +1684,25 @@ test("deriveWaitStates: synthesizes the deployed floor (JOB|MESSAGE|USER_TASK), 
   );
 });
 
+test("deriveWaitStates: event-based gateway waits are keyed to the gateway that owns them (nanobpm/nano-bpm#3107)", () => {
+  // Since engine 0.21.0 the token rests on the GATEWAY (Zeebe parity); each subscription row names
+  // its target catch (not active) and carries the gateway's `elementInstanceKey`.
+  const snapshot = JSON.parse(JSON.stringify({
+    instances: [{ key: "3", activeElements: [{ elementId: "gw", key: "5" }] }],
+    messageSubscriptions: [
+      { elementId: "onReply", elementInstanceKey: "5", instanceKey: "3", messageName: "reply", correlationKey: "K1", key: "6" },
+      { elementId: "onClose", elementInstanceKey: "5", instanceKey: "3", messageName: "close", correlationKey: "K1", key: "7" },
+      // Owner no longer active (gateway already fired) → no park.
+      { elementId: "onLate", elementInstanceKey: "99", instanceKey: "3", messageName: "late", key: "8" },
+    ],
+    timers: [{ elementId: "onTimeout", elementInstanceKey: "5", instanceKey: "3", key: "9" }],
+  }));
+  assert.deepEqual(deriveWaitStates(snapshot, { processInstanceKey: "3", waitStateType: "MESSAGE" }), [
+    { elementInstanceKey: "5", processInstanceKey: "3", elementId: "gw", waitStateType: "MESSAGE", messageName: "reply", correlationKey: "K1" },
+    { elementInstanceKey: "5", processInstanceKey: "3", elementId: "gw", waitStateType: "MESSAGE", messageName: "close", correlationKey: "K1" },
+  ]);
+});
+
 test("deriveWaitStates: a multi-instance elementId is an ambiguous park join and is dropped, not mis-keyed", () => {
   const snapshot = JSON.parse(JSON.stringify({
     instances: [{

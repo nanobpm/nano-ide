@@ -1802,6 +1802,7 @@ export function deriveWaitStates(
   // guard so the floor has one canonical definition (No Drift Surfaces).
   assertDeployedWaitStateType(filter?.waitStateType);
   const keyIndex = activeElementKeyIndex(snapshot);
+  const activeById = activeElementIdByKey(snapshot);
   const out: ElementInstanceWaitState[] = [];
   const accept = (w: ElementInstanceWaitState): void => {
     if (filter?.processInstanceKey !== undefined && w.processInstanceKey !== filter.processInstanceKey) {
@@ -1814,7 +1815,7 @@ export function deriveWaitStates(
 
   // JOB parks — a service task awaiting a worker. A JOB without a jobType is malformed; skip it.
   for (const job of records(snapshot.jobs)) {
-    const identity = waitStateIdentity(job, keyIndex);
+    const identity = waitStateIdentity(job, keyIndex, activeById);
     if (identity === undefined) continue;
     const jobType = presentString(job.jobType);
     if (jobType === undefined) continue;
@@ -1824,7 +1825,7 @@ export function deriveWaitStates(
   // MESSAGE parks — an event awaiting message correlation. A MESSAGE without a messageName is
   // malformed; skip it.
   for (const sub of records(snapshot.messageSubscriptions)) {
-    const identity = waitStateIdentity(sub, keyIndex);
+    const identity = waitStateIdentity(sub, keyIndex, activeById);
     if (identity === undefined) continue;
     const messageName = presentString(sub.messageName);
     if (messageName === undefined) continue;
@@ -1883,18 +1884,52 @@ function isOpenUserTaskState(state: unknown): boolean {
 }
 
 /** Resolve the `{ elementInstanceKey, processInstanceKey, elementId }` identity of a park row
- *  (job/message/timer/signal) whose `instanceKey`/`elementId` join to an active element, or
- *  `undefined` when the row is incomplete or its element is no longer active. */
+ *  (job/message/timer/signal), or `undefined` when the row is incomplete or its owning element
+ *  is no longer active.
+ *
+ *  A row that carries its owning `elementInstanceKey` (engine-wasm snapshots since
+ *  nanobpm/nano-bpm#3107) is keyed to that element instance directly, and reports that
+ *  instance's `elementId`. This is what an event-based gateway needs: since engine 0.21.0 the
+ *  gateway owns its subscriptions (Zeebe parity) — the token rests on the GATEWAY while each
+ *  subscription row names its target catch, which is not active — and the gateway-backed
+ *  read model reports such a wait on the gateway's element instance and element id. A row from
+ *  an older engine without the key falls back to joining its `instanceKey`/`elementId` to an
+ *  active element. */
 function waitStateIdentity(
   row: Record<string, unknown>,
   keyIndex: Map<string, string>,
+  activeById: Map<string, string>,
 ): { elementInstanceKey: string; processInstanceKey: string; elementId: string } | undefined {
   const processInstanceKey = presentKey(row.instanceKey);
+  if (processInstanceKey === undefined) return undefined;
+  const ownerKey = presentKey(row.elementInstanceKey);
+  if (ownerKey !== undefined) {
+    const elementId = activeById.get(`${processInstanceKey}\u0000${ownerKey}`);
+    if (elementId === undefined) return undefined;
+    return { elementInstanceKey: ownerKey, processInstanceKey, elementId };
+  }
   const elementId = presentString(row.elementId);
-  if (processInstanceKey === undefined || elementId === undefined) return undefined;
+  if (elementId === undefined) return undefined;
   const elementInstanceKey = keyIndex.get(`${processInstanceKey}\u0000${elementId}`);
   if (elementInstanceKey === undefined) return undefined;
   return { elementInstanceKey, processInstanceKey, elementId };
+}
+
+/** `(processInstanceKey, elementInstanceKey)` → `elementId` over every active element of the
+ *  snapshot: the owner lookup for park rows that carry their `elementInstanceKey`. */
+function activeElementIdByKey(snapshot: Record<string, unknown>): Map<string, string> {
+  const index = new Map<string, string>();
+  for (const inst of records(snapshot.instances)) {
+    const processInstanceKey = presentKey(inst.key);
+    if (processInstanceKey === undefined) continue;
+    for (const el of records(inst.activeElements)) {
+      const elementInstanceKey = presentKey(el.key);
+      const elementId = presentString(el.elementId);
+      if (elementInstanceKey === undefined || elementId === undefined) continue;
+      index.set(`${processInstanceKey}\u0000${elementInstanceKey}`, elementId);
+    }
+  }
+  return index;
 }
 
 function str(v: unknown): string {

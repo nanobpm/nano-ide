@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.102.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.102.1...@nanobpm/urban-0.102.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **urban:** /app/data where= matches computed view columns regardless of affinity ([#689](https://github.com/nanobpm/nano-ide/issues/689)) ([42b3e8d](https://github.com/nanobpm/nano-ide/commit/42b3e8d0af44bf131e801614930d2ff062671232))
+
 ## [0.102.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.102.0...@nanobpm/urban-0.102.1) (2026-12-13)
 
 

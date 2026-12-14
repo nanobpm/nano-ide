@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.13](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.12...@nanobpm/urban-testkit-1.8.13) (2026-12-14)
+
+
+### Bug Fixes
+
+* **urban-testkit:** key wait states to the owning element instance (event-based gateway) ([#692](https://github.com/nanobpm/nano-ide/issues/692)) ([4882da9](https://github.com/nanobpm/nano-ide/commit/4882da9a2bc62fb5f309a5fca210c00131fe8012))
+
 ## [1.8.12](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.11...@nanobpm/urban-testkit-1.8.12) (2026-12-12)
 
 

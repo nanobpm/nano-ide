@@ -2281,3 +2281,50 @@ test("#578: a DIRECTORY at an asset path is not linked (the probe is file-only, 
   assert.doesNotMatch(body, /href="\.\/app\.css"/, "a directory named app.css is not linked");
   assert.match(body, /src="\.\/app\.js"/, "a real app.js file still is");
 });
+
+// #688: where values arrive as text; a VIEW's computed column has no affinity, so a
+// plain `col = '1'` never matched. Run the real route against real SQLite.
+test("#688: GET /app/data where= matches computed view columns, INTEGER and leading-zero TEXT columns", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`CREATE TABLE t (id INTEGER, code TEXT, n INTEGER);
+      INSERT INTO t VALUES (1, '007', 69), (2, '7', 70), (3, 'x', 69), (4, '7.50', 9007199254740992), (5, '7.5', 9007199254740993);
+      CREATE VIEW v AS SELECT id, code, CASE WHEN n = 69 THEN 1 ELSE 0 END AS flag FROM t;`);
+    const { router } = build({
+      schema: async () => [{ name: "t" }, { name: "v" }],
+      query: async (sql: string, params?: unknown[]) => {
+        const p = (params ?? []).map((x) => (typeof x === "number" || typeof x === "string" ? x : String(x)));
+        const stmt = sqlite.prepare(sql);
+        stmt.setReadBigInts(true); // n holds integers beyond 2^53
+        return stmt.all(...p).map((row) =>
+          Object.fromEntries(Object.entries(row).map(([k, v]) => [k, typeof v === "bigint" ? (Number.isSafeInteger(Number(v)) ? Number(v) : String(v)) : v])),
+        );
+      },
+    });
+    const ids = async (table: string, q: string) => {
+      const res = await router(req("GET", `/app/data/app/${table}`, { query: `${q}&order=id:asc` }));
+      assert.equal(res.status, 200, res.body);
+      const rows: Array<{ id: number }> = JSON.parse(res.body ?? "{}").rows;
+      const count = JSON.parse((await router(req("GET", `/app/data/app/${table}`, { query: `count=1&${q}` }))).body ?? "{}").count;
+      assert.equal(count, rows.length, `?count=1 agrees for ${q}`);
+      return rows.map((r) => r.id);
+    };
+    assert.deepEqual(await ids("v", "where=flag:1"), [1, 3]);
+    assert.deepEqual(await ids("v", "where=flag:0"), [2, 4, 5]);
+    assert.deepEqual(await ids("v", "where=flag:in:1"), [1, 3]);
+    assert.deepEqual(await ids("v", "where=flag:in:0,1"), [1, 2, 3, 4, 5]);
+    assert.deepEqual(await ids("t", "where=n:69"), [1, 3]);
+    assert.deepEqual(await ids("t", "where=code:007"), [1], "leading-zero TEXT matches exactly");
+    assert.deepEqual(await ids("t", "where=code:7"), [2], "'7' does not match '007'");
+    assert.deepEqual(await ids("t", "where=code:x"), [3]);
+    // Decimal text keeps exact TEXT semantics: the numeric alternative only applies to INTEGER/REAL values.
+    assert.deepEqual(await ids("t", "where=code:7.50"), [4], "'7.50' does not match '7.5'");
+    assert.deepEqual(await ids("t", "where=code:in:7.50,x"), [3, 4]);
+    // Integers beyond 2^53 must not round onto a neighbour.
+    assert.deepEqual(await ids("t", "where=n:9007199254740993"), [5], "no rounded match");
+    assert.deepEqual(await ids("t", "where=n:in:9007199254740993,70"), [2, 5]);
+  } finally {
+    sqlite.close();
+  }
+});

@@ -458,14 +458,10 @@ export function createPagesRoutes(opts: PagesOptions, deps: PagesDeps): Route[] 
         const field = raw.slice(0, colon);
         const rest = raw.slice(colon + 1);
         if (!columns.has(field)) return json({ error: `unknown column "${field}"` }, 400);
-        if (rest.startsWith("in:")) {
-          const values = rest.slice(3).split(",");
-          clauses.push(`${quoteIdent(field)} IN (${values.map(() => "?").join(", ")})`);
-          for (const v of values) params.push(v);
-        } else {
-          clauses.push(`${quoteIdent(field)} = ?`);
-          params.push(rest);
-        }
+        const values = rest.startsWith("in:") ? rest.slice(3).split(",") : [rest];
+        const pred = whereEqualsPredicate(quoteIdent(field), values);
+        clauses.push(pred.sql);
+        params.push(...pred.params);
       }
       let orderSql = "";
       const orderRaw = req.query.get("order");
@@ -1224,3 +1220,38 @@ const RUNTIME_JS_HASH = fnv1aHex(RENDERER_JS);
 // renderer CSS, so such a test passes even if the app script were moved before the runtime).
 export const RUNTIME_JS_PATH = `/app/runtime.${RUNTIME_JS_HASH}.js`;
 const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
+
+/** A canonical number literal: no leading zeros/plus, so "007" stays text-only. */
+const CANONICAL_NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?$/;
+
+/**
+ * Affinity-independent equality / set membership for `?where=` (#688). Values arrive
+ * as text; SQLite only coerces a text parameter to a number for columns with
+ * INTEGER/NUMERIC affinity, so a view's computed column (`CASE … THEN 1 ELSE 0`)
+ * never equals `'1'`. Each value is therefore matched as text AND — when it is a
+ * canonical number literal — as a bound number. Non-canonical digit strings
+ * (`"007"`) are matched as text only, so leading-zero TEXT values keep exact
+ * semantics; the numeric branch is restricted to values stored as INTEGER/REAL and
+ * to exactly-representable numbers (no unsafe integers). Shared by the rows and `?count=1` paths.
+ */
+export function whereEqualsPredicate(
+  column: string,
+  values: readonly string[],
+): { sql: string; params: unknown[] } {
+  // Only exactly-representable numbers: an integer literal beyond 2^53 would round
+  // onto a neighbour (9007199254740993 -> ...992), so it stays text-only.
+  const numbers = values
+    .filter((v) => CANONICAL_NUMBER.test(v))
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && (!Number.isInteger(n) || Number.isSafeInteger(n)));
+  const marks = (n: number) => Array.from({ length: n }, () => "?").join(", ");
+  const textSql = values.length === 1 ? `${column} = ?` : `${column} IN (${marks(values.length)})`;
+  if (numbers.length === 0) return { sql: textSql, params: [...values] };
+  const numSql = numbers.length === 1 ? `${column} = ?` : `${column} IN (${marks(numbers.length)})`;
+  // The numeric alternative applies only to values *stored* as numbers; otherwise a
+  // TEXT-affinity column coerces the bound number back to text ('7.50' -> 7.5 -> '7.5').
+  return {
+    sql: `(${textSql} OR (typeof(${column}) IN ('integer', 'real') AND ${numSql}))`,
+    params: [...values, ...numbers],
+  };
+}

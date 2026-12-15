@@ -13,6 +13,7 @@ import {
   type NanoSdkJobWorkerConfig,
 } from "./nanosdk.ts";
 import { BpmnError } from "../core/host.ts";
+import { RETRY_LATER_UNTIL_VARIABLE, RetryLaterError } from "../core/retry-later.ts";
 import {
   assertDeployedWaitStateType,
   DEPLOYED_WAIT_STATE_TYPES,
@@ -1874,4 +1875,124 @@ test("agent search filters: a generated string filter is forwarded verbatim, so 
   seen.length = 0;
   await engine.searchAgentInstancesPage({ filter: { processInstanceKey: " 42 ", elementId: "  " } });
   assert.deepEqual(seen, [{ processInstanceKey: "42" }]);
+});
+
+// Retry-later (issue #696): fail with back-off, keeping the job's current retries.
+type RetryLaterFailBody = { errorMessage: string; retries?: number; retryBackOff?: number };
+function retryLaterJob(
+  variables: Record<string, unknown>,
+  sink: { body?: RetryLaterFailBody },
+  elementInstanceKey: string | null = "77",
+): NanoSdkActivatedJob {
+  return {
+    jobKey: "j1",
+    retries: 3,
+    ...(elementInstanceKey === null ? {} : { elementInstanceKey }),
+    variables,
+    async complete() {
+      throw new Error("should not complete");
+    },
+    async fail(body: RetryLaterFailBody) {
+      sink.body = body;
+      return "failed";
+    },
+  };
+}
+
+test("registerWorker fails a RetryLaterError with retryBackOff, keeps retries, stamps the deadline", async () => {
+  const stamped: unknown[] = [];
+  const client = fakeSdkClient({
+    async createElementInstanceVariables(input) {
+      stamped.push(input);
+      return {};
+    },
+  });
+  const engine = new SdkEngineClient(client, undefined, { retryBackOff: true });
+  await engine.registerWorker("svc", () => {
+    throw new RetryLaterError("rate limited", { backoffMs: 30_000 });
+  }, { fetchVariables: ["a"] });
+  const rec = client.workers[0];
+  assert.deepEqual(rec.cfg.fetchVariables, ["a", RETRY_LATER_UNTIL_VARIABLE]);
+  const sink: { body?: RetryLaterFailBody } = {};
+  await rec.dispatch(retryLaterJob({}, sink));
+  assert.deepEqual(sink.body, { errorMessage: "rate limited", retries: 3, retryBackOff: 30_000 });
+  assert.equal(stamped.length, 1, "the bounded-total deadline is stamped once");
+});
+
+test("registerWorker fails a RetryLaterError normally once the bounded total has passed", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client, undefined, { retryBackOff: true });
+  await engine.registerWorker("svc", () => {
+    throw new RetryLaterError("still down", { backoffMs: 30_000 });
+  });
+  const sink: { body?: RetryLaterFailBody } = {};
+  await client.workers[0].dispatch(retryLaterJob({ [RETRY_LATER_UNTIL_VARIABLE]: Date.now() - 1 }, sink));
+  assert.deepEqual(sink.body, { errorMessage: "still down" }, "a plain retry-consuming failure");
+});
+
+test("registerWorker fails a RetryLaterError normally when the deadline cannot be stamped (no elementInstanceKey)", async () => {
+  const stamped: unknown[] = [];
+  const client = fakeSdkClient({
+    async createElementInstanceVariables(input) {
+      stamped.push(input);
+      return {};
+    },
+  });
+  const engine = new SdkEngineClient(client, undefined, { retryBackOff: true });
+  await engine.registerWorker("svc", () => {
+    throw new RetryLaterError("rate limited", { backoffMs: 30_000 });
+  });
+  const sink: { body?: RetryLaterFailBody } = {};
+  await client.workers[0].dispatch(retryLaterJob({}, sink, null));
+  assert.deepEqual(sink.body, { errorMessage: "rate limited" }, "a plain retry-consuming failure");
+  assert.equal(stamped.length, 0);
+});
+
+test("registerWorker fails a RetryLaterError normally when the transport may drop retryBackOff (default)", async () => {
+  const client = fakeSdkClient({ async createElementInstanceVariables() { return {}; } });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", () => {
+    throw new RetryLaterError("rate limited", { backoffMs: 30_000 });
+  });
+  const sink: { body?: RetryLaterFailBody } = {};
+  await client.workers[0].dispatch(retryLaterJob({}, sink));
+  assert.deepEqual(sink.body, { errorMessage: "rate limited" }, "no hot loop: a plain retry-consuming failure");
+});
+
+test("createNanoSdkEngineClient enables retry-later back-off only on the REST transport (or explicit opt-in)", async () => {
+  for (const [transport, retryBackOff, expectBackOff] of [
+    ["rest", undefined, true], ["auto", undefined, false], ["falcon", undefined, false], [undefined, undefined, false], ["auto", true, true],
+  ] as const) {
+    const client = fakeSdkClient({ async createElementInstanceVariables() { return {}; } });
+    const engine = await createNanoSdkEngineClient({
+      restAddress: "http://x", client, ...(transport ? { transport } : {}), ...(retryBackOff === undefined ? {} : { retryBackOff }),
+    });
+    await engine.registerWorker("svc", () => {
+      throw new RetryLaterError("rl", { backoffMs: 30_000 });
+    });
+    const sink: { body?: RetryLaterFailBody } = {};
+    await client.workers[0].dispatch(retryLaterJob({}, sink));
+    assert.equal(sink.body?.retryBackOff, expectBackOff ? 30_000 : undefined, `transport=${transport}`);
+  }
+});
+
+test("registerWorker keeps an empty fetchVariables list empty (= all variables)", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", () => ({}), { fetchVariables: [] });
+  assert.deepEqual(client.workers[0].cfg.fetchVariables, []);
+});
+
+test("registerWorker hides the internal retry-later variable from handler variables", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client);
+  const seen: Record<string, unknown>[] = [];
+  await engine.registerWorker("svc", (job) => {
+    seen.push(job.variables);
+    return {};
+  }, { fetchVariables: ["keep"] });
+  const job = retryLaterJob({ keep: 1, [RETRY_LATER_UNTIL_VARIABLE]: Date.now() + 1000 }, {});
+  job.complete = async () => "ok";
+  await client.workers[0].dispatch(job);
+  assert.deepEqual(seen, [{ keep: 1 }]);
 });

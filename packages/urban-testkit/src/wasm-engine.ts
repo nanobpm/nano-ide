@@ -48,6 +48,10 @@ import {
   type ElementInstanceWaitStateFilter,
   type EngineJob,
   isBpmnError,
+  isRetryLaterError,
+  planRetryLater,
+  RETRY_LATER_UNTIL_VARIABLE,
+  retryLaterHandlerVariables,
   type IncidentFilter,
   type IncidentSummary,
   type JobFilter,
@@ -1575,9 +1579,10 @@ export class WasmEngineClient implements EngineClient {
       elementId: typeof raw.elementId === "string" ? raw.elementId : undefined,
       // Honour fetchVariables: surface only the requested subset (intersected
       // with what is present), matching the live SDK adapter's server-side fetch.
-      variables: worker.fetchVariables === undefined
-        ? allVariables
-        : pick(allVariables, worker.fetchVariables),
+      variables: retryLaterHandlerVariables(
+        worker.fetchVariables === undefined ? allVariables : pick(allVariables, worker.fetchVariables),
+        worker.fetchVariables,
+      ),
     };
     // Resolve any registered mock for this type against the constructed `EngineJob` (whose
     // `variables` already reflect any `fetchVariables` filtering applied above) BEFORE notifying the
@@ -1667,6 +1672,36 @@ export class WasmEngineClient implements EngineClient {
       return;
     }
     const retries = typeof raw.retries === "number" ? raw.retries : 1;
+    // Retry-later (issue #696): the same shared decision the live adapter applies — back off on the
+    // virtual clock without spending a retry, until the bounded total elapses.
+    if (isRetryLaterError(err)) {
+      const vars = isRecord(raw.variables) ? raw.variables : {};
+      const elementInstanceKey = presentKey(raw.elementInstanceKey);
+      const plan = planRetryLater(
+        err,
+        this.#engine.now,
+        retries,
+        vars[RETRY_LATER_UNTIL_VARIABLE],
+        elementInstanceKey !== undefined && elementInstanceKey !== "",
+      );
+      if (plan.kind === "backoff") {
+        if (plan.stampUntil !== undefined && elementInstanceKey) {
+          this.#engine.setVariables(
+            elementInstanceKey,
+            JSON.stringify({ [RETRY_LATER_UNTIL_VARIABLE]: plan.stampUntil }),
+            true,
+          );
+        }
+        this.#engine.failJob(
+          jobKey,
+          plan.retries,
+          err instanceof Error ? err.message : String(err.message ?? "retry later"),
+          null,
+          plan.backoffMs,
+        );
+        return;
+      }
+    }
     this.#engine.failJob(
       jobKey,
       Math.max(0, retries - 1),

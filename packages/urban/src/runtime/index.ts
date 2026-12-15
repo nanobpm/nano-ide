@@ -168,6 +168,18 @@ export type { Logger, LogLevel, LogFields, LogSink } from "./core/logger.ts";
 // BPMN error contract: a handler throws `BpmnError(code)` to raise a modelled
 // error routed to an error boundary (ADR 0050), instead of a retryable failure.
 export { BpmnError, isBpmnError } from "./core/host.ts";
+// Retry-later contract (issue #696): a handler throws `RetryLaterError` (or any error carrying
+// `retryAt: Date` / `backoffMs`) to fail the job with back-off without spending a retry.
+export {
+  RetryLaterError,
+  isRetryLaterError,
+  planRetryLater,
+  retryLaterHandlerVariables,
+  RETRY_LATER_UNTIL_VARIABLE,
+  RETRY_LATER_MAX_BACKOFF_MS,
+  RETRY_LATER_DEFAULT_MAX_TOTAL_MS,
+} from "./core/retry-later.ts";
+export type { RetryLaterOptions, RetryLaterLike, RetryLaterPlan } from "./core/retry-later.ts";
 // The runtime source of truth for the `EngineClient` method surface (issue #341): a test
 // double / adapter iterates it to prove at runtime that it implements the full interface,
 // catching the "fake lags the SDK" seam-lag class categorically.

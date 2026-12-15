@@ -69,6 +69,8 @@ import {
 import type { EngineSdkClient } from "./sdk.ts";
 import { isRecord } from "../core/guards.ts";
 import { applyAmbientLineage } from "../core/lineage.ts";
+import { isRetryLaterError, planRetryLater, RETRY_LATER_UNTIL_VARIABLE, retryLaterHandlerVariables } from "../core/retry-later.ts";
+import type { RetryLaterLike } from "../core/retry-later.ts";
 
 /** Coerce an engine response's process-instance key to a non-empty string, or
  * throw — a missing key means a malformed/partial response, not a real instance. */
@@ -795,7 +797,11 @@ export interface NanoSdkActivatedJob {
   elementId?: string;
   variables?: Record<string, unknown>;
   complete(variables?: Record<string, unknown>): Promise<unknown>;
-  fail(body: { errorMessage: string; retries?: number }): Promise<unknown>;
+  /** Remaining retries (Zeebe `ActivatedJob.retries`); read by retry-later to keep the budget. */
+  retries?: number;
+  /** The job's element instance (scope of the retry-later deadline variable). */
+  elementInstanceKey?: string | number;
+  fail(body: { errorMessage: string; retries?: number; retryBackOff?: number }): Promise<unknown>;
   /** Raise a BPMN error (Zeebe `ThrowError`) routed to an error boundary/event.
    *  Present on the nano-sdk enriched job at runtime; typed here so the adapter
    *  can honour a handler's {@link BpmnError} (ADR 0050). */
@@ -952,14 +958,25 @@ type Log = (level: "debug" | "info" | "warn" | "error", msg: string, fields?: Re
  * are the SDK's own job worker, which handles activation, completion, failure, and
  * long-poll/backoff reconnect behind the same transport.
  */
+export interface SdkEngineClientOptions {
+  /** The transport forwards FailJob `retryBackOff` (default `false`). Retry-later preserves the
+   *  retry budget only when this holds: on a transport that drops the back-off (nano-sdk Falcon)
+   *  a preserved-retries failure would re-activate the job immediately in a hot loop, so
+   *  retry-later fails closed to a normal, retry-consuming failure instead. */
+  retryBackOff?: boolean;
+}
+
 export class SdkEngineClient implements EngineClient {
   private readonly workers = new Set<NanoSdkJobWorker>();
   private readonly client: NanoSdkClient;
   private readonly log: Log;
+  /** Whether the transport forwards FailJob `retryBackOff` (see {@link SdkEngineClientOptions}). */
+  private readonly retryBackOff: boolean;
 
-  constructor(client: NanoSdkClient, log: Log = () => {}) {
+  constructor(client: NanoSdkClient, log: Log = () => {}, options: SdkEngineClientOptions = {}) {
     this.client = client;
     this.log = log;
+    this.retryBackOff = options.retryBackOff === true;
   }
 
   /**
@@ -1487,7 +1504,11 @@ export class SdkEngineClient implements EngineClient {
       // The job lock timeout (issue #596): pass it through only when declared, so an
       // undeclared worker keeps the SDK's default lock rather than an explicit value.
       ...(options?.timeoutMs !== undefined ? { jobTimeoutMs: options.timeoutMs } : {}),
-      fetchVariables: options?.fetchVariables,
+      // Retry-later's bounded-total deadline lives in a job-local variable; fetch it too.
+      // An empty list means "all variables" — keep it empty (appending would narrow it).
+      fetchVariables: options?.fetchVariables === undefined || options.fetchVariables.length === 0
+        ? options?.fetchVariables
+        : [...options.fetchVariables, RETRY_LATER_UNTIL_VARIABLE],
       jobHandler: async (job) => {
         const rawKey = job.jobKey;
         if (rawKey == null || rawKey === "") {
@@ -1500,7 +1521,7 @@ export class SdkEngineClient implements EngineClient {
           processInstanceKey:
             job.processInstanceKey != null ? String(job.processInstanceKey) : undefined,
           elementId: job.elementId,
-          variables: job.variables ?? {},
+          variables: retryLaterHandlerVariables(job.variables ?? {}, options?.fetchVariables),
         };
         let out: Record<string, unknown> | void;
         try {
@@ -1532,6 +1553,10 @@ export class SdkEngineClient implements EngineClient {
             }
           }
           const message = err instanceof Error ? err.message : String(err);
+          if (isRetryLaterError(err)) {
+            const retried = await this.failRetryLater(job, jobType, err, message);
+            if (retried) return undefined;
+          }
           this.log("error", `handler ${jobType} threw`, {
             err: message,
             jobKey: engineJob.jobKey,
@@ -1592,6 +1617,52 @@ export class SdkEngineClient implements EngineClient {
     };
   }
 
+  /** Fail a job for a retry-later throw (issue #696): back-off without spending a retry, via the
+   *  shared {@link planRetryLater} decision. Returns `false` when the job must instead fail normally
+   *  (bounded total elapsed, retries unknown, deadline unstampable, or the back-off report itself failed). */
+  private async failRetryLater(
+    job: NanoSdkActivatedJob,
+    jobType: string,
+    err: RetryLaterLike,
+    message: string,
+  ): Promise<boolean> {
+    const plan = planRetryLater(
+      err,
+      Date.now(),
+      job.retries,
+      job.variables?.[RETRY_LATER_UNTIL_VARIABLE],
+      job.elementInstanceKey != null,
+    );
+    if (plan.kind === "fail") return false;
+    if (!this.retryBackOff) {
+      this.log("warn", `handler ${jobType} asked to retry later, but the transport may drop retryBackOff; failing normally`, {
+        err: message,
+      });
+      return false;
+    }
+    try {
+      if (plan.stampUntil !== undefined && job.elementInstanceKey != null) {
+        await this.client.createElementInstanceVariables({
+          elementInstanceKey: requireEngineKey(String(job.elementInstanceKey), "elementInstanceKey"),
+          variables: { [RETRY_LATER_UNTIL_VARIABLE]: plan.stampUntil },
+          local: true,
+        });
+      }
+      this.log("warn", `handler ${jobType} asked to retry later`, {
+        err: message,
+        backoffMs: plan.backoffMs,
+        retries: plan.retries,
+      });
+      await job.fail({ errorMessage: message.slice(0, 500), retries: plan.retries, retryBackOff: plan.backoffMs });
+      return true;
+    } catch (reportErr) {
+      this.log("warn", `handler ${jobType}: retry-later report failed, failing the job`, {
+        err: reportErr instanceof Error ? reportErr.message : String(reportErr),
+      });
+      return false;
+    }
+  }
+
   /** Stop one worker, tolerating a Falcon worker whose transport never bound
    *  (detection still pending) — its `stop` throws, which must not fail teardown. */
   private async stopWorker(worker: NanoSdkJobWorker): Promise<void> {
@@ -1629,6 +1700,9 @@ export interface NanoSdkEngineOptions {
   log?: Log;
   /** Test seam: inject a ready-made SDK client (or a compatible fake). */
   client?: NanoSdkClient;
+  /** Override whether the transport forwards FailJob `retryBackOff`. Default: only `transport: "rest"`
+   *  (nano-sdk's Falcon transport, selected by `auto` on Nano, currently drops it). */
+  retryBackOff?: boolean;
   /** Test seam: provide the SDK client factory instead of importing @nanobpm/nano-sdk. */
   createClient?: (opts: { restAddress: string; token?: string; transport?: string }) => NanoSdkClient;
 }
@@ -1680,5 +1754,5 @@ export async function createNanoSdkEngineClient(
       },
     });
   }
-  return new SdkEngineClient(client, log);
+  return new SdkEngineClient(client, log, { retryBackOff: opts.retryBackOff ?? opts.transport === "rest" });
 }

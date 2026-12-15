@@ -69,7 +69,7 @@ import {
 import type { EngineSdkClient } from "./sdk.ts";
 import { isRecord } from "../core/guards.ts";
 import { applyAmbientLineage } from "../core/lineage.ts";
-import { isRetryLaterError, planRetryLater, RETRY_LATER_UNTIL_VARIABLE } from "../core/retry-later.ts";
+import { isRetryLaterError, planRetryLater, RETRY_LATER_UNTIL_VARIABLE, retryLaterHandlerVariables } from "../core/retry-later.ts";
 import type { RetryLaterLike } from "../core/retry-later.ts";
 
 /** Coerce an engine response's process-instance key to a non-empty string, or
@@ -958,14 +958,25 @@ type Log = (level: "debug" | "info" | "warn" | "error", msg: string, fields?: Re
  * are the SDK's own job worker, which handles activation, completion, failure, and
  * long-poll/backoff reconnect behind the same transport.
  */
+export interface SdkEngineClientOptions {
+  /** The transport forwards FailJob `retryBackOff` (default `false`). Retry-later preserves the
+   *  retry budget only when this holds: on a transport that drops the back-off (nano-sdk Falcon)
+   *  a preserved-retries failure would re-activate the job immediately in a hot loop, so
+   *  retry-later fails closed to a normal, retry-consuming failure instead. */
+  retryBackOff?: boolean;
+}
+
 export class SdkEngineClient implements EngineClient {
   private readonly workers = new Set<NanoSdkJobWorker>();
   private readonly client: NanoSdkClient;
   private readonly log: Log;
+  /** Whether the transport forwards FailJob `retryBackOff` (see {@link SdkEngineClientOptions}). */
+  private readonly retryBackOff: boolean;
 
-  constructor(client: NanoSdkClient, log: Log = () => {}) {
+  constructor(client: NanoSdkClient, log: Log = () => {}, options: SdkEngineClientOptions = {}) {
     this.client = client;
     this.log = log;
+    this.retryBackOff = options.retryBackOff === true;
   }
 
   /**
@@ -1494,8 +1505,9 @@ export class SdkEngineClient implements EngineClient {
       // undeclared worker keeps the SDK's default lock rather than an explicit value.
       ...(options?.timeoutMs !== undefined ? { jobTimeoutMs: options.timeoutMs } : {}),
       // Retry-later's bounded-total deadline lives in a job-local variable; fetch it too.
-      fetchVariables: options?.fetchVariables === undefined
-        ? undefined
+      // An empty list means "all variables" — keep it empty (appending would narrow it).
+      fetchVariables: options?.fetchVariables === undefined || options.fetchVariables.length === 0
+        ? options?.fetchVariables
         : [...options.fetchVariables, RETRY_LATER_UNTIL_VARIABLE],
       jobHandler: async (job) => {
         const rawKey = job.jobKey;
@@ -1509,7 +1521,7 @@ export class SdkEngineClient implements EngineClient {
           processInstanceKey:
             job.processInstanceKey != null ? String(job.processInstanceKey) : undefined,
           elementId: job.elementId,
-          variables: job.variables ?? {},
+          variables: retryLaterHandlerVariables(job.variables ?? {}, options?.fetchVariables),
         };
         let out: Record<string, unknown> | void;
         try {
@@ -1622,6 +1634,12 @@ export class SdkEngineClient implements EngineClient {
       job.elementInstanceKey != null,
     );
     if (plan.kind === "fail") return false;
+    if (!this.retryBackOff) {
+      this.log("warn", `handler ${jobType} asked to retry later, but the transport may drop retryBackOff; failing normally`, {
+        err: message,
+      });
+      return false;
+    }
     try {
       if (plan.stampUntil !== undefined && job.elementInstanceKey != null) {
         await this.client.createElementInstanceVariables({
@@ -1682,6 +1700,9 @@ export interface NanoSdkEngineOptions {
   log?: Log;
   /** Test seam: inject a ready-made SDK client (or a compatible fake). */
   client?: NanoSdkClient;
+  /** Override whether the transport forwards FailJob `retryBackOff`. Default: only `transport: "rest"`
+   *  (nano-sdk's Falcon transport, selected by `auto` on Nano, currently drops it). */
+  retryBackOff?: boolean;
   /** Test seam: provide the SDK client factory instead of importing @nanobpm/nano-sdk. */
   createClient?: (opts: { restAddress: string; token?: string; transport?: string }) => NanoSdkClient;
 }
@@ -1733,5 +1754,5 @@ export async function createNanoSdkEngineClient(
       },
     });
   }
-  return new SdkEngineClient(client, log);
+  return new SdkEngineClient(client, log, { retryBackOff: opts.retryBackOff ?? opts.transport === "rest" });
 }

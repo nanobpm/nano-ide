@@ -174,6 +174,7 @@ export {
   RetryLaterError,
   isRetryLaterError,
   planRetryLater,
+  retryLaterHandlerVariables,
   RETRY_LATER_UNTIL_VARIABLE,
   RETRY_LATER_MAX_BACKOFF_MS,
   RETRY_LATER_DEFAULT_MAX_TOTAL_MS,

@@ -185,6 +185,12 @@ normally (spending retries), so a permanently down dependency still ends in an i
 urban-testkit WASM engine honours the back-off on its virtual clock (`engine.advanceTime`), so
 "fails during the window → succeeds after reset, no incident" is deterministic to test.
 
+> **Transport caveat:** nano-sdk's Falcon transport (selected by the default `CAMUNDA_TRANSPORT=auto`
+> on a Nano server) currently drops `retryBackOff`. Preserving retries there would re-activate the job
+> immediately in a hot loop, so on any transport other than `rest` a retry-later **fails closed** to a
+> normal, retry-consuming failure. Set `CAMUNDA_TRANSPORT=rest` to get back-off without spending
+> retries (or pass `retryBackOff: true` to `createNanoSdkEngineClient` once your transport forwards it).
+
 ### Structured logging
 
 Every worker handler and API route delegate receives an `AppApi` whose `log` is a

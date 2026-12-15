@@ -57,6 +57,19 @@ export class RetryLaterError extends Error {
   }
 }
 
+/** The handler's view of a job's variables: the internal {@link RETRY_LATER_UNTIL_VARIABLE} deadline
+ *  is hidden unless the worker explicitly requested it (adapters fetch it for retry planning only). */
+export function retryLaterHandlerVariables(
+  variables: Record<string, unknown>,
+  requested: readonly string[] | undefined,
+): Record<string, unknown> {
+  if (!(RETRY_LATER_UNTIL_VARIABLE in variables) || requested?.includes(RETRY_LATER_UNTIL_VARIABLE)) {
+    return variables;
+  }
+  const { [RETRY_LATER_UNTIL_VARIABLE]: _internal, ...rest } = variables;
+  return rest;
+}
+
 /** The structural retry-later shape. */
 export interface RetryLaterLike extends RetryLaterOptions {
   message?: string;
@@ -113,9 +126,9 @@ export function planRetryLater(
   const stamped = finiteNumber(until);
   if (stamped !== undefined && now >= stamped) return { kind: "fail" };
   if (stamped === undefined && !canStamp) return { kind: "fail" };
-  const raw = err.retryAt instanceof Date
-    ? err.retryAt.getTime() - now
-    : finiteNumber(err.backoffMs) ?? 0;
+  // An invalid `retryAt` (e.g. `new Date(NaN)`) is ignored, falling back to `backoffMs`.
+  const at = err.retryAt instanceof Date ? finiteNumber(err.retryAt.getTime()) : undefined;
+  const raw = at !== undefined ? at - now : finiteNumber(err.backoffMs) ?? 0;
   const backoffMs = Math.min(RETRY_LATER_MAX_BACKOFF_MS, Math.max(RETRY_LATER_MIN_BACKOFF_MS, Math.round(raw)));
   const nextRetries = err.consumeRetry === true ? Math.max(0, current - 1) : current;
   if (nextRetries === 0) return { kind: "fail" };

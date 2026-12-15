@@ -51,6 +51,7 @@ import {
   isRetryLaterError,
   planRetryLater,
   RETRY_LATER_UNTIL_VARIABLE,
+  retryLaterHandlerVariables,
   type IncidentFilter,
   type IncidentSummary,
   type JobFilter,
@@ -1578,9 +1579,10 @@ export class WasmEngineClient implements EngineClient {
       elementId: typeof raw.elementId === "string" ? raw.elementId : undefined,
       // Honour fetchVariables: surface only the requested subset (intersected
       // with what is present), matching the live SDK adapter's server-side fetch.
-      variables: worker.fetchVariables === undefined
-        ? allVariables
-        : pick(allVariables, worker.fetchVariables),
+      variables: retryLaterHandlerVariables(
+        worker.fetchVariables === undefined ? allVariables : pick(allVariables, worker.fetchVariables),
+        worker.fetchVariables,
+      ),
     };
     // Resolve any registered mock for this type against the constructed `EngineJob` (whose
     // `variables` already reflect any `fetchVariables` filtering applied above) BEFORE notifying the

@@ -71,3 +71,8 @@ test("planRetryLater: fails closed when the deadline is unstamped and cannot be 
     retries: 3,
   });
 });
+
+test("planRetryLater falls back to backoffMs when retryAt is an invalid Date", () => {
+  const plan = planRetryLater({ retryAt: new Date(NaN), backoffMs: 30_000 }, 1_000, 3, 99_999, true);
+  assert.deepEqual(plan, { kind: "backoff", backoffMs: 30_000, retries: 3 });
+});

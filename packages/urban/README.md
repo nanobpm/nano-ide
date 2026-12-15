@@ -157,6 +157,34 @@ The runtime has a single engine client, `SdkEngineClient`, backed by one
 selects the wire transport via `CAMUNDA_TRANSPORT`: `auto` (default) upgrades to
 Falcon on a Nano server and falls back to REST elsewhere.
 
+### Failing a job: throw, retry later, or model a timer
+
+A worker handler has three ways to not complete a job — pick by the failure's nature:
+
+| Situation | Do this | Effect |
+|---|---|---|
+| A bug or permanent error | `throw new Error(...)` | Fails the job; the engine re-activates it immediately and spends a retry each time (incident when the budget runs out). |
+| A modelled business outcome | `throw new BpmnError(code)` | Routed to an error boundary/event; no retry. |
+| An external dependency with a **known recovery time** (rate-limit window, maintenance) | `throw new RetryLaterError(msg, { retryAt })` | `FailJob` with `retryBackOff = retryAt − now` (capped at 2h) and the **current** retries — no retry is spent. |
+| The process must race the wait against an escalation / SLA | Model a BPMN timer | The wait is visible and interruptible in the model. |
+
+```ts
+import { RetryLaterError } from "@nanobpm/urban/runtime";
+
+throw new RetryLaterError("GitHub GraphQL quota exhausted", {
+  retryAt: new Date(resetEpochSeconds * 1000), // or: backoffMs: 60_000
+  // consumeRetry: true,       // spend a retry anyway (default false)
+  // maxTotalMs: 6 * 3600_000, // bounded total (default 24h)
+});
+```
+
+The check is structural: any thrown error carrying `retryAt: Date` (or a finite `backoffMs`) qualifies,
+so an app's own error class needs no Urban import. The total is bounded: the first retry-later stamps a
+deadline in the job-local variable `urbanRetryLaterUntil`; once it passes, a retry-later fails the job
+normally (spending retries), so a permanently down dependency still ends in an incident. The
+urban-testkit WASM engine honours the back-off on its virtual clock (`engine.advanceTime`), so
+"fails during the window → succeeds after reset, no incident" is deterministic to test.
+
 ### Structured logging
 
 Every worker handler and API route delegate receives an `AppApi` whose `log` is a

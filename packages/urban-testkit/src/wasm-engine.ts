@@ -48,6 +48,9 @@ import {
   type ElementInstanceWaitStateFilter,
   type EngineJob,
   isBpmnError,
+  isRetryLaterError,
+  planRetryLater,
+  RETRY_LATER_UNTIL_VARIABLE,
   type IncidentFilter,
   type IncidentSummary,
   type JobFilter,
@@ -1667,6 +1670,30 @@ export class WasmEngineClient implements EngineClient {
       return;
     }
     const retries = typeof raw.retries === "number" ? raw.retries : 1;
+    // Retry-later (issue #696): the same shared decision the live adapter applies — back off on the
+    // virtual clock without spending a retry, until the bounded total elapses.
+    if (isRetryLaterError(err)) {
+      const vars = isRecord(raw.variables) ? raw.variables : {};
+      const plan = planRetryLater(err, this.#engine.now, retries, vars[RETRY_LATER_UNTIL_VARIABLE]);
+      const elementInstanceKey = presentKey(raw.elementInstanceKey);
+      if (plan.kind === "backoff") {
+        if (plan.stampUntil !== undefined && elementInstanceKey) {
+          this.#engine.setVariables(
+            elementInstanceKey,
+            JSON.stringify({ [RETRY_LATER_UNTIL_VARIABLE]: plan.stampUntil }),
+            true,
+          );
+        }
+        this.#engine.failJob(
+          jobKey,
+          plan.retries,
+          err instanceof Error ? err.message : String(err.message ?? "retry later"),
+          null,
+          plan.backoffMs,
+        );
+        return;
+      }
+    }
     this.#engine.failJob(
       jobKey,
       Math.max(0, retries - 1),

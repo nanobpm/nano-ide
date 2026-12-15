@@ -69,6 +69,8 @@ import {
 import type { EngineSdkClient } from "./sdk.ts";
 import { isRecord } from "../core/guards.ts";
 import { applyAmbientLineage } from "../core/lineage.ts";
+import { isRetryLaterError, planRetryLater, RETRY_LATER_UNTIL_VARIABLE } from "../core/retry-later.ts";
+import type { RetryLaterLike } from "../core/retry-later.ts";
 
 /** Coerce an engine response's process-instance key to a non-empty string, or
  * throw — a missing key means a malformed/partial response, not a real instance. */
@@ -795,7 +797,11 @@ export interface NanoSdkActivatedJob {
   elementId?: string;
   variables?: Record<string, unknown>;
   complete(variables?: Record<string, unknown>): Promise<unknown>;
-  fail(body: { errorMessage: string; retries?: number }): Promise<unknown>;
+  /** Remaining retries (Zeebe `ActivatedJob.retries`); read by retry-later to keep the budget. */
+  retries?: number;
+  /** The job's element instance (scope of the retry-later deadline variable). */
+  elementInstanceKey?: string | number;
+  fail(body: { errorMessage: string; retries?: number; retryBackOff?: number }): Promise<unknown>;
   /** Raise a BPMN error (Zeebe `ThrowError`) routed to an error boundary/event.
    *  Present on the nano-sdk enriched job at runtime; typed here so the adapter
    *  can honour a handler's {@link BpmnError} (ADR 0050). */
@@ -1487,7 +1493,10 @@ export class SdkEngineClient implements EngineClient {
       // The job lock timeout (issue #596): pass it through only when declared, so an
       // undeclared worker keeps the SDK's default lock rather than an explicit value.
       ...(options?.timeoutMs !== undefined ? { jobTimeoutMs: options.timeoutMs } : {}),
-      fetchVariables: options?.fetchVariables,
+      // Retry-later's bounded-total deadline lives in a job-local variable; fetch it too.
+      fetchVariables: options?.fetchVariables === undefined
+        ? undefined
+        : [...options.fetchVariables, RETRY_LATER_UNTIL_VARIABLE],
       jobHandler: async (job) => {
         const rawKey = job.jobKey;
         if (rawKey == null || rawKey === "") {
@@ -1532,6 +1541,10 @@ export class SdkEngineClient implements EngineClient {
             }
           }
           const message = err instanceof Error ? err.message : String(err);
+          if (isRetryLaterError(err)) {
+            const retried = await this.failRetryLater(job, jobType, err, message);
+            if (retried) return undefined;
+          }
           this.log("error", `handler ${jobType} threw`, {
             err: message,
             jobKey: engineJob.jobKey,
@@ -1590,6 +1603,40 @@ export class SdkEngineClient implements EngineClient {
         this.workers.delete(worker);
       },
     };
+  }
+
+  /** Fail a job for a retry-later throw (issue #696): back-off without spending a retry, via the
+   *  shared {@link planRetryLater} decision. Returns `false` when the job must instead fail normally
+   *  (bounded total elapsed, retries unknown, or the back-off report itself failed). */
+  private async failRetryLater(
+    job: NanoSdkActivatedJob,
+    jobType: string,
+    err: RetryLaterLike,
+    message: string,
+  ): Promise<boolean> {
+    const plan = planRetryLater(err, Date.now(), job.retries, job.variables?.[RETRY_LATER_UNTIL_VARIABLE]);
+    if (plan.kind === "fail") return false;
+    try {
+      if (plan.stampUntil !== undefined && job.elementInstanceKey != null) {
+        await this.client.createElementInstanceVariables({
+          elementInstanceKey: requireEngineKey(String(job.elementInstanceKey), "elementInstanceKey"),
+          variables: { [RETRY_LATER_UNTIL_VARIABLE]: plan.stampUntil },
+          local: true,
+        });
+      }
+      this.log("warn", `handler ${jobType} asked to retry later`, {
+        err: message,
+        backoffMs: plan.backoffMs,
+        retries: plan.retries,
+      });
+      await job.fail({ errorMessage: message.slice(0, 500), retries: plan.retries, retryBackOff: plan.backoffMs });
+      return true;
+    } catch (reportErr) {
+      this.log("warn", `handler ${jobType}: retry-later report failed, failing the job`, {
+        err: reportErr instanceof Error ? reportErr.message : String(reportErr),
+      });
+      return false;
+    }
   }
 
   /** Stop one worker, tolerating a Falcon worker whose transport never bound

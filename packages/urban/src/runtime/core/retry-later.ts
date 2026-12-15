@@ -18,6 +18,11 @@
 
 /** Local variable (on the job's element instance) holding the retry-later deadline (epoch ms). */
 export const RETRY_LATER_UNTIL_VARIABLE = "urbanRetryLaterUntil";
+/** Lower bound for a single back-off: a 0 ms back-off without spending a retry would let the
+ *  engine re-activate the job in a hot loop (e.g. a stale `retryAt` already in the past). */
+export const RETRY_LATER_MIN_BACKOFF_MS = 1_000;
+/** Back-off a bare `new RetryLaterError(msg)` (neither `retryAt` nor `backoffMs`) uses. */
+export const RETRY_LATER_DEFAULT_BACKOFF_MS = 60_000;
 /** Upper bound for a single back-off. */
 export const RETRY_LATER_MAX_BACKOFF_MS = 2 * 60 * 60 * 1000;
 /** Default bounded total: how long retry-later may keep re-scheduling one job. */
@@ -26,7 +31,8 @@ export const RETRY_LATER_DEFAULT_MAX_TOTAL_MS = 24 * 60 * 60 * 1000;
 export interface RetryLaterOptions {
   /** When the dependency is expected to recover. Back-off = `retryAt − now`. */
   retryAt?: Date;
-  /** Explicit back-off in ms (used when `retryAt` is absent). */
+  /** Explicit back-off in ms (used when `retryAt` is absent). A {@link RetryLaterError} with
+   *  neither field defaults to {@link RETRY_LATER_DEFAULT_BACKOFF_MS}. */
   backoffMs?: number;
   /** Spend a retry anyway (default `false`). */
   consumeRetry?: boolean;
@@ -45,6 +51,7 @@ export class RetryLaterError extends Error {
     this.name = "RetryLaterError";
     if (options.retryAt !== undefined) this.retryAt = options.retryAt;
     if (options.backoffMs !== undefined) this.backoffMs = options.backoffMs;
+    else if (options.retryAt === undefined) this.backoffMs = RETRY_LATER_DEFAULT_BACKOFF_MS;
     if (options.consumeRetry !== undefined) this.consumeRetry = options.consumeRetry;
     if (options.maxTotalMs !== undefined) this.maxTotalMs = options.maxTotalMs;
   }
@@ -72,7 +79,7 @@ export function isRetryLaterError(err: unknown): err is RetryLaterLike {
 export type RetryLaterPlan =
   | {
     kind: "backoff";
-    /** `retryBackOff` for FailJob (ms, clamped to `[0, RETRY_LATER_MAX_BACKOFF_MS]`). */
+    /** `retryBackOff` for FailJob (ms, clamped to `[RETRY_LATER_MIN_BACKOFF_MS, RETRY_LATER_MAX_BACKOFF_MS]`). */
     backoffMs: number;
     /** `retries` for FailJob. */
     retries: number;
@@ -88,24 +95,28 @@ export type RetryLaterPlan =
  * @param now the adapter's clock (epoch ms; the virtual clock in the testkit)
  * @param retries the job's current remaining retries, if known
  * @param until the job's {@link RETRY_LATER_UNTIL_VARIABLE} value, if any
+ * @param canStamp whether the adapter can stamp the deadline (the job has an element instance key)
  *
- * Returns `{kind:"fail"}` (a normal, retry-consuming failure) when the bounded total has elapsed or
- * the current retries are unknown (we cannot preserve what we cannot see).
+ * Returns `{kind:"fail"}` (a normal, retry-consuming failure) when the bounded total has elapsed,
+ * the current retries are unknown (we cannot preserve what we cannot see), or the deadline is not
+ * yet stamped and cannot be (an unstamped deadline would never bound the total — fail closed).
  */
 export function planRetryLater(
   err: RetryLaterLike,
   now: number,
   retries: number | undefined,
   until: unknown,
+  canStamp: boolean,
 ): RetryLaterPlan {
   const current = finiteNumber(retries);
   if (current === undefined || current < 1) return { kind: "fail" };
   const stamped = finiteNumber(until);
   if (stamped !== undefined && now >= stamped) return { kind: "fail" };
+  if (stamped === undefined && !canStamp) return { kind: "fail" };
   const raw = err.retryAt instanceof Date
     ? err.retryAt.getTime() - now
     : finiteNumber(err.backoffMs) ?? 0;
-  const backoffMs = Math.min(RETRY_LATER_MAX_BACKOFF_MS, Math.max(0, Math.round(raw)));
+  const backoffMs = Math.min(RETRY_LATER_MAX_BACKOFF_MS, Math.max(RETRY_LATER_MIN_BACKOFF_MS, Math.round(raw)));
   const nextRetries = err.consumeRetry === true ? Math.max(0, current - 1) : current;
   if (nextRetries === 0) return { kind: "fail" };
   const maxTotal = finiteNumber(err.maxTotalMs) ?? RETRY_LATER_DEFAULT_MAX_TOTAL_MS;

@@ -1674,8 +1674,14 @@ export class WasmEngineClient implements EngineClient {
     // virtual clock without spending a retry, until the bounded total elapses.
     if (isRetryLaterError(err)) {
       const vars = isRecord(raw.variables) ? raw.variables : {};
-      const plan = planRetryLater(err, this.#engine.now, retries, vars[RETRY_LATER_UNTIL_VARIABLE]);
       const elementInstanceKey = presentKey(raw.elementInstanceKey);
+      const plan = planRetryLater(
+        err,
+        this.#engine.now,
+        retries,
+        vars[RETRY_LATER_UNTIL_VARIABLE],
+        elementInstanceKey !== undefined && elementInstanceKey !== "",
+      );
       if (plan.kind === "backoff") {
         if (plan.stampUntil !== undefined && elementInstanceKey) {
           this.#engine.setVariables(

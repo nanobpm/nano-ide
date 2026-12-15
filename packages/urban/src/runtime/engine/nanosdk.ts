@@ -1607,14 +1607,20 @@ export class SdkEngineClient implements EngineClient {
 
   /** Fail a job for a retry-later throw (issue #696): back-off without spending a retry, via the
    *  shared {@link planRetryLater} decision. Returns `false` when the job must instead fail normally
-   *  (bounded total elapsed, retries unknown, or the back-off report itself failed). */
+   *  (bounded total elapsed, retries unknown, deadline unstampable, or the back-off report itself failed). */
   private async failRetryLater(
     job: NanoSdkActivatedJob,
     jobType: string,
     err: RetryLaterLike,
     message: string,
   ): Promise<boolean> {
-    const plan = planRetryLater(err, Date.now(), job.retries, job.variables?.[RETRY_LATER_UNTIL_VARIABLE]);
+    const plan = planRetryLater(
+      err,
+      Date.now(),
+      job.retries,
+      job.variables?.[RETRY_LATER_UNTIL_VARIABLE],
+      job.elementInstanceKey != null,
+    );
     if (plan.kind === "fail") return false;
     try {
       if (plan.stampUntil !== undefined && job.elementInstanceKey != null) {

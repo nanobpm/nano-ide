@@ -25,6 +25,6 @@
   "packages/trigger-mqtt": "1.2.0",
   "packages/urban": "0.102.2",
   "packages/urban-agent-client": "0.1.19",
-  "packages/urban-testkit": "1.8.13",
+  "packages/urban-testkit": "1.8.14",
   "packages/workflow": "0.20.0"
 }

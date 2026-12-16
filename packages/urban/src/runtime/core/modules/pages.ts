@@ -1125,8 +1125,9 @@ table.pc-grid th { font-weight:600; color:var(--nano-text-muted); }
 .pc-appview-title { font-size:.8rem; font-weight:600; color:var(--nano-text-muted); text-transform:uppercase; letter-spacing:.03em; margin:0 0 .35rem; }
 .pc-appview-frame { display:block; width:100%; min-height:24rem; border:1px solid var(--nano-edge); border-radius:.6rem; background:var(--nano-inset); }
 /* height:"content" (nano-ide#699): the host sizes the frame to its embed's scroll height
-   (autoSizeAppView); a 6rem floor, and no inner scrollbar. */
-.pc-appview-frame-content { min-height:6rem; overflow:hidden; }
+   (autoSizeAppView) once a measurement lands; then a 6rem floor and no inner scrollbar.
+   content-box so the measured content height excludes the frame border. */
+.pc-appview-frame-content { min-height:6rem; overflow:hidden; box-sizing:content-box; }
 .pc-appview-fill { display:flex; flex-direction:column; min-height:min(80vh,48rem); }
 .pc-appview-fill .pc-appview-frame { flex:1 1 auto; min-height:0; }
 /* When a fill appView is ALSO collapsible, makeCollapsible reparents the iframe into a

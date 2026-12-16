@@ -2873,9 +2873,9 @@ function renderAppView(node) {
   });
 
   if (contentHeight) {
-    frame.className = "pc-appview-frame pc-appview-frame-content";
-    // No inner scrollbar: the frame grows with its content instead.
-    frame.setAttribute("scrolling", "no");
+    // Until a measurement (same-origin) or a resize message (cross-origin) lands, the frame
+    // keeps the default 24rem floor AND its inner scrollbar, so a taller embed is never
+    // clipped when sizing is unavailable; setAppViewHeight switches it to the sized state.
     frame.dataset.height = "content";
     disposers.push(autoSizeAppView(frame));
   } else if (height) {
@@ -2910,10 +2910,35 @@ function renderAppView(node) {
 // so a switched-away page leaves nothing live.
 /** The minimum content height (px) — a 6rem floor so an empty/loading embed stays visible. */
 const APP_VIEW_MIN_HEIGHT_PX = 96;
+const APP_VIEW_SIZED_CLASS = "pc-appview-frame pc-appview-frame-content";
 /** @param {any} frame @param {number} h */
 function setAppViewHeight(frame, h) {
   if (typeof h !== "number" || !Number.isFinite(h) || h < 0) return;
+  // First valid size: leave the fallback (24rem floor + scrolling) for the sized state.
+  if (frame.className !== APP_VIEW_SIZED_CLASS) {
+    frame.className = APP_VIEW_SIZED_CLASS;
+    frame.setAttribute("scrolling", "no");
+  }
   frame.style.height = Math.max(APP_VIEW_MIN_HEIGHT_PX, Math.ceil(h)) + "px";
+}
+/** Back to the unsized fallback: the default 24rem floor and an inner scrollbar. @param {any} frame */
+function resetAppViewHeight(frame) {
+  if (frame.className === APP_VIEW_SIZED_CLASS) {
+    frame.className = "pc-appview-frame";
+    frame.setAttribute("scrolling", "auto");
+    frame.style.height = "";
+  }
+}
+/**
+ * The embed's intrinsic content height. documentElement.scrollHeight is never less than
+ * the iframe's viewport, so measuring with the previous height applied could never shrink:
+ * collapse the frame to the floor first, read, and let the caller apply the result — all
+ * in one synchronous task, so nothing paints at the collapsed height.
+ * @param {any} frame @param {any} root
+ */
+function measureAppViewContent(frame, root) {
+  frame.style.height = APP_VIEW_MIN_HEIGHT_PX + "px";
+  return root.scrollHeight;
 }
 /**
  * @param {HTMLIFrameElement} frame
@@ -2922,11 +2947,16 @@ function setAppViewHeight(frame, h) {
 function autoSizeAppView(frame) {
   /** @type {any} */
   let observer = null;
+  /** @type {any} */
+  let mutations = null;
   const detach = () => {
     if (observer) { observer.disconnect(); observer = null; }
+    if (mutations) { mutations.disconnect(); mutations = null; }
   };
   const attach = () => {
     detach();
+    // A navigation may land on a document we cannot size: start from the fallback again.
+    resetAppViewHeight(frame);
     /** @type {any} */
     let root = null;
     try {
@@ -2937,12 +2967,18 @@ function autoSizeAppView(frame) {
     }
     const RO = /** @type {any} */ (globalThis).ResizeObserver;
     if (!root || typeof RO !== "function") return;
-    const measure = () => setAppViewHeight(frame, root.scrollHeight);
+    const measure = () => setAppViewHeight(frame, measureAppViewContent(frame, root));
     observer = new RO(measure);
     observer.observe(root);
-    // The body can outgrow documentElement's box without resizing it; observe it too.
     const body = root.ownerDocument && root.ownerDocument.body;
     if (body) observer.observe(body);
+    // With fixed-height roots (html,body{height:100%}) descendants can grow without
+    // resizing either observed box, so any DOM change inside the embed re-measures too.
+    const MO = /** @type {any} */ (globalThis).MutationObserver;
+    if (typeof MO === "function") {
+      mutations = new MO(measure);
+      mutations.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+    }
     measure();
   };
   frame.addEventListener("load", attach);

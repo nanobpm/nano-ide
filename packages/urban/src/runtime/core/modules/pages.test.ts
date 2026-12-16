@@ -2348,5 +2348,5 @@ test("#699: the shell stamps the page-width default (narrow unless configured)",
 
 test("#699: the content-sized appView CSS has a 6rem floor and no inner scrollbar", async () => {
   const html = (await shellFor()).body ?? "";
-  assert.match(html, /\.pc-appview-frame-content \{ min-height:6rem; overflow:hidden; \}/);
+  assert.match(html, /\.pc-appview-frame-content \{ min-height:6rem; overflow:hidden; box-sizing:content-box; \}/);
 });

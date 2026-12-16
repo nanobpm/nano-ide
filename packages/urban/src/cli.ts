@@ -143,7 +143,7 @@ export async function cmdCheck(f: Flags): Promise<number> {
   const issues = collectManifestIssues(manifest);
   // Page documents (nano-ide#699): validate each `*.page.json`'s layout knobs when the
   // pages surface is enabled, so an unknown `layout.width` / `appView.height` fails here.
-  const pagesDecl = manifest.surfaces?.pages;
+  const pagesDecl = manifest?.surfaces?.pages;
   if (pagesDecl?.enabled) {
     const { collectPageIssues } = await import("./runtime/core/page-layout.ts");
     const dir = typeof pagesDecl.pagesDir === "string" ? pagesDecl.pagesDir : "pages";

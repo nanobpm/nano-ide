@@ -307,3 +307,26 @@ test("#699: urban check rejects an unknown page width and appView height+fill", 
   assert.match(out, /pages\/home\.page\.json: layout\.width/);
   assert.match(out, /mutually exclusive/);
 });
+
+// A non-object manifest root (`null`) must report the validation issue, not crash the page scan.
+test("#699: urban check reports a null manifest instead of throwing", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "urban-check-null-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "nano.app.json"), "null");
+  const flags: Parameters<typeof cmdCheck>[0] = {
+    root: dir, manifest: "nano.app.json", check: false, deno: false, models: true, stdout: false,
+    install: true, serve: false, help: false, version: false, _: ["check"],
+  };
+  const errors: string[] = [];
+  const origErr = console.error;
+  const origLog = console.log;
+  console.error = (...a: unknown[]) => { errors.push(a.join(" ")); };
+  console.log = () => {};
+  try {
+    assert.equal(await cmdCheck(flags), 1);
+  } finally {
+    console.error = origErr;
+    console.log = origLog;
+  }
+  assert.match(errors.join("\n"), /JSON object/);
+});

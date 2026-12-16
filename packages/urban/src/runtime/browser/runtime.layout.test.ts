@@ -51,12 +51,14 @@ test("#699: height:content sizes the frame to the same-origin embed and follows 
   const created = setup(t);
   renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
   const frame = frameOf(created);
-  assert.match(frame.className, /pc-appview-frame-content/);
-  assert.equal(frame.getAttribute("scrolling"), "no", "no inner scrollbar");
+  assert.equal(frame.className, "pc-appview-frame", "unsized: keeps the 24rem floor");
+  assert.equal(frame.getAttribute("scrolling"), null, "unsized: keeps the inner scrollbar");
   const root = { scrollHeight: 640, ownerDocument: { body: {} } };
   frame.contentDocument = { documentElement: root };
   await frame.fire("load");
   assert.equal(frame.style.height, "640px");
+  assert.match(frame.className, /pc-appview-frame-content/);
+  assert.equal(frame.getAttribute("scrolling"), "no", "sized: no inner scrollbar");
   assert.equal(FakeRO.live.size, 1);
   // Content changes (data refresh / collapsed section) → the observer re-measures.
   root.scrollHeight = 300;
@@ -99,11 +101,65 @@ test("#699: a cross-origin embed falls back to the min-height and accepts nano-a
   await frame.fire("load");
   assert.equal(FakeRO.live.size, 0, "no observer on an unreadable document");
   assert.equal(frame.style.height, undefined, "falls back to the CSS min-height");
+  assert.equal(frame.className, "pc-appview-frame", "unsized fallback keeps 24rem + scrolling");
   assert.equal(applyAppViewResize({ source: {}, data: { type: "nano-app-resize", height: 900 } }, [frame]), true);
   assert.equal(frame.style.height, undefined, "an unknown source is rejected");
   assert.equal(applyAppViewResize({ source: win, data: { type: "nano-app-resize", height: 900 } }, [frame]), true);
   assert.equal(frame.style.height, "900px");
+  assert.match(frame.className, /pc-appview-frame-content/);
+  // Navigation to a document we cannot size restores the fallback.
+  await frame.fire("load");
+  assert.equal(frame.className, "pc-appview-frame");
+  assert.equal(frame.getAttribute("scrolling"), "auto");
+  assert.equal(frame.style.height, "");
   assert.equal(applyAppViewResize({ source: win, data: { type: "other" } }, [frame]), false, "other messages fall through to the relay");
+});
+
+test("#699: a viewport-coupled scrollHeight still lets the frame shrink", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
+  const frame = frameOf(created);
+  let content = 640;
+  // Like a real document: scrollHeight is at least the current viewport (the frame height).
+  const root = {
+    get scrollHeight() { return Math.max(content, Number.parseInt(frame.style.height ?? "0", 10) || 0); },
+    ownerDocument: { body: {} },
+  };
+  frame.contentDocument = { documentElement: root };
+  await frame.fire("load");
+  assert.equal(frame.style.height, "640px");
+  content = 200;
+  for (const ro of FakeRO.live) ro.cb();
+  assert.equal(frame.style.height, "200px");
+});
+
+test("#699: DOM changes under fixed-height roots re-measure via MutationObserver", async (t) => {
+  const created = setup(t);
+  const mos: { cb: () => void; disconnected: boolean }[] = [];
+  class FakeMO {
+    rec: { cb: () => void; disconnected: boolean };
+    constructor(cb: () => void) { this.rec = { cb, disconnected: false }; mos.push(this.rec); }
+    observe(): void {}
+    disconnect(): void { this.rec.disconnected = true; }
+  }
+  const prior = Reflect.getOwnPropertyDescriptor(globalThis, "MutationObserver");
+  Reflect.set(globalThis, "MutationObserver", FakeMO);
+  t.after(() => {
+    if (prior) Reflect.defineProperty(globalThis, "MutationObserver", prior);
+    else Reflect.deleteProperty(globalThis, "MutationObserver");
+  });
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
+  const frame = frameOf(created);
+  const root = { scrollHeight: 400, ownerDocument: { body: {} } };
+  frame.contentDocument = { documentElement: root };
+  await frame.fire("load");
+  assert.equal(frame.style.height, "400px");
+  // Neither observed box resized (html/body height:100%), but content grew.
+  root.scrollHeight = 900;
+  for (const m of mos) if (!m.disconnected) m.cb();
+  assert.equal(frame.style.height, "900px");
+  teardown();
+  assert.ok(mos.every((m) => m.disconnected), "teardown disconnects the MutationObserver");
 });
 
 test("#699: a non-content frame ignores nano-app-resize; a fixed CSS height is applied", (t) => {

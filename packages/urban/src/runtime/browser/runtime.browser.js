@@ -3024,9 +3024,14 @@ function applyAppViewResize(ev, frames) {
   for (const f of frames) {
     if (f.contentWindow && f.contentWindow === ev.source) {
       if (f.dataset && f.dataset.height === "content") {
-        const h = Number(data.height);
-        setAppViewHeight(f, h);
-        if (Number.isFinite(h) && h >= 0) appViewMessageSized.add(f);
+        // Validate the wire value itself, never a coerced one: Number(null|""|false) is 0,
+        // which would shrink the frame and clip it. Anything but a finite, non-negative
+        // number is ignored and the frame keeps its current (unsized fallback) state.
+        const h = data.height;
+        if (typeof h === "number" && Number.isFinite(h) && h >= 0) {
+          setAppViewHeight(f, h);
+          appViewMessageSized.add(f);
+        }
       }
       break;
     }

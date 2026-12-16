@@ -104,6 +104,12 @@ test("#699: a cross-origin embed falls back to the min-height and accepts nano-a
   assert.equal(frame.className, "pc-appview-frame", "unsized fallback keeps 24rem + scrolling");
   assert.equal(applyAppViewResize({ source: {}, data: { type: "nano-app-resize", height: 900 } }, [frame]), true);
   assert.equal(frame.style.height, undefined, "an unknown source is rejected");
+  // Malformed heights must not be coerced (Number(null|""|false) === 0) into a 96px clip.
+  for (const height of [null, "", false, "900", undefined, -1, Number.NaN, Number.POSITIVE_INFINITY, [], {}]) {
+    assert.equal(applyAppViewResize({ source: win, data: { type: "nano-app-resize", height } }, [frame]), true);
+    assert.equal(frame.style.height, undefined, `malformed height ${String(height)} is ignored`);
+    assert.equal(frame.className, "pc-appview-frame", `malformed height ${String(height)} keeps the fallback`);
+  }
   assert.equal(applyAppViewResize({ source: win, data: { type: "nano-app-resize", height: 900 } }, [frame]), true);
   assert.equal(frame.style.height, "900px");
   assert.match(frame.className, /pc-appview-frame-content/);

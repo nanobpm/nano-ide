@@ -1,0 +1,139 @@
+// nano-ide#699: page-width layout + content-sized appView height, on the shared fake DOM.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { FakeElement, installFakeDom } from "./fake-dom.test-utils.ts";
+import { renderAppView, applyAppViewResize, applyPageWidth, teardown } from "./runtime.browser.js";
+
+// A fake ResizeObserver that records every live (connected) instance, so a test can fire
+// a resize and assert teardown disconnects everything.
+class FakeRO {
+  static live = new Set<FakeRO>();
+  targets: unknown[] = [];
+  cb: () => void;
+  constructor(cb: () => void) {
+    this.cb = cb;
+    FakeRO.live.add(this);
+  }
+  observe(t: unknown): void {
+    this.targets.push(t);
+  }
+  disconnect(): void {
+    FakeRO.live.delete(this);
+  }
+}
+
+function installRO(): () => void {
+  FakeRO.live.clear();
+  const prior = Reflect.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
+  Reflect.set(globalThis, "ResizeObserver", FakeRO);
+  return () => {
+    if (prior) Reflect.defineProperty(globalThis, "ResizeObserver", prior);
+    else Reflect.deleteProperty(globalThis, "ResizeObserver");
+  };
+}
+
+function setup(t: { after(fn: () => void): void }): FakeElement[] {
+  const created: FakeElement[] = [];
+  t.after(installFakeDom(created));
+  t.after(installRO());
+  t.after(() => teardown());
+  teardown();
+  return created;
+}
+
+function frameOf(created: FakeElement[]): FakeElement {
+  const f = created.find((n) => n.tagName === "IFRAME");
+  assert.ok(f, "an iframe is mounted");
+  return f;
+}
+
+test("#699: height:content sizes the frame to the same-origin embed and follows changes", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
+  const frame = frameOf(created);
+  assert.match(frame.className, /pc-appview-frame-content/);
+  assert.equal(frame.getAttribute("scrolling"), "no", "no inner scrollbar");
+  const root = { scrollHeight: 640, ownerDocument: { body: {} } };
+  frame.contentDocument = { documentElement: root };
+  await frame.fire("load");
+  assert.equal(frame.style.height, "640px");
+  assert.equal(FakeRO.live.size, 1);
+  // Content changes (data refresh / collapsed section) → the observer re-measures.
+  root.scrollHeight = 300;
+  for (const ro of FakeRO.live) ro.cb();
+  assert.equal(frame.style.height, "300px");
+  // The 6rem floor.
+  root.scrollHeight = 10;
+  for (const ro of FakeRO.live) ro.cb();
+  assert.equal(frame.style.height, "96px");
+  // Navigation inside the frame re-attaches without leaking the old observer.
+  await frame.fire("load");
+  assert.equal(FakeRO.live.size, 1, "re-attach on load disconnects the previous observer");
+});
+
+test("#699: teardown leaves no observers or listeners behind", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
+  const frame = frameOf(created);
+  frame.contentDocument = { documentElement: { scrollHeight: 500, ownerDocument: { body: {} } } };
+  await frame.fire("load");
+  assert.equal(FakeRO.live.size, 1);
+  const before = frame.listenerCount();
+  teardown();
+  assert.equal(FakeRO.live.size, 0, "teardown disconnects the ResizeObserver");
+  assert.equal(frame.listenerCount(), before - 1, "teardown removes the auto-size load listener");
+  assert.deepEqual(frame.listeners.load?.length, 1, "only the (inert) override-seeding listener remains");
+});
+
+test("#699: a cross-origin embed falls back to the min-height and accepts nano-app-resize from its frame only", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "https://x.test/e.html", height: "content" } });
+  const frame = frameOf(created);
+  Object.defineProperty(frame, "contentDocument", {
+    get() {
+      throw new Error("SecurityError");
+    },
+  });
+  const win = {};
+  frame.contentWindow = win;
+  await frame.fire("load");
+  assert.equal(FakeRO.live.size, 0, "no observer on an unreadable document");
+  assert.equal(frame.style.height, undefined, "falls back to the CSS min-height");
+  assert.equal(applyAppViewResize({ source: {}, data: { type: "nano-app-resize", height: 900 } }, [frame]), true);
+  assert.equal(frame.style.height, undefined, "an unknown source is rejected");
+  assert.equal(applyAppViewResize({ source: win, data: { type: "nano-app-resize", height: 900 } }, [frame]), true);
+  assert.equal(frame.style.height, "900px");
+  assert.equal(applyAppViewResize({ source: win, data: { type: "other" } }, [frame]), false, "other messages fall through to the relay");
+});
+
+test("#699: a non-content frame ignores nano-app-resize; a fixed CSS height is applied", (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "32rem" } });
+  const frame = frameOf(created);
+  assert.equal(frame.style.height, "32rem");
+  const win = {};
+  frame.contentWindow = win;
+  applyAppViewResize({ source: win, data: { type: "nano-app-resize", height: 900 } }, [frame]);
+  assert.equal(frame.style.height, "32rem");
+  assert.equal(FakeRO.live.size, 0);
+});
+
+test("#699: fill wins over height (no auto-size wiring when both are set)", (t) => {
+  const created = setup(t);
+  const section = renderAppView({ type: "appView", props: { embed: "./e.html", height: "content", fill: true } });
+  assert.equal(section.className, "pc-appview pc-appview-fill");
+  assert.equal(frameOf(created).className, "pc-appview-frame");
+});
+
+test("#699: applyPageWidth — page layout.width overrides the app default; default is narrow", () => {
+  const dataset: Record<string, string> = { pageWidthDefault: "wide" };
+  const body = { dataset };
+  applyPageWidth(body, { layout: { width: "full" } });
+  assert.equal(body.dataset.pageWidth, "full");
+  applyPageWidth(body, { title: "x" });
+  assert.equal(body.dataset.pageWidth, "wide");
+  const bareDataset: Record<string, string> = {};
+  const bare = { dataset: bareDataset };
+  applyPageWidth(bare, {});
+  assert.equal(bare.dataset.pageWidth, "narrow");
+});

@@ -29,7 +29,7 @@ Deno users can still import the TypeScript source directly via the `./source` ex
 | Command | What it does |
 |---|---|
 | `urban new <name>` | scaffold a new app in a new directory |
-| `urban check` | validate the app's `nano.app.json` manifest |
+| `urban check` | validate the app's `nano.app.json` manifest and its `*.page.json` layout props |
 | `urban gen` | generate the `nano-generated/` artifacts (migrations, worker I/O) |
 | `urban gen --check` | fail if the generated artifacts are out of date (a CI drift gate) |
 | `urban run` | generate, then run the app — starts its workers and serves its surfaces |
@@ -389,6 +389,39 @@ deploy-time string substitution (`{{name}}` templating has been removed).
 > deployed once and shared across environments; bake a value in and you fork the
 > model per environment. Pass the value as a process variable and reference it
 > with FEEL instead.
+
+### Page layout — width and `appView` height
+
+**Page width.** By default a page is capped at 64rem and centred. A page sets its own
+cap with `layout.width`; the app-wide default is `surfaces.pages.pageWidth`:
+
+| Value | Width |
+| --- | --- |
+| `"narrow"` (default) | 64rem |
+| `"wide"` | 96rem |
+| `"full"` | no cap (the page padding stays) |
+
+```json
+{ "title": "Velocity", "layout": { "width": "full" }, "nodes": [ … ] }
+```
+
+A rail-nav layout follows the same cap. The setting applies both standalone and inside
+the Nano console's app view.
+
+**`appView` height.** An iframe does not grow with its content, so an `appView` is 24rem
+tall by default (`fill: true` stretches it to the viewport). Set `height` instead:
+
+- `"content"` sizes the frame to its embed's content and follows changes, with a 6rem
+  floor and no inner scrollbar. For a same-origin embed (the normal case) the page
+  watches the embed's document with a `ResizeObserver`, and re-attaches when the frame
+  navigates. A cross-origin embed posts `{ "type": "nano-app-resize", "height": <px> }`
+  to its parent; it is only accepted from that `appView`'s own frame. If neither is
+  available, the frame keeps its default minimum height.
+- A CSS length (`"32rem"`, `"480px"`, `"60vh"`, `"50%"`) gives a fixed height.
+
+`height` and `fill` are mutually exclusive. `urban check` rejects an unknown
+`layout.width`, `pageWidth` or `height` value, and flags a node that sets both `height`
+and `fill`.
 
 ### Task forms — what the `taskInbox` (and pages `engineForm`) renders
 

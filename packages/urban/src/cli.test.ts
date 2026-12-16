@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cmdData, cmdDataServe } from "./cli.ts";
+import { cmdCheck, cmdData, cmdDataServe } from "./cli.ts";
 import { isRecord } from "./runtime/core/guards.ts";
 import { createNodeHost } from "./runtime/adapters/node.ts";
 import { runDataOp } from "./runtime/core/modules/dataops.ts";
@@ -274,4 +274,36 @@ test("urban data --serve as a real process: replies per line and exits 0 on stdi
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// nano-ide#699: `urban check` validates each page's layout knobs (layout.width, appView height/fill).
+test("#699: urban check rejects an unknown page width and appView height+fill", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "urban-check-pages-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, "pages"), { recursive: true });
+  await writeFile(
+    join(dir, "nano.app.json"),
+    JSON.stringify({ schemaVersion: 1, id: "p", name: "P", surfaces: { pages: { enabled: true, pageWidth: "wide" } } }),
+  );
+  const flags: Parameters<typeof cmdCheck>[0] = {
+    root: dir, manifest: "nano.app.json", check: false, deno: false, models: true, stdout: false,
+    install: true, serve: false, help: false, version: false, _: ["check"],
+  };
+  await writeFile(join(dir, "pages", "home.page.json"), JSON.stringify({ layout: { width: "full" }, nodes: [{ type: "appView", props: { height: "content" } }] }));
+  const errors: string[] = [];
+  const origErr = console.error;
+  const origLog = console.log;
+  console.error = (...a: unknown[]) => { errors.push(a.join(" ")); };
+  console.log = () => {};
+  try {
+    assert.equal(await cmdCheck(flags), 0);
+    await writeFile(join(dir, "pages", "home.page.json"), JSON.stringify({ layout: { width: "huge" }, nodes: [{ type: "appView", props: { height: "content", fill: true } }] }));
+    assert.equal(await cmdCheck(flags), 1);
+  } finally {
+    console.error = origErr;
+    console.log = origLog;
+  }
+  const out = errors.join("\n");
+  assert.match(out, /pages\/home\.page\.json: layout\.width/);
+  assert.match(out, /mutually exclusive/);
 });

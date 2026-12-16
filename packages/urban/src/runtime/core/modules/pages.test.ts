@@ -2109,13 +2109,13 @@ async function shellFor(gridLayout?: GridLayout): Promise<HttpResponse> {
 
 test("#572: gridLayout \"cards\" stamps the shell so dataGrids render as cards at every width", async () => {
   const html = (await shellFor("cards")).body ?? "";
-  assert.match(html, /<body data-grid-layout="cards">/);
+  assert.match(html, /<body data-grid-layout="cards"[ >]/);
 });
 
 test("#572: the default (and \"auto\") keep today's table-on-desktop layout", async () => {
   for (const layout of [undefined, "auto"] as const) {
     const html = (await shellFor(layout)).body ?? "";
-    assert.match(html, /<body data-grid-layout="auto">/);
+    assert.match(html, /<body data-grid-layout="auto"[ >]/);
   }
 });
 
@@ -2327,4 +2327,26 @@ test("#688: GET /app/data where= matches computed view columns, INTEGER and lead
   } finally {
     sqlite.close();
   }
+});
+
+// nano-ide#699 — page width: the app default (`surfaces.pages.pageWidth`) is stamped on <body>,
+// the CSS keys on data-page-width, and the default stays the 64rem cap.
+test("#699: the shell stamps the page-width default (narrow unless configured)", async () => {
+  const narrow = (await shellFor()).body ?? "";
+  assert.match(narrow, /data-page-width-default="narrow" data-page-width="narrow"/);
+  assert.match(narrow, /body \{[^}]*max-width:64rem/);
+  assert.match(narrow, /body\[data-page-width="wide"\] \{ max-width:96rem; \}/);
+  assert.match(narrow, /body\[data-page-width="full"\] \{ max-width:none; \}/);
+  const routes = createPagesRoutes({ pagesDir: "pages", homePage: "home", sourceName: "app", pageWidth: "full" }, {
+    db: fakeDb(),
+    engine: fakeEngine().engine,
+    readPage: async () => "{}",
+  });
+  const full = (await makeRouter(routes)(req("GET", "/"))).body ?? "";
+  assert.match(full, /data-page-width-default="full" data-page-width="full"/);
+});
+
+test("#699: the content-sized appView CSS has a 6rem floor and no inner scrollbar", async () => {
+  const html = (await shellFor()).body ?? "";
+  assert.match(html, /\.pc-appview-frame-content \{ min-height:6rem; overflow:hidden; \}/);
 });

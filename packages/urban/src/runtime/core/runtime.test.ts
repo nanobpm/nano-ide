@@ -743,7 +743,7 @@ async function shellGridLayout(pages: Record<string, unknown>): Promise<string> 
     const res = await fetch(`http://localhost:${app.httpPort!}/`);
     assert.equal(res.status, 200);
     const body = await res.text();
-    const m = body.match(/<body data-grid-layout="([^"]*)">/);
+    const m = body.match(/<body data-grid-layout="([^"]*)"[ >]/);
     assert.ok(m, `shell body carries a data-grid-layout attribute: ${body.slice(0, 200)}`);
     return m[1];
   } finally {

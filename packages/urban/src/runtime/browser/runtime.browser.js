@@ -235,6 +235,7 @@ function relayAppViewMessage(ev, frames, ctx) {
 // (via ctx.embedded in relayAppViewMessage).
 function installAppViewBridge() {
   window.addEventListener("message", (ev) => {
+    if (applyAppViewResize(ev, APP_VIEW_FRAMES)) return;
     relayAppViewMessage(ev, APP_VIEW_FRAMES, {
       origin: window.location.origin,
       parent: window.parent,
@@ -2821,6 +2822,11 @@ function renderAppView(node) {
   const p = node.props || {};
   const title = p.title != null ? String(p.title) : "";
   const fill = p.fill === true;
+  // `height` (nano-ide#699): "content" sizes the frame to its embed's content; any other
+  // string is an explicit CSS length (validated by `urban check`, not here). Mutually
+  // exclusive with `fill` (also flagged by `urban check`); `fill` wins if both are set.
+  const height = !fill && typeof p.height === "string" && p.height !== "" ? p.height : "";
+  const contentHeight = height === "content";
   const src = baseRelativeUrl(typeof p.embed === "string" ? p.embed : "");
 
   const frame = /** @type {HTMLIFrameElement} */ (
@@ -2866,6 +2872,17 @@ function renderAppView(node) {
     }
   });
 
+  if (contentHeight) {
+    frame.className = "pc-appview-frame pc-appview-frame-content";
+    // No inner scrollbar: the frame grows with its content instead.
+    frame.setAttribute("scrolling", "no");
+    frame.dataset.height = "content";
+    disposers.push(autoSizeAppView(frame));
+  } else if (height) {
+    frame.style.height = height;
+    frame.style.minHeight = "0";
+  }
+
   const section = el("section", { class: "pc-appview" + (fill ? " pc-appview-fill" : "") });
   // Register this frame in the App-View relay set (#518) so the page-level bridge
   // can (a) recognise its outbound postMessages as coming from a known App-View of
@@ -2881,6 +2898,79 @@ function renderAppView(node) {
   if (title) section.append(el("h2", { class: "pc-appview-title" }, title));
   section.append(frame);
   return section;
+}
+
+// Content-sized appView (nano-ide#699). An <iframe> never grows with its content, so for
+// `height: "content"` the host sizes it: for a SAME-ORIGIN embed (the normal case — embeds
+// are served alongside the page) a ResizeObserver on the embed's documentElement mirrors
+// its scroll height onto the frame, re-attached on every frame `load` (navigation inside
+// the frame). A CROSS-ORIGIN embed (contentDocument unreadable) instead posts
+// `{ type: "nano-app-resize", height }` (applyAppViewResize). Neither → the CSS min-height
+// floor stands. Returns the disposer that disconnects the observer and drops the listener,
+// so a switched-away page leaves nothing live.
+/** The minimum content height (px) — a 6rem floor so an empty/loading embed stays visible. */
+const APP_VIEW_MIN_HEIGHT_PX = 96;
+/** @param {any} frame @param {number} h */
+function setAppViewHeight(frame, h) {
+  if (typeof h !== "number" || !Number.isFinite(h) || h < 0) return;
+  frame.style.height = Math.max(APP_VIEW_MIN_HEIGHT_PX, Math.ceil(h)) + "px";
+}
+/**
+ * @param {HTMLIFrameElement} frame
+ * @returns {() => void}
+ */
+function autoSizeAppView(frame) {
+  /** @type {any} */
+  let observer = null;
+  const detach = () => {
+    if (observer) { observer.disconnect(); observer = null; }
+  };
+  const attach = () => {
+    detach();
+    /** @type {any} */
+    let root = null;
+    try {
+      const d = frame.contentDocument;
+      root = d && d.documentElement;
+    } catch (_e) {
+      root = null; // cross-origin: the embed reports its height via postMessage instead
+    }
+    const RO = /** @type {any} */ (globalThis).ResizeObserver;
+    if (!root || typeof RO !== "function") return;
+    const measure = () => setAppViewHeight(frame, root.scrollHeight);
+    observer = new RO(measure);
+    observer.observe(root);
+    // The body can outgrow documentElement's box without resizing it; observe it too.
+    const body = root.ownerDocument && root.ownerDocument.body;
+    if (body) observer.observe(body);
+    measure();
+  };
+  frame.addEventListener("load", attach);
+  return () => {
+    frame.removeEventListener("load", attach);
+    detach();
+  };
+}
+
+// Cross-origin leg of the content-sized appView: accept `{ type: "nano-app-resize", height }`
+// ONLY from a known App-View frame of this page (the same membership trust check as the
+// relay) that opted into `height: "content"`. Returns true when the message was a resize
+// (handled or rejected), so the bridge never relays it across to sibling App-Views.
+/**
+ * @param {{ source: any, data: any }} ev
+ * @param {Iterable<any>} frames
+ * @returns {boolean}
+ */
+function applyAppViewResize(ev, frames) {
+  const data = ev.data;
+  if (!data || data.type !== "nano-app-resize") return false;
+  for (const f of frames) {
+    if (f.contentWindow && f.contentWindow === ev.source) {
+      if (f.dataset && f.dataset.height === "content") setAppViewHeight(f, Number(data.height));
+      break;
+    }
+  }
+  return true;
 }
 
 // The browser renderer's dispatch table: the runtime source of truth for which
@@ -2998,6 +3088,17 @@ function pickNodes(doc) {
   return (doc && doc.nodes) || [];
 }
 
+// Page width (nano-ide#699): the page's `layout.width` overrides the app default the shell
+// stamped on <body data-page-width-default> (`surfaces.pages.pageWidth`). The CSS keys on
+// `data-page-width` (narrow = 64rem, wide = 96rem, full = uncapped); an unknown value
+// matches no rule, so it degrades to the narrow default.
+/** @param {any} body @param {any} doc */
+function applyPageWidth(body, doc) {
+  if (!body || !body.dataset) return;
+  const own = doc && doc.layout && typeof doc.layout.width === "string" ? doc.layout.width : "";
+  body.dataset.pageWidth = own || body.dataset.pageWidthDefault || "narrow";
+}
+
 // Render the page named by the current hash route. A rail nav is lifted into a
 // left <aside> and the rest of the nodes flow into a content column; otherwise
 // (bar nav or none) nodes render in document order. Re-runs on every hashchange,
@@ -3012,6 +3113,7 @@ async function renderPage() {
     const doc = await getJSON("/app/pages/" + encodeURIComponent(CURRENT));
     if (mySeq !== renderSeq) return;
     document.title = (doc && doc.title) || "Urban App";
+    applyPageWidth(document.body, doc);
     const nodes = pickNodes(doc);
     const built = nodes.map((n) => ({ n, node: makeCollapsible(n, (/** @type {Record<string, Renderer>} */ (RENDERERS)[n.type] || (() => el("div")))(n)) }));
     const rail = built.find((b) => b.n.type === "nav" && b.n.props && b.n.props.variant === "rail");
@@ -3059,4 +3161,4 @@ function boot() {
 // renderer functions / RENDERERS registry can be imported directly.
 if (typeof document !== "undefined" && document.getElementById("page")) boot();
 
-export { RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };
+export { RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, applyAppViewResize, autoSizeAppView, applyPageWidth, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };

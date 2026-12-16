@@ -214,6 +214,29 @@ test("#700: a cross-origin resize posted before load survives that load", async 
   assert.match(frame.className, /pc-appview-frame-content/);
 });
 
+test("#700: a resize from the previous document cannot clip an unsized navigation", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "https://x.test/e.html", height: "content" } });
+  const frame = frameOf(created);
+  Object.defineProperty(frame, "contentDocument", {
+    get() {
+      throw new Error("SecurityError");
+    },
+  });
+  const win = {};
+  frame.contentWindow = win;
+  await frame.fire("load");
+  // The loaded document reports 900px, then navigates to one that never reports.
+  applyAppViewResize({ source: win, data: { type: "nano-app-resize", height: 900 } }, [frame]);
+  assert.equal(frame.getAttribute("scrolling"), "no");
+  await frame.fire("load");
+  assert.equal(frame.getAttribute("scrolling"), "auto", "stale size keeps the inner scrollbar");
+  // A fresh report from the new document switches scrolling off again.
+  applyAppViewResize({ source: win, data: { type: "nano-app-resize", height: 300 } }, [frame]);
+  assert.equal(frame.style.height, "300px");
+  assert.equal(frame.getAttribute("scrolling"), "no");
+});
+
 test("#700: the first measurement of short content is not floored at the 24rem fallback", async (t) => {
   const created = setup(t);
   renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });

@@ -10,8 +10,8 @@ test("#699: page widths are narrow | wide | full, default narrow", () => {
 });
 
 test("#699: appView height accepts content or a CSS length", () => {
-  for (const v of ["content", "32rem", "480px", "60vh", "50%", "1.5em"]) assert.equal(isAppViewHeight(v), true, v);
-  for (const v of ["", "auto", "-1px", "32", 32, null, "calc(1px)"]) assert.equal(isAppViewHeight(v), false, String(v));
+  for (const v of ["content", "32rem", "480px", "60vh", "1.5em"]) assert.equal(isAppViewHeight(v), true, v);
+  for (const v of ["", "auto", "-1px", "32", 32, null, "calc(1px)", "50%"]) assert.equal(isAppViewHeight(v), false, String(v));
 });
 
 test("#699: collectPageIssues accepts valid layout + appView props", () => {

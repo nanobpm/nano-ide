@@ -417,7 +417,8 @@ tall by default (`fill: true` stretches it to the viewport). Set `height` instea
   navigates. A cross-origin embed posts `{ "type": "nano-app-resize", "height": <px> }`
   to its parent; it is only accepted from that `appView`'s own frame. If neither is
   available, the frame keeps its default minimum height.
-- A CSS length (`"32rem"`, `"480px"`, `"60vh"`, `"50%"`) gives a fixed height.
+- A CSS length (`"32rem"`, `"480px"`, `"60vh"`) gives a fixed height. Percentages are
+  rejected: the frame's container has no definite height to resolve them against.
 
 `height` and `fill` are mutually exclusive. `urban check` rejects an unknown
 `layout.width`, `pageWidth` or `height` value, and flags a node that sets both `height`

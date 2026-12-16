@@ -26,8 +26,12 @@ export function isPageWidth(value: unknown): value is PageWidth {
 /** The `appView` `height` value that sizes the frame to its embed's content. */
 export const APP_VIEW_HEIGHT_CONTENT = "content";
 
-/** A fixed CSS length accepted for `appView.height` (e.g. `"32rem"`, `"480px"`, `"60vh"`). */
-const CSS_LENGTH = /^\d+(\.\d+)?(px|rem|em|vh|svh|lvh|dvh|%)$/;
+/**
+ * A fixed CSS length accepted for `appView.height` (e.g. `"32rem"`, `"480px"`, `"60vh"`).
+ * Percentages are rejected: the `.pc-appview` section has no definite height, so a `%`
+ * height would resolve to `auto` and collapse the iframe to its 150px default.
+ */
+const CSS_LENGTH = /^\d+(\.\d+)?(px|rem|em|vh|svh|lvh|dvh)$/;
 
 /** Is `value` a valid `appView.height` — `"content"` or a positive CSS length? */
 export function isAppViewHeight(value: unknown): value is string {

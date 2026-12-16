@@ -2914,10 +2914,8 @@ const APP_VIEW_SIZED_CLASS = "pc-appview-frame pc-appview-frame-content";
 /** @param {any} frame */
 function enterAppViewSized(frame) {
   // Leave the fallback (24rem floor + scrolling) for the sized state (6rem floor).
-  if (frame.className !== APP_VIEW_SIZED_CLASS) {
-    frame.className = APP_VIEW_SIZED_CLASS;
-    frame.setAttribute("scrolling", "no");
-  }
+  if (frame.className !== APP_VIEW_SIZED_CLASS) frame.className = APP_VIEW_SIZED_CLASS;
+  frame.setAttribute("scrolling", "no");
 }
 /**
  * Frames sized by a `nano-app-resize` message since their last `load`. A cross-origin embed
@@ -2982,7 +2980,12 @@ function autoSizeAppView(frame) {
     if (!root || typeof RO !== "function") {
       // A navigation may land on a document we cannot size: start from the fallback again,
       // unless the embed already reported its height during this load cycle.
-      if (!(root === null && messageSized)) resetAppViewHeight(frame);
+      // A message before this load cannot be attributed to the incoming document: it may
+      // be the previous document's last report. Keep its height (the incoming document's
+      // pre-load report is the common case) but restore the inner scrollbar, so a stale
+      // size can never clip an unsized document; its next report switches it off again.
+      if (root === null && messageSized) frame.setAttribute("scrolling", "auto");
+      else resetAppViewHeight(frame);
       return;
     }
     const measure = () => setAppViewHeight(frame, measureAppViewContent(frame, root));

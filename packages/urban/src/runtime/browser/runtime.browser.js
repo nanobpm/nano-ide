@@ -2911,14 +2911,24 @@ function renderAppView(node) {
 /** The minimum content height (px) — a 6rem floor so an empty/loading embed stays visible. */
 const APP_VIEW_MIN_HEIGHT_PX = 96;
 const APP_VIEW_SIZED_CLASS = "pc-appview-frame pc-appview-frame-content";
-/** @param {any} frame @param {number} h */
-function setAppViewHeight(frame, h) {
-  if (typeof h !== "number" || !Number.isFinite(h) || h < 0) return;
-  // First valid size: leave the fallback (24rem floor + scrolling) for the sized state.
+/** @param {any} frame */
+function enterAppViewSized(frame) {
+  // Leave the fallback (24rem floor + scrolling) for the sized state (6rem floor).
   if (frame.className !== APP_VIEW_SIZED_CLASS) {
     frame.className = APP_VIEW_SIZED_CLASS;
     frame.setAttribute("scrolling", "no");
   }
+}
+/**
+ * Frames sized by a `nano-app-resize` message since their last `load`. A cross-origin embed
+ * may post during parse (before `load` fires), so that `load` must not wipe the size.
+ * @type {WeakSet<any>}
+ */
+const appViewMessageSized = new WeakSet();
+/** @param {any} frame @param {number} h */
+function setAppViewHeight(frame, h) {
+  if (typeof h !== "number" || !Number.isFinite(h) || h < 0) return;
+  enterAppViewSized(frame);
   frame.style.height = Math.max(APP_VIEW_MIN_HEIGHT_PX, Math.ceil(h)) + "px";
 }
 /** Back to the unsized fallback: the default 24rem floor and an inner scrollbar. @param {any} frame */
@@ -2937,6 +2947,9 @@ function resetAppViewHeight(frame) {
  * @param {any} frame @param {any} root
  */
 function measureAppViewContent(frame, root) {
+  // The fallback class's 24rem min-height would floor the collapsed viewport (and so
+  // scrollHeight) at 384px: switch to the sized class before reading.
+  enterAppViewSized(frame);
   frame.style.height = APP_VIEW_MIN_HEIGHT_PX + "px";
   return root.scrollHeight;
 }
@@ -2955,8 +2968,8 @@ function autoSizeAppView(frame) {
   };
   const attach = () => {
     detach();
-    // A navigation may land on a document we cannot size: start from the fallback again.
-    resetAppViewHeight(frame);
+    const messageSized = appViewMessageSized.has(frame);
+    appViewMessageSized.delete(frame);
     /** @type {any} */
     let root = null;
     try {
@@ -2966,7 +2979,12 @@ function autoSizeAppView(frame) {
       root = null; // cross-origin: the embed reports its height via postMessage instead
     }
     const RO = /** @type {any} */ (globalThis).ResizeObserver;
-    if (!root || typeof RO !== "function") return;
+    if (!root || typeof RO !== "function") {
+      // A navigation may land on a document we cannot size: start from the fallback again,
+      // unless the embed already reported its height during this load cycle.
+      if (!(root === null && messageSized)) resetAppViewHeight(frame);
+      return;
+    }
     const measure = () => setAppViewHeight(frame, measureAppViewContent(frame, root));
     observer = new RO(measure);
     observer.observe(root);
@@ -3002,7 +3020,11 @@ function applyAppViewResize(ev, frames) {
   if (!data || data.type !== "nano-app-resize") return false;
   for (const f of frames) {
     if (f.contentWindow && f.contentWindow === ev.source) {
-      if (f.dataset && f.dataset.height === "content") setAppViewHeight(f, Number(data.height));
+      if (f.dataset && f.dataset.height === "content") {
+        const h = Number(data.height);
+        setAppViewHeight(f, h);
+        if (Number.isFinite(h) && h >= 0) appViewMessageSized.add(f);
+      }
       break;
     }
   }

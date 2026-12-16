@@ -107,7 +107,10 @@ test("#699: a cross-origin embed falls back to the min-height and accepts nano-a
   assert.equal(applyAppViewResize({ source: win, data: { type: "nano-app-resize", height: 900 } }, [frame]), true);
   assert.equal(frame.style.height, "900px");
   assert.match(frame.className, /pc-appview-frame-content/);
-  // Navigation to a document we cannot size restores the fallback.
+  // The load that follows a message keeps the size (the embed may post before load);
+  // a further navigation that never reports restores the fallback.
+  await frame.fire("load");
+  assert.equal(frame.style.height, "900px", "a message landed this cycle: load keeps it");
   await frame.fire("load");
   assert.equal(frame.className, "pc-appview-frame");
   assert.equal(frame.getAttribute("scrolling"), "auto");
@@ -192,4 +195,39 @@ test("#699: applyPageWidth — page layout.width overrides the app default; defa
   const bare = { dataset: bareDataset };
   applyPageWidth(bare, {});
   assert.equal(bare.dataset.pageWidth, "narrow");
+});
+
+test("#700: a cross-origin resize posted before load survives that load", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "https://x.test/e.html", height: "content" } });
+  const frame = frameOf(created);
+  Object.defineProperty(frame, "contentDocument", {
+    get() {
+      throw new Error("SecurityError");
+    },
+  });
+  const win = {};
+  frame.contentWindow = win;
+  applyAppViewResize({ source: win, data: { type: "nano-app-resize", height: 150 } }, [frame]);
+  await frame.fire("load");
+  assert.equal(frame.style.height, "150px");
+  assert.match(frame.className, /pc-appview-frame-content/);
+});
+
+test("#700: the first measurement of short content is not floored at the 24rem fallback", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
+  const frame = frameOf(created);
+  // Like a real document: scrollHeight is at least the viewport, which the fallback class
+  // floors at 384px (24rem) while the sized class floors at 96px.
+  const root = {
+    get scrollHeight() {
+      const floor = frame.className.includes("pc-appview-frame-content") ? 96 : 384;
+      return Math.max(120, floor, Number.parseInt(frame.style.height ?? "0", 10) || 0);
+    },
+    ownerDocument: { body: {} },
+  };
+  frame.contentDocument = { documentElement: root };
+  await frame.fire("load");
+  assert.equal(frame.style.height, "120px");
 });

@@ -235,6 +235,7 @@ function relayAppViewMessage(ev, frames, ctx) {
 // (via ctx.embedded in relayAppViewMessage).
 function installAppViewBridge() {
   window.addEventListener("message", (ev) => {
+    if (applyAppViewResize(ev, APP_VIEW_FRAMES)) return;
     relayAppViewMessage(ev, APP_VIEW_FRAMES, {
       origin: window.location.origin,
       parent: window.parent,
@@ -2809,6 +2810,13 @@ function sameOriginPath(path) {
   return baseRelativeUrl(cleaned); // rebase root-absolute onto the mount root (shared rule)
 }
 
+/** Whether `value` is a CSS height the browser accepts (CSS.supports); assumed valid without CSS.
+ * @param {string} value */
+function isValidCssHeight(value) {
+  const css = /** @type {any} */ (globalThis).CSS;
+  return !css || typeof css.supports !== "function" || css.supports("height", value);
+}
+
 // `appView` (ADR 0057 / #416): mount an embedded App View — an <iframe> hosting a
 // self-contained view document (e.g. the agent cockpit's embed.html) served
 // alongside the page. This is the runtime counterpart of the console's App-View
@@ -2821,6 +2829,11 @@ function renderAppView(node) {
   const p = node.props || {};
   const title = p.title != null ? String(p.title) : "";
   const fill = p.fill === true;
+  // `height` (nano-ide#699): "content" sizes the frame to its embed's content; any other
+  // string is an explicit CSS length (validated by `urban check`, not here). Mutually
+  // exclusive with `fill` (also flagged by `urban check`); `fill` wins if both are set.
+  const height = !fill && typeof p.height === "string" && p.height !== "" ? p.height : "";
+  const contentHeight = height === "content";
   const src = baseRelativeUrl(typeof p.embed === "string" ? p.embed : "");
 
   const frame = /** @type {HTMLIFrameElement} */ (
@@ -2866,6 +2879,19 @@ function renderAppView(node) {
     }
   });
 
+  if (contentHeight) {
+    // Until a measurement (same-origin) or a resize message (cross-origin) lands, the frame
+    // keeps the default 24rem floor AND its inner scrollbar, so a taller embed is never
+    // clipped when sizing is unavailable; setAppViewHeight switches it to the sized state.
+    frame.dataset.height = "content";
+    disposers.push(autoSizeAppView(frame));
+  } else if (height && isValidCssHeight(height)) {
+    // Only drop the 24rem floor for a height the browser accepts: an invalid value is ignored by
+    // the style engine, and clearing the floor would collapse the frame to its native 150px.
+    frame.style.height = height;
+    frame.style.minHeight = "0";
+  }
+
   const section = el("section", { class: "pc-appview" + (fill ? " pc-appview-fill" : "") });
   // Register this frame in the App-View relay set (#518) so the page-level bridge
   // can (a) recognise its outbound postMessages as coming from a known App-View of
@@ -2881,6 +2907,150 @@ function renderAppView(node) {
   if (title) section.append(el("h2", { class: "pc-appview-title" }, title));
   section.append(frame);
   return section;
+}
+
+// Content-sized appView (nano-ide#699). An <iframe> never grows with its content, so for
+// `height: "content"` the host sizes it: for a SAME-ORIGIN embed (the normal case — embeds
+// are served alongside the page) a ResizeObserver on the embed's documentElement mirrors
+// its scroll height onto the frame, re-attached on every frame `load` (navigation inside
+// the frame). A CROSS-ORIGIN embed (contentDocument unreadable) instead posts
+// `{ type: "nano-app-resize", height }` (applyAppViewResize). Neither → the CSS min-height
+// floor stands. Returns the disposer that disconnects the observer and drops the listener,
+// so a switched-away page leaves nothing live.
+/** The minimum content height (px) — a 6rem floor so an empty/loading embed stays visible. */
+const APP_VIEW_MIN_HEIGHT_PX = 96;
+const APP_VIEW_SIZED_CLASS = "pc-appview-frame pc-appview-frame-content";
+/** @param {any} frame */
+function enterAppViewSized(frame) {
+  // Leave the fallback (24rem floor + scrolling) for the sized state (6rem floor).
+  if (frame.className !== APP_VIEW_SIZED_CLASS) frame.className = APP_VIEW_SIZED_CLASS;
+  frame.setAttribute("scrolling", "no");
+}
+/**
+ * Frames sized by a `nano-app-resize` message since their last `load`. A cross-origin embed
+ * may post during parse (before `load` fires), so that `load` must not wipe the size.
+ * @type {WeakSet<any>}
+ */
+const appViewMessageSized = new WeakSet();
+/** @param {any} frame @param {number} h */
+function setAppViewHeight(frame, h) {
+  if (typeof h !== "number" || !Number.isFinite(h) || h < 0) return;
+  enterAppViewSized(frame);
+  frame.style.height = Math.max(APP_VIEW_MIN_HEIGHT_PX, Math.ceil(h)) + "px";
+}
+/** Back to the unsized fallback: the default 24rem floor and an inner scrollbar. @param {any} frame */
+function resetAppViewHeight(frame) {
+  if (frame.className === APP_VIEW_SIZED_CLASS) {
+    frame.className = "pc-appview-frame";
+    frame.setAttribute("scrolling", "auto");
+    frame.style.height = "";
+  }
+}
+/**
+ * The embed's intrinsic content height. documentElement.scrollHeight is never less than
+ * the iframe's viewport, so measuring with the previous height applied could never shrink:
+ * collapse the frame to the floor first, read, and let the caller apply the result — all
+ * in one synchronous task, so nothing paints at the collapsed height.
+ * @param {any} frame @param {any} root
+ */
+function measureAppViewContent(frame, root) {
+  // The fallback class's 24rem min-height would floor the collapsed viewport (and so
+  // scrollHeight) at 384px: switch to the sized class before reading.
+  enterAppViewSized(frame);
+  frame.style.height = APP_VIEW_MIN_HEIGHT_PX + "px";
+  return root.scrollHeight;
+}
+/**
+ * @param {HTMLIFrameElement} frame
+ * @returns {() => void}
+ */
+function autoSizeAppView(frame) {
+  /** @type {any} */
+  let observer = null;
+  /** @type {any} */
+  let mutations = null;
+  const detach = () => {
+    if (observer) { observer.disconnect(); observer = null; }
+    if (mutations) { mutations.disconnect(); mutations = null; }
+  };
+  const attach = () => {
+    detach();
+    const messageSized = appViewMessageSized.has(frame);
+    appViewMessageSized.delete(frame);
+    /** @type {any} */
+    let root = null;
+    try {
+      const d = frame.contentDocument;
+      root = d && d.documentElement;
+    } catch (_e) {
+      root = null; // cross-origin: the embed reports its height via postMessage instead
+    }
+    const RO = /** @type {any} */ (globalThis).ResizeObserver;
+    if (!root || typeof RO !== "function") {
+      // A navigation may land on a document we cannot size: start from the fallback again,
+      // unless the embed already reported its height during this load cycle.
+      // A message before this load cannot be attributed to the incoming document: it may
+      // be the previous document's last report. Keep its height (the incoming document's
+      // pre-load report is the common case) but restore the inner scrollbar, so a stale
+      // size can never clip an unsized document; its next report switches it off again.
+      if (root === null && messageSized) frame.setAttribute("scrolling", "auto");
+      else resetAppViewHeight(frame);
+      return;
+    }
+    const measure = () => {
+      setAppViewHeight(frame, measureAppViewContent(frame, root));
+      // Viewport-relative content (e.g. calc(100vh + 100px)) grows with the frame, so the
+      // applied height can still clip it: restore the inner scrollbar when it overflows.
+      if (root.scrollHeight > (Number.parseInt(frame.style.height, 10) || 0)) frame.setAttribute("scrolling", "auto");
+    };
+    observer = new RO(measure);
+    observer.observe(root);
+    const body = root.ownerDocument && root.ownerDocument.body;
+    if (body) observer.observe(body);
+    // With fixed-height roots (html,body{height:100%}) descendants can grow without
+    // resizing either observed box, so any DOM change inside the embed re-measures too.
+    const MO = /** @type {any} */ (globalThis).MutationObserver;
+    if (typeof MO === "function") {
+      mutations = new MO(measure);
+      mutations.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+    }
+    measure();
+  };
+  frame.addEventListener("load", attach);
+  return () => {
+    frame.removeEventListener("load", attach);
+    detach();
+  };
+}
+
+// Cross-origin leg of the content-sized appView: accept `{ type: "nano-app-resize", height }`
+// ONLY from a known App-View frame of this page (the same membership trust check as the
+// relay) that opted into `height: "content"`. Returns true when the message was a resize
+// (handled or rejected), so the bridge never relays it across to sibling App-Views.
+/**
+ * @param {{ source: any, data: any }} ev
+ * @param {Iterable<any>} frames
+ * @returns {boolean}
+ */
+function applyAppViewResize(ev, frames) {
+  const data = ev.data;
+  if (!data || data.type !== "nano-app-resize") return false;
+  for (const f of frames) {
+    if (f.contentWindow && f.contentWindow === ev.source) {
+      if (f.dataset && f.dataset.height === "content") {
+        // Validate the wire value itself, never a coerced one: Number(null|""|false) is 0,
+        // which would shrink the frame and clip it. Anything but a finite, non-negative
+        // number is ignored and the frame keeps its current (unsized fallback) state.
+        const h = data.height;
+        if (typeof h === "number" && Number.isFinite(h) && h >= 0) {
+          setAppViewHeight(f, h);
+          appViewMessageSized.add(f);
+        }
+      }
+      break;
+    }
+  }
+  return true;
 }
 
 // The browser renderer's dispatch table: the runtime source of truth for which
@@ -2998,6 +3168,17 @@ function pickNodes(doc) {
   return (doc && doc.nodes) || [];
 }
 
+// Page width (nano-ide#699): the page's `layout.width` overrides the app default the shell
+// stamped on <body data-page-width-default> (`surfaces.pages.pageWidth`). The CSS keys on
+// `data-page-width` (narrow = 64rem, wide = 96rem, full = uncapped); an unknown value
+// matches no rule, so it degrades to the narrow default.
+/** @param {any} body @param {any} doc */
+function applyPageWidth(body, doc) {
+  if (!body || !body.dataset) return;
+  const own = doc && doc.layout && typeof doc.layout.width === "string" ? doc.layout.width : "";
+  body.dataset.pageWidth = own || body.dataset.pageWidthDefault || "narrow";
+}
+
 // Render the page named by the current hash route. A rail nav is lifted into a
 // left <aside> and the rest of the nodes flow into a content column; otherwise
 // (bar nav or none) nodes render in document order. Re-runs on every hashchange,
@@ -3012,6 +3193,7 @@ async function renderPage() {
     const doc = await getJSON("/app/pages/" + encodeURIComponent(CURRENT));
     if (mySeq !== renderSeq) return;
     document.title = (doc && doc.title) || "Urban App";
+    applyPageWidth(document.body, doc);
     const nodes = pickNodes(doc);
     const built = nodes.map((n) => ({ n, node: makeCollapsible(n, (/** @type {Record<string, Renderer>} */ (RENDERERS)[n.type] || (() => el("div")))(n)) }));
     const rail = built.find((b) => b.n.type === "nav" && b.n.props && b.n.props.variant === "rail");
@@ -3059,4 +3241,4 @@ function boot() {
 // renderer functions / RENDERERS registry can be imported directly.
 if (typeof document !== "undefined" && document.getElementById("page")) boot();
 
-export { RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };
+export { RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, applyAppViewResize, autoSizeAppView, applyPageWidth, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };

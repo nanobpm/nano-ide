@@ -132,7 +132,7 @@ Global flags:
 Engine address: $CAMUNDA_REST_ADDRESS (default http://localhost:8080/v2).
 `;
 
-async function cmdCheck(f: Flags): Promise<number> {
+export async function cmdCheck(f: Flags): Promise<number> {
   const { selectHost } = await import("./runtime/adapters/detect.ts");
   const { loadManifest } = await import("./runtime/core/manifest.ts");
   const { collectManifestIssues } = await import("./runtime/core/validate.ts");
@@ -141,6 +141,25 @@ async function cmdCheck(f: Flags): Promise<number> {
   const host = selectHost({ cwd: f.root });
   const manifest = await loadManifest(host, f.manifest);
   const issues = collectManifestIssues(manifest);
+  // Page documents (nano-ide#699): validate each `*.page.json`'s layout knobs when the
+  // pages surface is enabled, so an unknown `layout.width` / `appView.height` fails here.
+  const pagesDecl = manifest?.surfaces?.pages;
+  if (pagesDecl?.enabled) {
+    const { collectPageIssues } = await import("./runtime/core/page-layout.ts");
+    const dir = typeof pagesDecl.pagesDir === "string" ? pagesDecl.pagesDir : "pages";
+    const names = (await host.listDir(dir).catch(() => [])).filter((n) => n.endsWith(".page.json")).sort();
+    for (const name of names) {
+      const file = `${dir}/${name}`;
+      let doc: unknown;
+      try {
+        doc = JSON.parse(await host.readTextFile(file));
+      } catch (e) {
+        issues.push({ path: file, message: `unreadable page JSON: ${e instanceof Error ? e.message : String(e)}` });
+        continue;
+      }
+      issues.push(...collectPageIssues(doc, file));
+    }
+  }
   if (issues.length === 0) {
     console.log(`✔ ${manifest.name ?? manifest.id} — manifest is valid`);
     return 0;

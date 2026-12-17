@@ -10,6 +10,7 @@
 
 import schema from "@nanobpm/nano-app-schema/schema" with { type: "json" };
 import { isRecord } from "./guards.ts";
+import { collectPageWidthDefaultIssues } from "./page-layout.ts";
 import { BIND_MODES, NETWORK_KEYS, isBindMode, isConfiguredStatusSelector } from "./manifest.ts";
 import type { AppManifest } from "./manifest.ts";
 import {
@@ -466,6 +467,9 @@ export function collectManifestIssues(m: unknown): ValidationIssue[] {
     });
   }
 
+  // — Page layout (nano-ide#699): the app-wide page-width default. Runtime-side until the
+  // schema owns it (the schema's pagesSurface would otherwise reject the key). —
+  if (isRecord(obj.surfaces)) issues.push(...collectPageWidthDefaultIssues(obj.surfaces.pages));
   return issues;
 }
 

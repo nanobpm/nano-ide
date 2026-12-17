@@ -17,6 +17,11 @@ export class FakeElement {
   name = "";
   id = "";
   listeners: Record<string, Array<(ev: unknown) => unknown>> = {};
+  style: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  /** The iframe's document (set by a test to model a same-origin embed). */
+  contentDocument: unknown = null;
+  contentWindow: unknown = null;
   private _value = "";
 
   // Model the one piece of native value sanitization the renderer depends on:
@@ -46,6 +51,13 @@ export class FakeElement {
   }
   addEventListener(type: string, fn: (ev: unknown) => unknown): void {
     (this.listeners[type] ||= []).push(fn);
+  }
+  removeEventListener(type: string, fn: (ev: unknown) => unknown): void {
+    this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn);
+  }
+  /** Total live listeners across every event type (a teardown-leak probe). */
+  listenerCount(): number {
+    return Object.values(this.listeners).reduce((n, l) => n + l.length, 0);
   }
   async fire(type: string, ev: unknown = { preventDefault() {}, stopPropagation() {} }): Promise<void> {
     for (const fn of this.listeners[type] || []) await fn(ev);

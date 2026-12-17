@@ -758,3 +758,13 @@ test("a managed VIEW name colliding with another binding's base table is flagged
     ),
   );
 });
+
+test("#699: surfaces.pages.pageWidth must be a known page width", () => {
+  const ok = { ...valid, surfaces: { pages: { enabled: true, pageWidth: "wide" } } };
+  assert.deepEqual(collectManifestIssues(ok), []);
+  const bad = { ...valid, surfaces: { pages: { enabled: true, pageWidth: "huge" } } };
+  assert.deepEqual(
+    collectManifestIssues(bad).map((i) => i.path),
+    ["surfaces.pages.pageWidth"],
+  );
+});

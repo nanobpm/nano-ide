@@ -37,6 +37,8 @@ import { completeUserTaskResponse, resolveFormResponse, taskVariablesResponse } 
 import { quoteIdent } from "./gateway.ts";
 import { RENDERER_JS } from "./runtime.gen.ts";
 import { isSqlIdentifier } from "../read-model.ts";
+import { PAGE_WIDTH_DEFAULT, isPageWidth } from "../page-layout.ts";
+import type { PageWidth } from "../page-layout.ts";
 
 /** The app-wide dataGrid layout (`surfaces.pages.gridLayout`, nano-ide#572). */
 export type GridLayout = "auto" | "cards";
@@ -66,6 +68,11 @@ export interface PagesOptions {
    * fixed-max-width shell would otherwise clip wide grids.
    */
   gridLayout?: GridLayout;
+  /**
+   * The app-wide page-width default (`surfaces.pages.pageWidth`, nano-ide#699): `"narrow"`
+   * (64rem, default), `"wide"` (96rem) or `"full"` (uncapped). A page's `layout.width` overrides it.
+   */
+  pageWidth?: PageWidth;
   /** Max rows a `dataGrid` fetch returns. Default 200. */
   rowLimit?: number;
   /** The injected default datasource name (the alias apps bind to). Default `app`. */
@@ -302,7 +309,7 @@ export function createPagesRoutes(opts: PagesOptions, deps: PagesDeps): Route[] 
       existsAsset(`${pagesDir}/app.css`),
       existsAsset(`${pagesDir}/app.js`),
     ]);
-    const res = html(rendererShell(homePage, opts.apiDocsPath, opts.gridLayout ?? "auto", { appCss, appJs }, opts.auth === true));
+    const res = html(rendererShell(homePage, opts.apiDocsPath, opts.gridLayout ?? "auto", opts.pageWidth ?? PAGE_WIDTH_DEFAULT, { appCss, appJs }, opts.auth === true));
     res.headers = { ...res.headers, "cache-control": "no-cache" };
     return res;
   };
@@ -700,6 +707,7 @@ export function mountPages(ctx: RuntimeContext, app: AppApi): PagesHandle {
     pagesDir: typeof decl.pagesDir === "string" ? decl.pagesDir : undefined,
     homePage: typeof decl.homePage === "string" ? decl.homePage : undefined,
     gridLayout: parseGridLayout(decl.gridLayout),
+    pageWidth: readPageWidth(decl),
     rowLimit: typeof decl.rowLimit === "number" ? decl.rowLimit : undefined,
     sourceName: typeof decl.sourceName === "string" ? decl.sourceName : undefined,
     // Link the shell's "API docs" badge to the app's Swagger UI when it declares an `api`
@@ -785,6 +793,12 @@ export const AUTH_SHELL_JS = `${CSRF_FETCH_JS}
     .catch(function () {});
 })();`;
 
+/** Read the runtime-side `surfaces.pages.pageWidth` (not yet in the schema's PagesSurface type). */
+function readPageWidth(decl: object): PageWidth | undefined {
+  const v: unknown = Reflect.get(decl, "pageWidth");
+  return isPageWidth(v) ? v : undefined;
+}
+
 function escapeAttr(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -793,6 +807,7 @@ function rendererShell(
   homePage: string,
   apiDocsPath: string | undefined,
   gridLayout: GridLayout,
+  pageWidth: PageWidth,
   app: { appCss: boolean; appJs: boolean } = { appCss: false, appJs: false },
   auth = false,
 ): string {
@@ -822,7 +837,7 @@ function rendererShell(
   <title>Urban App</title>
   <style>${RENDERER_CSS}</style>${app.appCss ? '\n  <link rel="stylesheet" href="./app.css" />' : ""}
 </head>
-<body data-grid-layout="${gridLayout}">${apiDocsBadge}${auth ? `\n  <div class="pc-user" id="pc-user" hidden></div>\n  <script>${AUTH_SHELL_JS}</script>` : ""}
+<body data-grid-layout="${gridLayout}" data-page-width-default="${pageWidth}" data-page-width="${pageWidth}">${apiDocsBadge}${auth ? `\n  <div class="pc-user" id="pc-user" hidden></div>\n  <script>${AUTH_SHELL_JS}</script>` : ""}
   <main id="page" data-home="${escapeAttr(homePage)}"><p class="pc-empty">Loading…</p></main>
   <script>${FORMJS_JS}</script>
   <script type="module" src=".${RUNTIME_JS_PATH}"></script>${app.appJs ? '\n  <script type="module" src="./app.js"></script>' : ""}
@@ -944,6 +959,11 @@ const RENDERER_CSS = `
 :root { --pc-edge:var(--nano-edge); --pc-accent:var(--nano-accent); }
 * { box-sizing: border-box; }
 body { margin:0; font:15px/1.5 system-ui,sans-serif; padding:2rem; max-width:64rem; margin-inline:auto; background:var(--nano-app); color:var(--nano-text); }
+/* Page width (nano-ide#699): page layout.width / surfaces.pages.pageWidth. narrow = the 64rem
+   default above; the padding stays in every mode. The rail layout (.pc-layout) is a child of
+   body, so it follows the same cap. */
+body[data-page-width="wide"] { max-width:96rem; }
+body[data-page-width="full"] { max-width:none; }
 .pc-empty { color:var(--nano-text-faint); }
 .pc-apidocs { position:fixed; top:.75rem; right:.75rem; z-index:10; font-size:.8rem; text-decoration:none; padding:.3rem .6rem; border:1px solid var(--nano-edge); border-radius:999px; background:var(--nano-panel); color:var(--nano-text-muted); }
 .pc-user { position:fixed; top:.75rem; right:7rem; z-index:10; display:flex; gap:.4rem; align-items:center; font-size:.8rem; padding:.3rem .6rem; border:1px solid var(--nano-edge); border-radius:999px; background:var(--nano-panel); color:var(--nano-text-muted); }
@@ -1104,6 +1124,10 @@ table.pc-grid th { font-weight:600; color:var(--nano-text-muted); }
 .pc-appview { margin:1rem 0; }
 .pc-appview-title { font-size:.8rem; font-weight:600; color:var(--nano-text-muted); text-transform:uppercase; letter-spacing:.03em; margin:0 0 .35rem; }
 .pc-appview-frame { display:block; width:100%; min-height:24rem; border:1px solid var(--nano-edge); border-radius:.6rem; background:var(--nano-inset); }
+/* height:"content" (nano-ide#699): the host sizes the frame to its embed's scroll height
+   (autoSizeAppView) once a measurement lands; then a 6rem floor and no inner scrollbar.
+   content-box so the measured content height excludes the frame border. */
+.pc-appview-frame-content { min-height:6rem; overflow:hidden; box-sizing:content-box; }
 .pc-appview-fill { display:flex; flex-direction:column; min-height:min(80vh,48rem); }
 .pc-appview-fill .pc-appview-frame { flex:1 1 auto; min-height:0; }
 /* When a fill appView is ALSO collapsible, makeCollapsible reparents the iframe into a

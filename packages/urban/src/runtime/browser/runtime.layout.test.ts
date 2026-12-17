@@ -142,6 +142,22 @@ test("#699: a viewport-coupled scrollHeight still lets the frame shrink", async 
   assert.equal(frame.style.height, "200px");
 });
 
+test("#699: viewport-relative content that still overflows after sizing restores scrolling", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
+  const frame = frameOf(created);
+  // height: calc(100vh + 100px) — content always exceeds the viewport by 100px.
+  const root = {
+    get scrollHeight() { return (Number.parseInt(frame.style.height ?? "0", 10) || 0) + 100; },
+    ownerDocument: { body: {} },
+  };
+  frame.contentDocument = { documentElement: root };
+  await frame.fire("load");
+  assert.equal(frame.getAttribute("scrolling"), "auto", "unbounded content keeps an inner scrollbar");
+  for (const ro of FakeRO.live) ro.cb();
+  assert.equal(frame.getAttribute("scrolling"), "auto", "re-measure keeps the scrollbar");
+});
+
 test("#699: DOM changes under fixed-height roots re-measure via MutationObserver", async (t) => {
   const created = setup(t);
   const mos: { cb: () => void; disconnected: boolean }[] = [];

@@ -2988,7 +2988,12 @@ function autoSizeAppView(frame) {
       else resetAppViewHeight(frame);
       return;
     }
-    const measure = () => setAppViewHeight(frame, measureAppViewContent(frame, root));
+    const measure = () => {
+      setAppViewHeight(frame, measureAppViewContent(frame, root));
+      // Viewport-relative content (e.g. calc(100vh + 100px)) grows with the frame, so the
+      // applied height can still clip it: restore the inner scrollbar when it overflows.
+      if (root.scrollHeight > (Number.parseInt(frame.style.height, 10) || 0)) frame.setAttribute("scrolling", "auto");
+    };
     observer = new RO(measure);
     observer.observe(root);
     const body = root.ownerDocument && root.ownerDocument.body;

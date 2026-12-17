@@ -2810,7 +2810,8 @@ function sameOriginPath(path) {
   return baseRelativeUrl(cleaned); // rebase root-absolute onto the mount root (shared rule)
 }
 
-/** Whether `value` is a CSS height the browser accepts (CSS.supports); assumed valid without CSS. */
+/** Whether `value` is a CSS height the browser accepts (CSS.supports); assumed valid without CSS.
+ * @param {string} value */
 function isValidCssHeight(value) {
   const css = /** @type {any} */ (globalThis).CSS;
   return !css || typeof css.supports !== "function" || css.supports("height", value);

@@ -2810,6 +2810,12 @@ function sameOriginPath(path) {
   return baseRelativeUrl(cleaned); // rebase root-absolute onto the mount root (shared rule)
 }
 
+/** Whether `value` is a CSS height the browser accepts (CSS.supports); assumed valid without CSS. */
+function isValidCssHeight(value) {
+  const css = /** @type {any} */ (globalThis).CSS;
+  return !css || typeof css.supports !== "function" || css.supports("height", value);
+}
+
 // `appView` (ADR 0057 / #416): mount an embedded App View — an <iframe> hosting a
 // self-contained view document (e.g. the agent cockpit's embed.html) served
 // alongside the page. This is the runtime counterpart of the console's App-View
@@ -2878,7 +2884,9 @@ function renderAppView(node) {
     // clipped when sizing is unavailable; setAppViewHeight switches it to the sized state.
     frame.dataset.height = "content";
     disposers.push(autoSizeAppView(frame));
-  } else if (height) {
+  } else if (height && isValidCssHeight(height)) {
+    // Only drop the 24rem floor for a height the browser accepts: an invalid value is ignored by
+    // the style engine, and clearing the floor would collapse the frame to its native 150px.
     frame.style.height = height;
     frame.style.minHeight = "0";
   }

@@ -276,3 +276,17 @@ test("#700: the first measurement of short content is not floored at the 24rem f
   await frame.fire("load");
   assert.equal(frame.style.height, "120px");
 });
+
+test("#700: an invalid CSS height keeps the default 24rem minimum (not cleared)", (t) => {
+  const created = setup(t);
+  const prior = Reflect.getOwnPropertyDescriptor(globalThis, "CSS");
+  Reflect.set(globalThis, "CSS", { supports: (_p: string, v: string) => v !== "tall" });
+  t.after(() => {
+    if (prior) Reflect.defineProperty(globalThis, "CSS", prior);
+    else Reflect.deleteProperty(globalThis, "CSS");
+  });
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "tall" } });
+  const bad = frameOf(created);
+  assert.notEqual(bad.style.minHeight, "0", "invalid height must not drop the floor");
+  assert.equal(bad.style.height ?? "", "", "invalid height is not applied");
+});

@@ -7,6 +7,7 @@ import type { AppManifest } from "../manifest.ts";
 import { DataLayer, type ProvisionedSource } from "./datasource.ts";
 import { mountWorkers, sdkDecisionEvaluator, WorkerSettlementError, type AppJobHandler } from "./workers.ts";
 import { fakeScheduler } from "./scheduler.test-utils.ts";
+import type { SchedulerDeps } from "./scheduler.ts";
 import { makeGateway } from "./gateway.ts";
 import { LineageStore } from "./lineage-store.ts";
 import {
@@ -644,6 +645,48 @@ test("stop() cancels a handler parked on a virtual-clock wait instead of hanging
   await handle.stop();
   await assert.rejects(Promise.resolve(done), "the parked wait is cancelled, unwinding the handler");
   assert.equal(sched.pending(), 0, "the cancelled wait disarms its virtual timer");
+});
+
+test("mountWorkers keeps a class-based SchedulerDeps' prototype methods and receiver (issue #449)", async () => {
+  // A valid SchedulerDeps may be a class instance whose methods live on the prototype and use
+  // `this`; spreading it would drop those methods and rebind the receiver.
+  class ClassScheduler implements SchedulerDeps {
+    private t = 1_000;
+    private timers = new Map<number, () => void>();
+    private seq = 0;
+    setTimer(fn: () => void, _delayMs: number): unknown {
+      const id = ++this.seq;
+      this.timers.set(id, fn);
+      return id;
+    }
+    clearTimer(handle: unknown): void {
+      if (typeof handle === "number") this.timers.delete(handle);
+    }
+    now(): number {
+      return this.t;
+    }
+    pending(): number {
+      return this.timers.size;
+    }
+  }
+  let observedNow = -1;
+  const parked: AppJobHandler = async (_job, appApi) => {
+    observedNow = appApi.now();
+    await appApi.wait(60_000);
+    return {};
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "parked", handler: "workers/parked.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: parked });
+  const sched = new ClassScheduler();
+  const handle = await mountWorkers(ctx, makeApp(), sched);
+  const done = engine.deliver("parked", { jobKey: "j1", jobType: "parked", processInstanceKey: "pi", variables: {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(observedNow, 1_000, "app.now() reads the class scheduler's clock via its receiver");
+  assert.equal(sched.pending(), 1, "app.wait() arms a timer on the class scheduler");
+  await handle.stop();
+  await assert.rejects(Promise.resolve(done), "stop() cancels the parked wait");
+  assert.equal(sched.pending(), 0, "the cancelled wait disarms its timer via the class scheduler");
 });
 
 test("stop() called from inside a handler does not dead-await that handler (issue #449)", async () => {

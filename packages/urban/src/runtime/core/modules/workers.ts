@@ -288,8 +288,12 @@ export async function mountWorkers(
   // bound to it (composed with any scheduler shutdown signal) so a handler parked on a virtual-clock
   // wait unwinds at teardown instead of wedging `stop()` on a timer no one will advance.
   const stopping = new AbortController();
+  // Delegate through the original object rather than spreading it: a class-based SchedulerDeps keeps
+  // its methods on the prototype and relies on `this`, both of which a spread would lose.
   const clock = schedulerClock({
-    ...sched,
+    setTimer: (fn, delayMs) => sched.setTimer(fn, delayMs),
+    clearTimer: (handle) => sched.clearTimer(handle),
+    now: () => sched.now(),
     signal: sched.signal ? AbortSignal.any([sched.signal, stopping.signal]) : stopping.signal,
   });
   const clockedApp: AppApi = { ...app, now: clock.now, wait: clock.wait };

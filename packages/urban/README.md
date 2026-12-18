@@ -532,7 +532,7 @@ handler can call `viewerTimeZone(req)`. Bucket in JS with `localDay` (SQLite has
 ```ts
 import { defineOperation, localDay } from "@nanobpm/urban/runtime";
 
-export default defineOperation(async ({ viewerTimeZone }) => {
+export default defineOperation("mergedPerDay", async ({ viewerTimeZone }) => {
   const rows = await loadMergedPulls(); // your read of the datasource
   const perDay: Record<string, number> = {};
   for (const r of rows) {

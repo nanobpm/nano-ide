@@ -1,7 +1,7 @@
 // Unit + end-to-end tests for the shared test runner (scripts/run-tests.mjs,
 // scripts/lib/test-runner.mjs) — nano-ide#730.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import {
 	buildClosure,
 	buildOutput,
+	ensureBuilds,
 	findTestFiles,
 	globToRegExp,
 	isBuildFresh,
@@ -291,5 +292,78 @@ test("cancelling the runner (SIGTERM) kills active test process groups and stops
 		await new Promise((r) => setTimeout(r, 300));
 		assert.throws(() => process.kill(testPid, 0), /ESRCH/);
 		assert.doesNotMatch(out, /b\.test\.mjs/);
+	});
+});
+
+// A two-package repo (b depends on a) whose builds really run: each build
+// copies src/index.js to dist/index.js and appends its name to build.log; a
+// package whose src contains "BROKEN" emits its output and THEN fails, like
+// tsc without noEmitOnError.
+const BUILD_SCRIPT = `
+const fs = require("node:fs");
+fs.mkdirSync("dist", { recursive: true });
+const src = fs.readFileSync("src/index.js", "utf8");
+fs.writeFileSync("dist/index.js", src);
+fs.appendFileSync("../../build.log", require("./package.json").name + "\\n");
+if (src.includes("BROKEN")) process.exit(1);
+`;
+function fakeRepo(dir) {
+	for (const [name, deps] of [["a", {}], ["b", { a: "*" }]]) {
+		const pkg = join(dir, "packages", name);
+		mkdirSync(join(pkg, "src"), { recursive: true });
+		writeFileSync(join(pkg, "package.json"), JSON.stringify({ name, main: "./dist/index.js", scripts: { build: "node build.cjs" }, dependencies: deps }));
+		writeFileSync(join(pkg, "build.cjs"), BUILD_SCRIPT);
+		writeFileSync(join(pkg, "src", "index.js"), "ok");
+		const old = new Date(Date.now() - 60_000);
+		for (const f of ["package.json", "src/index.js", "src"]) utimesSync(join(pkg, f), old, old);
+	}
+	const workspaces = readWorkspaces(dir);
+	const self = workspaces.find((w) => w.name === "b");
+	const run = (env = {}) =>
+		ensureBuilds({
+			self,
+			workspaces,
+			includeSelf: true,
+			env,
+			build: (w) => execFileSync(process.execPath, ["build.cjs"], { cwd: w.dir, stdio: "ignore" }),
+		});
+	const log = () => (existsSync(join(dir, "build.log")) ? readFileSync(join(dir, "build.log"), "utf8").trim().split("\n") : []);
+	return { run, log };
+}
+
+test("ensureBuilds: missing deps build in order, and a second run reuses the outputs", async () => {
+	await withTmp((dir) => {
+		const { run, log } = fakeRepo(dir);
+		assert.deepEqual(run(), { ok: true, built: ["a", "b"] });
+		assert.deepEqual(log(), ["a", "b"]);
+		assert.deepEqual(run(), { ok: true, built: [] });
+		assert.deepEqual(log(), ["a", "b"]);
+	});
+});
+
+test("ensureBuilds: TEST_BUILD=0 reports the stale set and builds nothing", async () => {
+	await withTmp((dir) => {
+		const { run, log } = fakeRepo(dir);
+		const r = run({ TEST_BUILD: "0" });
+		assert.equal(r.ok, false);
+		assert.match(r.ok ? "" : r.message, /\(a, b\)[\s\S]*npm run build/);
+		assert.deepEqual(log(), []);
+	});
+});
+
+test("ensureBuilds: a failed build that emitted output is not trusted as fresh next run", async () => {
+	await withTmp((dir) => {
+		const { run, log } = fakeRepo(dir);
+		const src = join(dir, "packages", "a", "src", "index.js");
+		writeFileSync(src, "BROKEN");
+		utimesSync(src, new Date(Date.now() - 30_000), new Date(Date.now() - 30_000));
+		const first = run();
+		assert.equal(first.ok, false);
+		assert.ok(existsSync(join(dir, "packages", "a", "dist", "index.js")), "the failed build emitted output");
+		assert.equal(run().ok, false, "the next run rebuilds a instead of skipping it");
+		assert.deepEqual(log(), ["a", "a"]);
+		writeFileSync(src, "fixed");
+		assert.deepEqual(run(), { ok: true, built: ["a", "b"] });
+		assert.deepEqual(run(), { ok: true, built: [] });
 	});
 });

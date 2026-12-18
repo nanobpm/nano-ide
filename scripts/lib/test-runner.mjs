@@ -6,7 +6,7 @@
 // cannot cap parallelism from outside: the cap must live here.
 
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, relative, sep } from "node:path";
 import { topologicalBuildOrder } from "./build-order.mjs";
@@ -341,6 +341,9 @@ function newestSourceMtime(dir) {
  */
 export function isBuildFresh(ws) {
 	if (!ws.hasBuild || !ws.output) return true;
+	// A build that failed may still have emitted output (tsc without
+	// noEmitOnError): its timestamp proves nothing until a build succeeds.
+	if (existsSync(buildFailedMarker(ws))) return false;
 	const out = join(ws.dir, ws.output);
 	if (!existsSync(out)) return false;
 	return statSync(out).mtimeMs >= newestSourceMtime(ws.dir);
@@ -373,4 +376,58 @@ export function testsNeedOwnBuild(dir, name, files) {
  */
 export function requiredBuilds(self, workspaces, includeSelf) {
 	return buildClosure(self.name, workspaces).filter((w) => includeSelf || w.name !== self.name);
+}
+
+/**
+ * Marker recording that the runner's last build of `ws` failed. It lives under
+ * the package's (gitignored) node_modules cache, never next to the output.
+ *
+ * @param {Workspace} ws
+ */
+export function buildFailedMarker(ws) {
+	return join(ws.dir, "node_modules", ".cache", "run-tests", "build-failed");
+}
+
+/**
+ * Build every stale workspace `self`'s tests need, in build order. A failed
+ * build leaves a marker so its (possibly emitted) output is never trusted as
+ * fresh; a successful one clears it. With `env.TEST_BUILD === "0"` nothing is
+ * built and a stale set is an error.
+ *
+ * @param {{
+ *   self: Workspace,
+ *   workspaces: Workspace[],
+ *   includeSelf: boolean,
+ *   env: Record<string, string | undefined>,
+ *   build: (ws: Workspace) => void,
+ *   log?: (msg: string) => void,
+ * }} opts
+ * @returns {{ ok: true, built: string[] } | { ok: false, message: string }}
+ */
+export function ensureBuilds({ self, workspaces, includeSelf, env, build, log = () => {} }) {
+	const stale = requiredBuilds(self, workspaces, includeSelf).filter((w) => !isBuildFresh(w));
+	if (stale.length === 0) return { ok: true, built: [] };
+	const names = stale.map((w) => w.name).join(", ");
+	if (env.TEST_BUILD === "0") {
+		return {
+			ok: false,
+			message: `${self.name}'s tests need built workspace outputs that are missing or stale (${names}).\nRun \`npm run build\` first.`,
+		};
+	}
+	log(`building ${names} (output missing, older than sources, or last build failed)`);
+	/** @type {string[]} */
+	const built = [];
+	for (const w of stale) {
+		const marker = buildFailedMarker(w);
+		try {
+			build(w);
+		} catch {
+			mkdirSync(join(marker, ".."), { recursive: true });
+			writeFileSync(marker, `${new Date().toISOString()}\n`);
+			return { ok: false, message: `building ${w.name} failed; fix the build (\`npm run build -w ${w.name}\`) before testing.` };
+		}
+		rmSync(marker, { force: true });
+		built.push(w.name);
+	}
+	return { ok: true, built };
 }

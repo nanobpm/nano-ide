@@ -20,11 +20,10 @@ import {
 	DEFAULT_FILE_TIMEOUT_MS,
 	DEFAULT_TEST_TIMEOUT_MS,
 	findTestFiles,
-	isBuildFresh,
+	ensureBuilds,
 	killActiveTestGroups,
 	positiveIntEnv,
 	readWorkspaces,
-	requiredBuilds,
 	resolveConcurrency,
 	runPool,
 	runTestFile,
@@ -57,27 +56,18 @@ if (files.length === 0) {
 const workspaces = readWorkspaces(repoRoot);
 const self = workspaces.find((w) => resolve(w.dir) === resolve(cwd));
 if (self) {
-	const stale = requiredBuilds(self, workspaces, testsNeedOwnBuild(cwd, self.name, files)).filter((w) => !isBuildFresh(w));
-	if (stale.length > 0) {
-		const names = stale.map((w) => w.name).join(", ");
-		if (env.TEST_BUILD === "0") {
-			console.error(
-				`run-tests: ${self.name}'s tests need built workspace outputs that are missing or stale (${names}).\nRun \`npm run build\` first.`,
-			);
-			process.exit(1);
-		}
-		console.error(`run-tests: building ${names} (output missing or older than sources)`);
-		for (const w of stale) {
-			try {
-				execFileSync("npm", ["run", "build", "-w", w.name], {
-					cwd: repoRoot,
-					stdio: ["ignore", "inherit", "inherit"],
-				});
-			} catch {
-				console.error(`run-tests: building ${w.name} failed; fix the build (\`npm run build -w ${w.name}\`) before testing.`);
-				process.exit(1);
-			}
-		}
+	const result = ensureBuilds({
+		self,
+		workspaces,
+		includeSelf: testsNeedOwnBuild(cwd, self.name, files),
+		env,
+		build: (w) =>
+			execFileSync("npm", ["run", "build", "-w", w.name], { cwd: repoRoot, stdio: ["ignore", "inherit", "inherit"] }),
+		log: (msg) => console.error(`run-tests: ${msg}`),
+	});
+	if (!result.ok) {
+		console.error(`run-tests: ${result.message}`);
+		process.exit(1);
 	}
 }
 

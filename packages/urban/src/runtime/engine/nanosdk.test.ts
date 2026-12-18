@@ -2323,3 +2323,36 @@ test("close() does not re-await a worker whose unsubscribe is already draining (
   release();
   await unsubscribing;
 });
+
+test("close() skips a worker unsubscribed while it was draining an earlier one (issue #449 self-stop)", async () => {
+  let releaseFirst!: () => void;
+  const firstDrain = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondDrain = new Promise<void>(() => {}); // owned by unsubscribe; never re-awaited by close()
+  const stops: number[] = [];
+  let n = 0;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      const id = n++;
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          stops.push(id);
+          return id === 0 ? firstDrain : secondDrain;
+        },
+      };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("a", () => ({}));
+  const second = await engine.registerWorker("b", () => ({}));
+  const closing = engine.close().then(() => "closed");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  void second.unsubscribe(); // ownership of worker b's drain transfers to unsubscribe()
+  releaseFirst();
+  const closed = await Promise.race([closing, new Promise((resolve) => setTimeout(() => resolve("hung"), 200))]);
+  assert.equal(closed, "closed");
+  assert.deepEqual(stops, [0, 1]);
+});

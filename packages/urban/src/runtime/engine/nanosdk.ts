@@ -1879,7 +1879,8 @@ export class SdkEngineClient implements EngineClient {
     // Only workers nobody is already draining: an unsubscribed worker's (bounded) drain is owned by
     // its unsubscribe caller, see `registerWorker`.
     for (const w of [...this.workers]) {
-      this.workers.delete(w);
+      // A worker unsubscribed while an earlier one drained is now owned by that unsubscribe.
+      if (!this.workers.delete(w)) continue;
       await this.stopWorker(w);
     }
     try {

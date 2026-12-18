@@ -934,3 +934,86 @@ test("a wedged unsubscribe is bounded by the settlement deadline (issue #449)", 
   const handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 20 });
   await assert.rejects(handle.stop(), WorkerSettlementError);
 });
+
+/** Per-subscription draining engine: each unsubscribe drains only its OWN job type's deliveries,
+ *  and a job type in `hangTypes` never finishes draining (a wedged transport for that subscription). */
+class PerTypeDrainingEngine extends MiniEngine {
+  inFlight = new Map<string, Set<Promise<unknown>>>();
+  hangTypes = new Set<string>();
+  override async registerWorker(
+    jobType: string,
+    handler: JobHandler,
+    options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
+  ): Promise<WorkerSubscription> {
+    const mine = new Set<Promise<unknown>>();
+    this.inFlight.set(jobType, mine);
+    const tracked: JobHandler = (job) => {
+      const p = Promise.resolve().then(() => handler(job));
+      mine.add(p);
+      void p.finally(() => mine.delete(p)).catch(() => {});
+      return p;
+    };
+    await super.registerWorker(jobType, tracked, options);
+    return {
+      jobType,
+      unsubscribe: async () => {
+        if (this.hangTypes.has(jobType)) await new Promise<never>(() => {});
+        await Promise.allSettled([...mine]);
+        this.workers.delete(jobType);
+      },
+    };
+  }
+}
+
+test("a self-stopping handler does not exempt an unrelated wedged unsubscribe from the deadline (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  let stopErr: unknown;
+  const selfStopping: AppJobHandler = async () => {
+    try {
+      await handle.stop();
+    } catch (err) {
+      stopErr = err;
+    }
+    return {};
+  };
+  const engine = new PerTypeDrainingEngine();
+  engine.hangTypes.add("idle");
+  const { ctx } = makeCtx(
+    {
+      workers: [
+        { taskType: "self", handler: "workers/self.ts" },
+        { taskType: "idle", handler: "workers/idle.ts" },
+      ],
+    },
+    engine,
+  );
+  ctx.host.importModule = async (p: string) => ({ default: p.includes("self") ? selfStopping : async () => ({}) });
+  ctx.host.createAsyncStore = await alsStoreFactory();
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 30 });
+  await engine.deliver("self", { jobKey: "j1", jobType: "self", processInstanceKey: "pi", variables: {} });
+  // Pre-fix the self-stop returned at once, leaving the unrelated "idle" subscription live.
+  assert.ok(stopErr instanceof WorkerSettlementError, "the unrelated wedged drain must stay inside the deadline");
+});
+
+test("a self-stopping handler's own draining subscription is still exempt alongside healthy peers (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  const selfStopping: AppJobHandler = async () => {
+    await handle.stop();
+    return { stopped: true };
+  };
+  const engine = new PerTypeDrainingEngine();
+  const { ctx } = makeCtx(
+    {
+      workers: [
+        { taskType: "self", handler: "workers/self.ts" },
+        { taskType: "idle", handler: "workers/idle.ts" },
+      ],
+    },
+    engine,
+  );
+  ctx.host.importModule = async (p: string) => ({ default: p.includes("self") ? selfStopping : async () => ({}) });
+  ctx.host.createAsyncStore = await alsStoreFactory();
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 5_000 });
+  const out = await engine.deliver("self", { jobKey: "j1", jobType: "self", processInstanceKey: "pi", variables: {} });
+  assert.deepEqual(out, { stopped: true });
+});

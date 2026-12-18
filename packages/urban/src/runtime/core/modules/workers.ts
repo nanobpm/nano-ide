@@ -316,15 +316,20 @@ export async function mountWorkers(
   const stopAwaiters = new Set<Promise<unknown>>();
   const wakes = new Set<() => void>();
   const ownStore = ctx.host.createAsyncStore?.<{ own?: Promise<unknown> }>();
-  const track = <R>(run: () => R | Promise<R>): Promise<R> => {
+  // Which subscription (index into `subs`) each active handler was delivered by, so stop() exempts
+  // only the unsubscribe drains that are blocked on a self-stopping handler of THAT subscription.
+  const activeSub = new Map<Promise<unknown>, number>();
+  const track = <R>(subIdx: number, run: () => R | Promise<R>): Promise<R> => {
     const slot: { own?: Promise<unknown> } = {};
     // An async IIFE runs `run` synchronously (no extra tick before the handler starts) while
     // normalising a sync throw into a rejection.
     const p = (async () => (ownStore ? ownStore.run(slot, run) : run()))();
     slot.own = p;
     active.add(p);
+    activeSub.set(p, subIdx);
     const forget = () => {
       active.delete(p);
+      activeSub.delete(p);
       stopAwaiters.delete(p);
     };
     p.then(forget, forget);
@@ -394,8 +399,9 @@ export async function mountWorkers(
         env: (n) => app.env(n),
         evaluateDecision: app.sdk ? sdkDecisionEvaluator(app.sdk) : undefined,
       };
+      const subIdx = subs.length;
       const wrapped: JobHandler = (job) =>
-        track(() => {
+        track(subIdx, () => {
           if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
           return runInJobContext(
             jobExecContext(job, jobType),
@@ -420,8 +426,9 @@ export async function mountWorkers(
           `(expected handlers["${jobType}"], a named export, or a default function)`,
       );
     }
+    const subIdx = subs.length;
     const wrapped: JobHandler = (job) =>
-      track(() => {
+      track(subIdx, () => {
         if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
         return runInJobContext(
           jobExecContext(job, jobType),
@@ -466,10 +473,19 @@ export async function mountWorkers(
       // now and awaited inside the bounded wait below. Its drain is complete once every handler it
       // could be awaiting has settled; while a self-stopping handler is still running, the drain
       // necessarily awaits it, so it is not re-awaited here.
-      let unsubscribed = false;
-      const unsubscribing = Promise.allSettled(subs.map((s) => s.unsubscribe())).then(() => {
-        unsubscribed = true;
+      const subDone = subs.map(() => false);
+      const unsubscribes = subs.map((sub, i) => {
+        const done = () => {
+          subDone[i] = true;
+        };
+        // Started synchronously (as before); a sync throw becomes a settled drain, not a crash.
+        return (async () => sub.unsubscribe())().then(done, done);
       });
+      // A subscription's drain may be skipped only while it awaits one of its OWN self-stopping
+      // handlers; every other subscription's unsubscribe stays inside the settlement deadline.
+      const exempt = (i: number) =>
+        [...active].some((p) => stopAwaiters.has(p) && activeSub.get(p) === i);
+      const outstanding = () => unsubscribes.filter((_, i) => !subDone[i] && !exempt(i));
       const unsettled = () => [...active].filter((p) => !stopAwaiters.has(p));
       let timer: ReturnType<typeof setTimeout> | undefined;
       let expired = false;
@@ -482,8 +498,8 @@ export async function mountWorkers(
       try {
         for (;;) {
           const pending = unsettled();
-          const selfStopping = [...active].some((p) => stopAwaiters.has(p));
-          if (pending.length === 0 && (unsubscribed || selfStopping)) return;
+          const draining = outstanding();
+          if (pending.length === 0 && draining.length === 0) return;
           if (expired) {
             if (addedOwn !== undefined) stopAwaiters.delete(addedOwn);
             throw new WorkerSettlementError(settleTimeoutMs, Math.max(pending.length, 1));
@@ -495,7 +511,7 @@ export async function mountWorkers(
           wakes.add(wake);
           try {
             await Promise.race([
-              pending.length > 0 ? Promise.allSettled(pending) : unsubscribing,
+              pending.length > 0 ? Promise.allSettled(pending) : Promise.allSettled(draining),
               woken,
               deadline,
             ]);

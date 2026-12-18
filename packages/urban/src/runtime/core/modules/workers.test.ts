@@ -1017,3 +1017,27 @@ test("a self-stopping handler's own draining subscription is still exempt alongs
   const out = await engine.deliver("self", { jobKey: "j1", jobType: "self", processInstanceKey: "pi", variables: {} });
   assert.deepEqual(out, { stopped: true });
 });
+
+test("a delivery arriving after stop() began is rejected, not run against torn-down resources (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  let lateRan = false;
+  const selfStopping: AppJobHandler = async (job) => {
+    if (job.jobKey === "late") {
+      lateRan = true;
+      return {};
+    }
+    await handle.stop();
+    return { stopped: true };
+  };
+  // The self-stopping handler's own subscription wedges before it stops deliveries.
+  const engine = new PerTypeDrainingEngine();
+  engine.hangTypes.add("self");
+  const { ctx } = makeCtx({ workers: [{ taskType: "self", handler: "workers/self.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: selfStopping });
+  ctx.host.createAsyncStore = await alsStoreFactory();
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 5_000 });
+  await engine.deliver("self", { jobKey: "j1", jobType: "self", processInstanceKey: "pi", variables: {} });
+  const late = engine.deliver("self", { jobKey: "late", jobType: "self", processInstanceKey: "pi", variables: {} });
+  await assert.rejects(Promise.resolve(late));
+  assert.equal(lateRan, false, "a late delivery must not run its handler after stop() began");
+});

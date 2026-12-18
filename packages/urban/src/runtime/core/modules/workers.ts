@@ -320,6 +320,10 @@ export async function mountWorkers(
   // only the unsubscribe drains that are blocked on a self-stopping handler of THAT subscription.
   const activeSub = new Map<Promise<unknown>, number>();
   const track = <R>(subIdx: number, run: () => R | Promise<R>): Promise<R> => {
+    // A delivery that lands after stop() began is rejected (the job fails back to the engine for
+    // redelivery) instead of running: stop() may exempt a self-stopping handler's still-draining
+    // subscription, and the app tears down data/engine underneath anything started now.
+    if (stopping.signal.aborted) return Promise.reject(new Error("workers stopping: delivery rejected"));
     const slot: { own?: Promise<unknown> } = {};
     // An async IIFE runs `run` synchronously (no extra tick before the handler starts) while
     // normalising a sync throw into a rejection.

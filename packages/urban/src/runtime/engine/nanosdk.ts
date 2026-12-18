@@ -1875,7 +1875,16 @@ export class SdkEngineClient implements EngineClient {
     }
   }
 
-  async close(): Promise<void> {
+  /** The single in-flight shutdown run, shared by every external close() caller so a concurrent
+   *  close() never closes the transport while an earlier call's close-owned drain is pending. */
+  private closing: Promise<void> | undefined;
+
+  close(): Promise<void> {
+    this.closing ??= this.runClose();
+    return this.closing;
+  }
+
+  private async runClose(): Promise<void> {
     // Only workers nobody is already draining: an unsubscribed worker's (bounded) drain is owned by
     // its unsubscribe caller, see `registerWorker`.
     for (const w of [...this.workers]) {

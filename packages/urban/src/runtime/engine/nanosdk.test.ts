@@ -2356,3 +2356,28 @@ test("close() skips a worker unsubscribed while it was draining an earlier one (
   assert.equal(closed, "closed");
   assert.deepEqual(stops, [0, 1]);
 });
+
+test("a concurrent close() shares the in-flight shutdown instead of closing the transport under a drain (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let transportClosed = false;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return { start() {}, stop() {}, stopGracefully: () => draining };
+    },
+    close() {
+      transportClosed = true;
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", () => ({}));
+  const first = engine.close();
+  const second = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(transportClosed, false, "no close may close the transport while a close-owned drain is pending");
+  release();
+  await Promise.all([first, second]);
+  assert.equal(transportClosed, true);
+});

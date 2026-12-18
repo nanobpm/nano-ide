@@ -142,9 +142,10 @@ export async function collectApiSpecIssues(
   const binding = readApiBinding(manifest);
   if (!binding) return [];
   const { parseSpec, specCoherenceIssues } = await import("./openapi/spec.ts");
+  const { resolveAppPath } = await import("./runtime/core/modules/datasource.ts");
   let doc: ReturnType<typeof parseSpec>;
   try {
-    doc = parseSpec(await readText(binding.spec));
+    doc = parseSpec(await readText(resolveAppPath(".", binding.spec)));
   } catch (e) {
     return [{ path: binding.spec, message: `unreadable OpenAPI spec: ${e instanceof Error ? e.message : String(e)}` }];
   }

@@ -363,3 +363,26 @@ test("#167: urban check runs the spec coherence lints on api: { enabled: true }"
     console.log = origLog;
   }
 });
+
+test("#167: urban check normalises a backslash-separated api.spec path on POSIX", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "urban-check-api-sep-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "nano.app.json"), JSON.stringify({ schemaVersion: 1, id: "a", name: "A", api: { spec: "specs\\openapi.yaml" } }));
+  await mkdir(join(dir, "specs"), { recursive: true });
+  await writeFile(join(dir, "specs", "openapi.yaml"), "openapi: 3.1.0\ninfo: { title: t, version: '1' }\npaths:\n  /a:\n    get:\n      operationId: getA\n      responses:\n        '200': { description: ok }\n");
+  const flags: Parameters<typeof cmdCheck>[0] = {
+    root: dir, manifest: "nano.app.json", check: false, deno: false, models: true, stdout: false,
+    install: true, serve: false, help: false, version: false, _: ["check"],
+  };
+  const errors: string[] = [];
+  const origErr = console.error;
+  const origLog = console.log;
+  console.error = (...a: unknown[]) => { errors.push(a.join(" ")); };
+  console.log = () => {};
+  try {
+    assert.equal(await cmdCheck(flags), 0, errors.join("\n"));
+  } finally {
+    console.error = origErr;
+    console.log = origLog;
+  }
+});

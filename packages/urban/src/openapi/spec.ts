@@ -885,7 +885,9 @@ export function operationsWithoutResponse(doc: OpenApiDoc): string[] {
     for (const method of HTTP_METHODS) {
       const opRaw = item[method];
       if (!isRecord(opRaw)) continue;
-      if (!isRecord(opRaw.responses) || Object.keys(opRaw.responses).length === 0) {
+      // Count responses via the canonical enumeration so an extension-only map (`x-*` keys) is
+      // reported too — it documents no response.
+      if (!isRecord(opRaw.responses) || collectResponseSchemas(opRaw.responses).length === 0) {
         out.push(`${method.toUpperCase()} ${path}`);
       }
     }
@@ -906,24 +908,26 @@ export interface SpecCoherenceIssue {
  */
 export function specCoherenceIssues(doc: OpenApiDoc): SpecCoherenceIssue[] {
   const issues: SpecCoherenceIssue[] = [];
-  for (const id of duplicateOperationIds(doc)) {
-    issues.push({ rule: "duplicate-operation-id", message: `operationId "${id}" is declared by more than one operation` });
-  }
-  for (const op of operationsWithoutResponse(doc)) {
-    issues.push({ rule: "operation-without-response", message: `${op} declares no responses` });
-  }
-  for (const op of operationsWithoutId(doc)) {
-    issues.push({ rule: "operation-without-id", message: `${op} declares no operationId` });
-  }
-  for (const op of operationsWithUnsafeId(doc)) {
-    issues.push({ rule: "unsafe-operation-id", message: `${op} has an operationId that is not a safe path segment` });
-  }
-  for (const p of undeclaredPathParams(doc)) {
-    issues.push({ rule: "undeclared-path-param", message: `${p} is a path-template parameter with no declared \`in: path\` parameter` });
-  }
-  for (const s of undeclaredSecuritySchemes(doc)) {
-    issues.push({ rule: "undeclared-security-scheme", message: `security scheme ${s} is not declared in components.securitySchemes` });
-  }
+  // Each lint runs isolated: a lint that throws (e.g. one built on `collectOperations`, which rejects
+  // invalid operation metadata) becomes an `invalid-spec` finding instead of discarding the others.
+  const run = (lint: () => SpecCoherenceIssue[]): void => {
+    try {
+      issues.push(...lint());
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (!issues.some((i) => i.rule === "invalid-spec" && i.message === message)) issues.push({ rule: "invalid-spec", message });
+    }
+  };
+  run(() => duplicateOperationIds(doc).map((id) => ({ rule: "duplicate-operation-id", message: `operationId "${id}" is declared by more than one operation` })));
+  run(() => operationsWithoutResponse(doc).map((op) => ({ rule: "operation-without-response", message: `${op} declares no responses` })));
+  run(() => operationsWithoutId(doc).map((op) => ({ rule: "operation-without-id", message: `${op} declares no operationId` })));
+  run(() => operationsWithUnsafeId(doc).map((op) => ({ rule: "unsafe-operation-id", message: `${op} has an operationId that is not a safe path segment` })));
+  run(() =>
+    undeclaredPathParams(doc).map((p) => ({ rule: "undeclared-path-param", message: `${p} is a path-template parameter with no declared \`in: path\` parameter` })),
+  );
+  run(() =>
+    undeclaredSecuritySchemes(doc).map((s) => ({ rule: "undeclared-security-scheme", message: `security scheme ${s} is not declared in components.securitySchemes` })),
+  );
   return issues;
 }
 

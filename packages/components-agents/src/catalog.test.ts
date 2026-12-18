@@ -86,8 +86,8 @@ test("every job type is on the worker's rank×capability matrix", () => {
     assert.match(td.value, re, `${def.slug}: ${td.value}`);
     for (const c of td.choices ?? []) assert.match(c.value, re);
   }
-  for (const t of ["senior", "senior:code-review", "senior:a+b-c"]) assert.match(t, re);
-  for (const t of ["boss", "senior:", "Senior:x", "senior:a+"]) assert.doesNotMatch(t, re);
+  for (const t of ["senior", "senior:code-review", "senior:a+b-c", "senior:node.js", "senior:code_review", "senior:_x+node.js"]) assert.match(t, re);
+  for (const t of ["boss", "senior:", "Senior:x", "senior:a+", "senior:.js", "senior:-x", "senior:a:b", "senior:Node.js"]) assert.doesNotMatch(t, re);
 });
 
 test("envelope bindings use the worker's reserved names", () => {
@@ -119,6 +119,14 @@ test("no template binds a header the worker does not read (runtime.* is dropped 
         assert.ok(!p.binding.key.startsWith(`${AGENT_TASK_NS}.runtime.`), `${def.slug}: ${p.binding.key}`);
       }
     }
+  }
+});
+
+test("repository controls appear only on agent-loop templates (decide settles before provisioning)", () => {
+  const repoKeys = new Set<string>([HEADER.repositoryUrl, HEADER.repositoryRef, HEADER.repositoryBaseRef, HEADER.branchCreate, HEADER.allowPr, HEADER.prBase]);
+  for (const { def, tmpl } of templates) {
+    const has = props(tmpl).some((p) => p.binding.type === "zeebe:taskHeader" && repoKeys.has(p.binding.key));
+    assert.equal(has, def.decide !== true, def.slug);
   }
 });
 
@@ -159,8 +167,9 @@ test("decide templates map the decision completion into the result variable", ()
 });
 
 test("repository url is optional so an unset field never emits a blank url (worker fails closed on it)", () => {
-  for (const { tmpl } of templates) {
+  for (const { def, tmpl } of templates.filter(({ def }) => !def.decide)) {
     const url = props(tmpl).find((p) => p.binding.key === HEADER.repositoryUrl);
+    assert.ok(url, def.slug);
     assert.equal(url.optional, true);
     assert.equal(url.value, undefined);
   }

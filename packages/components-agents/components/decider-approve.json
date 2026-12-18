@@ -23,10 +23,6 @@
       "label": "Agent"
     },
     {
-      "id": "repository",
-      "label": "Repository & PR"
-    },
-    {
       "id": "output",
       "label": "Output"
     }
@@ -71,81 +67,6 @@
       "binding": {
         "type": "zeebe:input",
         "name": "decisionState"
-      }
-    },
-    {
-      "label": "Repository",
-      "description": "Git clone URL the agent works in (e.g. https://github.com/owner/repo.git). Leave empty for a repository-less task.",
-      "group": "repository",
-      "type": "String",
-      "optional": true,
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.repository.url"
-      }
-    },
-    {
-      "label": "Ref",
-      "description": "Branch or tag to check out. Empty = the repository's default branch.",
-      "group": "repository",
-      "type": "String",
-      "optional": true,
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.repository.ref"
-      }
-    },
-    {
-      "label": "Base ref",
-      "description": "Also fetch this branch so the agent can diff base...head (e.g. main).",
-      "group": "repository",
-      "type": "String",
-      "optional": true,
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.repository.baseRef"
-      }
-    },
-    {
-      "label": "Branch to create",
-      "description": "Create and commit to this branch (pushed after the run).",
-      "group": "repository",
-      "type": "String",
-      "optional": true,
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.branch.create"
-      }
-    },
-    {
-      "label": "Allow the agent to open a PR",
-      "group": "repository",
-      "type": "Dropdown",
-      "value": "false",
-      "choices": [
-        {
-          "name": "No",
-          "value": "false"
-        },
-        {
-          "name": "Yes",
-          "value": "true"
-        }
-      ],
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.task.allowPr"
-      }
-    },
-    {
-      "label": "PR base branch",
-      "description": "Branch a PR targets. Empty = the repository's default branch.",
-      "group": "repository",
-      "type": "String",
-      "optional": true,
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.task.prBase"
       }
     },
     {

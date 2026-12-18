@@ -53,6 +53,10 @@ templates do not add the `zeebe:agentDefinition` external-agent marker that
 | PR base branch | `…task.prBase` | static default |
 | Result variable | `zeebe:output` | `{ status, summary, pr, branch, commits, pushed, pullRequest, agent, exitCode }` |
 
+The repository/branch/PR rows apply to agent-loop templates only: the worker's
+decide branch settles before repository provisioning, so **Decider · Approve**
+does not offer them.
+
 The worker merges headers (defaults) with variables (overrides). Two limits of
 BPMN decide the binding choices:
 

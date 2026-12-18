@@ -44,7 +44,7 @@
       "constraints": {
         "notEmpty": true,
         "pattern": {
-          "value": "^(principal|senior|junior|decider)(:[a-z0-9][a-z0-9-]*(\\+[a-z0-9][a-z0-9-]*)*)?$",
+          "value": "^(principal|senior|junior|decider)(:[a-z0-9_][a-z0-9_.-]*(\\+[a-z0-9_][a-z0-9_.-]*)*)?$",
           "message": "Use rank, rank:capability or rank:cap1+cap2 (lowercase)."
         }
       }

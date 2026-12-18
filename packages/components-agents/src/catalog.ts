@@ -97,7 +97,11 @@ export const CATALOG: readonly ComponentDef[] = [
 ];
 
 /** `rank`, `rank:cap`, `rank:cap1+cap2` — the worker job-type matrix. */
-export const JOB_TYPE_PATTERN = `^(${RANKS.join("|")})(:[a-z0-9][a-z0-9-]*(\\+[a-z0-9][a-z0-9-]*)*)?$`;
+/** One capability: the worker lowercases capabilities and accepts the
+ * JOB_TYPE_TOKEN_RE characters minus its `:`/`+` delimiters (c8ctl-plugin-nano
+ * work/agent-command.mjs), so `senior:node.js` and `senior:code_review` are valid. */
+const CAPABILITY = "[a-z0-9_][a-z0-9_.-]*";
+export const JOB_TYPE_PATTERN = `^(${RANKS.join("|")})(:${CAPABILITY}(\\+${CAPABILITY})*)?$`;
 
 const titleCase = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -291,7 +295,9 @@ export function buildTemplate(def: ComponentDef): Prop {
       binding: { type: "zeebe:property", name: PROPERTY.protocol },
     });
   }
-  properties.push(...(def.decide ? decideInputs() : agentInputs()), ...repositoryProperties());
+  // The worker's decide branch settles before repository provisioning, so
+  // repository controls only apply to agent-loop templates.
+  properties.push(...(def.decide ? decideInputs() : [...agentInputs(), ...repositoryProperties()]));
   properties.push(def.decide ? decideOutput() : agentOutput());
   return {
     $schema: SCHEMA_URL,
@@ -305,7 +311,7 @@ export function buildTemplate(def: ComponentDef): Prop {
     elementType: { value: "bpmn:ServiceTask" },
     groups: [
       { id: "agent", label: "Agent" },
-      { id: "repository", label: "Repository & PR" },
+      ...(def.decide ? [] : [{ id: "repository", label: "Repository & PR" }]),
       { id: "output", label: "Output" },
     ],
     properties,

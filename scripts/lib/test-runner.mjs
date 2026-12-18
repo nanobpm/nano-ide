@@ -359,7 +359,10 @@ export function isBuildFresh(ws) {
 	// so output timestamps never prove success. Every build entry point records
 	// its outcome via `recordedBuild`; only a recorded success clears the marker.
 	if (existsSync(buildFailedMarker(ws))) return false;
-	return outMtime >= newestSourceMtime(ws.dir);
+	// Strictly newer: on a coarse-mtime filesystem a source edited in the same
+	// tick as the output was written must count as stale (rebuilding is cheap,
+	// trusting stale output is not).
+	return outMtime > newestSourceMtime(ws.dir);
 }
 
 /**

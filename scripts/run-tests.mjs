@@ -118,5 +118,6 @@ for (const r of [...results].sort((a, b) => b.ms - a.ms).slice(0, 5)) {
 }
 if (failed.length > 0) {
 	console.log(`\nFailed files:\n${failed.map((r) => `  ${r.file}${r.timedOut ? " (timed out)" : ""}`).join("\n")}`);
-	process.exit(1);
+	// exitCode, not exit(): let piped stdout (CI logs) flush the failure output.
+	process.exitCode = 1;
 }

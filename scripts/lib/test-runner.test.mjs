@@ -201,7 +201,7 @@ test("isBuildFresh: missing output is stale; output older than a source is stale
 		mkdirSync(join(dir, "dist"));
 		writeFileSync(join(dir, "dist", "index.js"), "");
 		const old = new Date(Date.now() - 60_000);
-		for (const f of ["package.json", "src/index.ts", "src/index.test.ts"]) utimesSync(join(dir, f), old, old);
+		for (const f of ["package.json", "src", "src/index.ts", "src/index.test.ts"]) utimesSync(join(dir, f), old, old);
 		assert.equal(isBuildFresh(w), true);
 		// Editing a test file does not force a rebuild; editing a source does.
 		utimesSync(join(dir, "src", "index.test.ts"), new Date(), new Date(Date.now() + 5_000));
@@ -367,6 +367,8 @@ test("ensureBuilds: a failed build that emitted output is not trusted as fresh n
 		assert.equal(run().ok, false, "the next run rebuilds a instead of skipping it");
 		assert.deepEqual(log(), ["a", "a"]);
 		writeFileSync(src, "fixed");
+		// Pin the source mtime: the build's output must not share its tick.
+		utimesSync(src, new Date(Date.now() - 30_000), new Date(Date.now() - 30_000));
 		assert.deepEqual(run(), { ok: true, built: ["a", "b"] });
 		assert.deepEqual(run(), { ok: true, built: [] });
 	});
@@ -464,5 +466,22 @@ test("runTestFile: a spawn failure is reported as a failed file and the run cont
 		assert.notEqual(results[0].code, 0);
 		assert.match(results[0].output, /failed to run ok\.test\.mjs/);
 		assert.equal(results[1].code, 0, results[1].output);
+	});
+});
+
+test("isBuildFresh: output with the same mtime as a source is stale (coarse-mtime collision)", async () => {
+	await withTmp((dir) => {
+		const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+		mkdirSync(join(dir, "src"));
+		mkdirSync(join(dir, "dist"));
+		writeFileSync(join(dir, "package.json"), "{}");
+		writeFileSync(join(dir, "src", "index.ts"), "");
+		writeFileSync(join(dir, "dist", "index.js"), "");
+		const t = new Date(Date.now() - 60_000);
+		for (const f of ["package.json", "src", "src/index.ts", "dist/index.js"]) utimesSync(join(dir, f), t, t);
+		assert.equal(isBuildFresh(w), false);
+		const later = new Date(t.getTime() + 1_000);
+		utimesSync(join(dir, "dist", "index.js"), later, later);
+		assert.equal(isBuildFresh(w), true);
 	});
 });

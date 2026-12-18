@@ -115,7 +115,51 @@ function isDeniedStatement(stmt: SqlToken[]): boolean {
 /** Keywords after which a name followed by `(` is a TABLE/VIEW name (`INSERT INTO t(cols)`,
  * `CREATE TABLE t (…)`, `REFERENCES t(id)`), never a function call. A `.` qualifier likewise marks
  * a schema-qualified table: SQLite has no schema-qualified function calls. */
-const TABLE_NAME_CONTEXT: ReadonlySet<string> = new Set(["into", "table", "exists", "references", "view"]);
+const TABLE_NAME_CONTEXT: ReadonlySet<string> = new Set([
+  "into",
+  "table",
+  "exists",
+  "references",
+  "view",
+  "from",
+  "join",
+  "update",
+  "with",
+  "recursive",
+]);
+
+/** True when the `(` at `open` closes into `) AS (` / `) AS [NOT] MATERIALIZED (` — a CTE head
+ * `name(cols) AS (…)`, never a call (an expression alias is never followed by `(`). */
+function isCteHead(toks: SqlToken[], open: number): boolean {
+  let depth = 0;
+  for (let j = open; j < toks.length; j += 1) {
+    const t = toks[j];
+    if (t.kind !== "punct") continue;
+    if (t.text === "(") depth += 1;
+    else if (t.text === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        if (!isWord(toks[j + 1], "as")) return false;
+        let k = j + 2;
+        if (isWord(toks[k], "not")) k += 1;
+        if (isWord(toks[k], "materialized")) k += 1;
+        return toks[k]?.kind === "punct" && toks[k].text === "(";
+      }
+    } else if (t.text === ";") return false;
+  }
+  return false;
+}
+
+/** True when `ON` at index `on` is the `CREATE [UNIQUE] INDEX … ON table(cols)` target (not a
+ * JOIN … ON expression, where a call is real). */
+function isIndexOn(toks: SqlToken[], on: number): boolean {
+  for (let j = on - 1; j >= 0; j -= 1) {
+    const t = toks[j];
+    if (t.kind === "punct" && t.text === ";") return false;
+    if (isWord(t, "index")) return true;
+  }
+  return false;
+}
 
 /** Token-based policy check: true when `sql` contains a statement that attaches/detaches a
  * database, a `VACUUM … INTO` (any target), or
@@ -129,7 +173,9 @@ export function isDeniedSql(sql: string): boolean {
     const tableName =
       prev !== undefined &&
       ((prev.kind === "punct" && prev.text === ".") ||
-        (prev.kind === "word" && TABLE_NAME_CONTEXT.has(prev.text.toLowerCase())));
+        (prev.kind === "word" && TABLE_NAME_CONTEXT.has(prev.text.toLowerCase())) ||
+        (isWord(prev, "on") && isIndexOn(toks, i - 1)) ||
+        isCteHead(toks, i + 1));
     if (
       !tableName &&
       (t.kind === "word" || t.kind === "ident") &&

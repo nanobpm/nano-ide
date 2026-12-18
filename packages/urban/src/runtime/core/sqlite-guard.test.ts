@@ -46,6 +46,12 @@ test("isDeniedSql flags ATTACH/DETACH/load_extension but ignores literals and co
     "SELECT [load_extension]('evil')",
     `SELECT "LOAD_EXTENSION" ('evil')`,
     "SELECT load_extension/* c */('evil')",
+    // Real calls in positions next to the table-name contexts stay denied.
+    "SELECT a, load_extension('evil') AS y FROM t",
+    "WITH x AS (SELECT load_extension('evil')) SELECT * FROM x",
+    "SELECT * FROM t JOIN u ON load_extension('evil')",
+    "CREATE INDEX i ON t(id) WHERE load_extension('evil')",
+    "UPDATE t SET a = load_extension('evil')",
   ]) {
     assert.equal(isDeniedSql(sql), true, sql);
   }
@@ -80,6 +86,19 @@ test("isDeniedSql flags ATTACH/DETACH/load_extension but ignores literals and co
     "REPLACE INTO load_extension(id) VALUES (1)",
     "CREATE TABLE r (x INT REFERENCES load_extension(id))",
     "CREATE VIEW load_extension(a) AS SELECT 1",
+    // CTE heads (WITH / `,` / RECURSIVE), index targets and FROM/JOIN/UPDATE table names.
+    "WITH load_extension(a) AS (SELECT 1) SELECT a FROM load_extension",
+    "WITH x AS (SELECT 1), load_extension(a) AS (SELECT 2) SELECT * FROM x",
+    "WITH RECURSIVE load_extension(n) AS (SELECT 1) SELECT n FROM load_extension",
+    "WITH x(a) AS MATERIALIZED (SELECT 1), load_extension(b) AS NOT MATERIALIZED (SELECT 2) SELECT 1",
+    "CREATE INDEX i ON load_extension(id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS i ON load_extension (id)",
+    "UPDATE load_extension SET id = 2",
+    "SELECT * FROM t JOIN load_extension USING (id)",
+    "CREATE TABLE foo (a INT, b TEXT)",
+    "WITH x AS (SELECT 1) SELECT * FROM x",
+    "INSERT INTO t(a, b) VALUES (1, 2)",
+    "CREATE TABLE r2 (x INT REFERENCES t(id))",
   ]) {
     assert.equal(isDeniedSql(sql), false, sql);
   }

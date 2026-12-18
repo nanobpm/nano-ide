@@ -1,16 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  createNanoSdkEngineClient,
+  createOcaEngineClient,
   normalizeProcessInstanceState,
   normalizeElementInstanceState,
   normalizeWaitStateType,
   requireProcessInstanceKey,
   SdkEngineClient,
-  type NanoSdkActivatedJob,
-  type NanoSdkClient,
-  type NanoSdkJobWorker,
-  type NanoSdkJobWorkerConfig,
+  type OcaActivatedJob,
+  type OcaClient,
+  type OcaJobWorker,
+  type OcaJobWorkerConfig,
 } from "./nanosdk.ts";
 import { BpmnError } from "../core/host.ts";
 import { requireVar } from "../core/required-vars.ts";
@@ -24,29 +24,29 @@ import { __resetExecStoreForTests, installExecStore, runInJobContext } from "../
 import { readLineage } from "../core/lineage.ts";
 import { createNodeHost } from "../adapters/node.ts";
 
-/** A fake nano-sdk client that records calls and lets a test drive its job worker. */
-function fakeSdkClient(overrides: Partial<NanoSdkClient> = {}): NanoSdkClient & {
+/** A fake oca-js client that records calls and lets a test drive its job worker. */
+function fakeSdkClient(overrides: Partial<OcaClient> = {}): OcaClient & {
   calls: string[];
   deployments: File[][];
   workers: {
-    cfg: NanoSdkJobWorkerConfig;
+    cfg: OcaJobWorkerConfig;
     started: number;
     stopped: number;
-    dispatch: (job: NanoSdkActivatedJob) => Promise<unknown> | unknown;
+    dispatch: (job: OcaActivatedJob) => Promise<unknown> | unknown;
   }[];
   closed: number;
 } {
   const calls: string[] = [];
   const deployments: File[][] = [];
   const workers: {
-    cfg: NanoSdkJobWorkerConfig;
+    cfg: OcaJobWorkerConfig;
     started: number;
     stopped: number;
-    dispatch: (job: NanoSdkActivatedJob) => Promise<unknown> | unknown;
+    dispatch: (job: OcaActivatedJob) => Promise<unknown> | unknown;
   }[] = [];
   let closed = 0;
 
-  const client: NanoSdkClient & {
+  const client: OcaClient & {
     calls: string[];
     deployments: File[][];
     workers: typeof workers;
@@ -147,7 +147,7 @@ function fakeSdkClient(overrides: Partial<NanoSdkClient> = {}): NanoSdkClient & 
       calls.push("createJobWorker");
       const rec = { cfg, started: 0, stopped: 0, dispatch: cfg.jobHandler };
       workers.push(rec);
-      const worker: NanoSdkJobWorker = {
+      const worker: OcaJobWorker = {
         start() {
           rec.started++;
         },
@@ -1192,7 +1192,7 @@ test("registerWorker creates a worker the SDK auto-starts, and dispatches + comp
   assert.equal(rec.started, 1);
 
   let completedWith: Record<string, unknown> | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: 12,
     processInstanceKey: 34,
     elementId: "e1",
@@ -1238,7 +1238,7 @@ test("registerWorker fails the job when the handler throws", async () => {
   });
   const rec = client.workers[0];
   let failBody: { errorMessage: string; retries?: number } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1268,7 +1268,7 @@ test("registerWorker leaves a job for redelivery when complete() fails (transpor
   });
   const rec = client.workers[0];
   let failCalled = false;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     // The handler succeeded, but reporting the result to the engine fails transiently.
@@ -1296,7 +1296,7 @@ test("registerWorker routes a thrown BpmnError to the engine's error()", async (
   });
   const rec = client.workers[0];
   let errorBody: { errorCode: string; errorMessage?: string } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1323,7 +1323,7 @@ test("registerWorker falls back to fail() for a BpmnError when the SDK has no er
   });
   const rec = client.workers[0];
   let failBody: { errorMessage: string; retries?: number } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1350,7 +1350,7 @@ test("registerWorker falls back to fail() when the BPMN error report itself thro
   });
   const rec = client.workers[0];
   let failBody: { errorMessage: string; retries?: number } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1380,7 +1380,7 @@ test("registerWorker fails a missing required variable with retries:0 and a mess
   });
   const rec = client.workers[0];
   let failBody: { errorMessage: string; retries?: number } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1439,17 +1439,17 @@ test("exposes the underlying nano-sdk client as .sdk", () => {
   assert.equal(engine.sdk, client, "sdk returns the exact client the adapter was built from");
 });
 
-test("createNanoSdkEngineClient uses an injected client", async () => {
+test("createOcaEngineClient uses an injected client", async () => {
   const client = fakeSdkClient();
-  const engine = await createNanoSdkEngineClient({ restAddress: "http://x/v2", client });
+  const engine = await createOcaEngineClient({ restAddress: "http://x/v2", client });
   await engine.createInstance({ processDefinitionId: "p" });
   assert.ok(client.calls.includes("createProcessInstance"));
 });
 
-test("createNanoSdkEngineClient uses an injected client factory with the resolved transport", async () => {
+test("createOcaEngineClient uses an injected client factory with the resolved transport", async () => {
   let seen: { restAddress: string; token?: string; transport?: string } | undefined;
   const client = fakeSdkClient();
-  const engine = await createNanoSdkEngineClient({
+  const engine = await createOcaEngineClient({
     restAddress: "http://x/v2",
     token: "t",
     transport: "falcon",
@@ -1465,9 +1465,9 @@ test("createNanoSdkEngineClient uses an injected client factory with the resolve
 // --- Lineage auto-threading (issue #254) ---------------------------------------
 
 /** A fake client that captures the variables handed to createProcessInstance/publishMessage. */
-function capturingClient(): NanoSdkClient & { createVars?: Record<string, unknown>; msgVars?: Record<string, unknown> } {
+function capturingClient(): OcaClient & { createVars?: Record<string, unknown>; msgVars?: Record<string, unknown> } {
   const base = fakeSdkClient();
-  const cap: NanoSdkClient & { createVars?: Record<string, unknown>; msgVars?: Record<string, unknown> } = {
+  const cap: OcaClient & { createVars?: Record<string, unknown>; msgVars?: Record<string, unknown> } = {
     ...base,
     async createProcessInstance(input) {
       cap.createVars = input.variables;
@@ -1909,7 +1909,7 @@ function retryLaterJob(
   variables: Record<string, unknown>,
   sink: { body?: RetryLaterFailBody },
   elementInstanceKey: string | null = "77",
-): NanoSdkActivatedJob {
+): OcaActivatedJob {
   return {
     jobKey: "j1",
     retries: 3,
@@ -1985,12 +1985,12 @@ test("registerWorker fails a RetryLaterError normally when the transport may dro
   assert.deepEqual(sink.body, { errorMessage: "rate limited" }, "no hot loop: a plain retry-consuming failure");
 });
 
-test("createNanoSdkEngineClient enables retry-later back-off only on the REST transport (or explicit opt-in)", async () => {
+test("createOcaEngineClient enables retry-later back-off only on the REST transport (or explicit opt-in)", async () => {
   for (const [transport, retryBackOff, expectBackOff] of [
     ["rest", undefined, true], ["auto", undefined, false], ["falcon", undefined, false], [undefined, undefined, false], ["auto", true, true],
   ] as const) {
     const client = fakeSdkClient({ async createElementInstanceVariables() { return {}; } });
-    const engine = await createNanoSdkEngineClient({
+    const engine = await createOcaEngineClient({
       restAddress: "http://x", client, ...(transport ? { transport } : {}), ...(retryBackOff === undefined ? {} : { retryBackOff }),
     });
     await engine.registerWorker("svc", () => {

@@ -1,11 +1,11 @@
 // runFromEnv — the one-call entrypoint a scaffolded app's main and the `urban run` CLI both
-// use: select the host for the current runtime, build the nano-sdk engine client from env,
+// use: select the host for the current runtime, build the oca-js engine client from env,
 // create the Urban app, start it, and install a graceful-shutdown handler.
 
 import { createUrbanApp, type CreateUrbanAppOptions, type UrbanApp } from "./core/runtime.ts";
 import { selectHost } from "./adapters/detect.ts";
 import { denoGlobal, processGlobal } from "./adapters/globals.ts";
-import { createNanoSdkEngineClient } from "./engine/nanosdk.ts";
+import { createOcaEngineClient } from "./engine/nanosdk.ts";
 import type { EngineClient } from "./core/host.ts";
 
 export interface RunOptions extends Partial<CreateUrbanAppOptions> {
@@ -14,10 +14,10 @@ export interface RunOptions extends Partial<CreateUrbanAppOptions> {
   /** Engine REST base. Default $CAMUNDA_REST_ADDRESS or http://localhost:8080/v2. */
   restAddress?: string;
   /**
-   * Engine transport passed to `@nanobpm/nano-sdk`: "auto" (default) upgrades
-   * process-instance creation and job serving to the Falcon protocol on a Nano
-   * server and falls back to REST elsewhere; "falcon" forces it; "rest" never
-   * upgrades; "embedded" runs an in-process engine. Overridable via $CAMUNDA_TRANSPORT.
+   * Job-worker transport (oca-js `CAMUNDA_WORKER_TRANSPORT`): "auto" (default) upgrades
+   * job serving to the Falcon protocol on a Nano server and falls back to REST elsewhere;
+   * "falcon" forces it; "rest" never upgrades. Overridable via $CAMUNDA_TRANSPORT. (An
+   * embedded engine is injected via `engine`, not selected here.)
    */
   transport?: string;
   /** Install SIGINT/SIGTERM handlers to stop the app. Default true. */
@@ -32,10 +32,11 @@ export async function runFromEnv(opts: RunOptions = {}): Promise<UrbanApp> {
 
   const engine: EngineClient =
     opts.engine ??
-    (await createNanoSdkEngineClient({
+    (await createOcaEngineClient({
       restAddress,
       token: host.env("CAMUNDA_TOKEN"),
       transport,
+      config: engineAuthConfig(host.env.bind(host)),
       log: host.log,
     }));
 
@@ -55,6 +56,30 @@ export async function runFromEnv(opts: RunOptions = {}): Promise<UrbanApp> {
 
   if (opts.handleSignals !== false) installSignalHandlers(() => app.stop());
   return app;
+}
+
+/** The oca-js auth settings read from the host env, so BASIC/OAUTH credentials reach the
+ *  engine client (REST and the Falcon upgrade) on every host, not only where oca-js can
+ *  read `process.env` itself. */
+export const ENGINE_AUTH_ENV_KEYS = [
+  "CAMUNDA_AUTH_STRATEGY",
+  "CAMUNDA_BEARER_TOKEN",
+  "CAMUNDA_BASIC_AUTH_USERNAME",
+  "CAMUNDA_BASIC_AUTH_PASSWORD",
+  "CAMUNDA_CLIENT_ID",
+  "CAMUNDA_CLIENT_SECRET",
+  "CAMUNDA_OAUTH_URL",
+  "CAMUNDA_OAUTH_SCOPE",
+  "CAMUNDA_TOKEN_AUDIENCE",
+] as const;
+
+export function engineAuthConfig(env: (key: string) => string | undefined): Record<string, string> {
+  const config: Record<string, string> = {};
+  for (const key of ENGINE_AUTH_ENV_KEYS) {
+    const value = env(key);
+    if (value !== undefined && value !== "") config[key] = value;
+  }
+  return config;
 }
 
 export function installSignalHandlers(stop: () => Promise<void>): void {

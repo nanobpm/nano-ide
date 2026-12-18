@@ -37,8 +37,8 @@ export interface AppApi {
   data: DataLayer;
   engine: EngineClient;
   /**
-   * The underlying `@nanobpm/nano-sdk` engine client, present when the app runs on
-   * the nano-sdk transport (the default). It exposes the full Camunda
+   * The underlying oca-js (`@camunda8/orchestration-cluster-api`) engine client, present when the app runs on
+   * the default engine client. It exposes the full Camunda
    * orchestration-cluster surface — decisions, cluster variables, incidents, user
    * tasks, agents, batch operations — beyond the transport-agnostic `engine` seam,
    * over the same connection. Undefined when a non-SDK engine is injected (e.g. an

@@ -1,12 +1,12 @@
 // The Urban runtime's single engine client. Every path to a Nano engine — deploy,
 // instance creation, message publication, user tasks, and job workers — routes
-// through one `@nanobpm/nano-sdk` client (ADR 0055). The SDK's `createCamundaClient`
-// transparently upgrades the throughput-critical paths (process-instance creation and
-// job serving) to the Falcon protocol on a Nano server and falls back to REST
-// everywhere else, so the runtime and the IDE talk to the engine the same way with a
-// single transport instead of a hand-rolled REST client plus a Falcon shim.
+// through one oca-js (`@camunda8/orchestration-cluster-api`) client (ADR 0055). oca-js
+// ships Falcon natively: with `CAMUNDA_WORKER_TRANSPORT=auto` its job workers upgrade to
+// the Falcon WebSocket protocol on a Nano server — authenticating the upgrade with the
+// client's own auth headers for every strategy (BEARER, BASIC, OAUTH) — and fall back to
+// REST everywhere else. The transport each worker actually selected is logged.
 //
-// `@nanobpm/nano-sdk` is a direct dependency, but it is imported lazily (via an
+// oca-js is a direct dependency, but it is imported lazily (via an
 // indirected specifier) so a caller that injects its own client — unit tests, the
 // Deno smoke, or an author bringing the embedded transport — never loads it, keeping
 // a dependency-free import graph for those paths.
@@ -789,9 +789,9 @@ export function mapAgentHistoryRow(
   };
 }
 
-/** A job as delivered to a nano-sdk job handler: the frame fields plus the
+/** A job as delivered to an oca-js job handler: the frame fields plus the
  *  acknowledgement actions the handler must call. */
-export interface NanoSdkActivatedJob {
+export interface OcaActivatedJob {
   jobKey: string | number;
   type?: string;
   processInstanceKey?: string | number;
@@ -804,15 +804,15 @@ export interface NanoSdkActivatedJob {
   elementInstanceKey?: string | number;
   fail(body: { errorMessage: string; retries?: number; retryBackOff?: number }): Promise<unknown>;
   /** Raise a BPMN error (Zeebe `ThrowError`) routed to an error boundary/event.
-   *  Present on the nano-sdk enriched job at runtime; typed here so the adapter
+   *  Present on the oca-js enriched job at runtime; typed here so the adapter
    *  can honour a handler's {@link BpmnError} (ADR 0050). */
   error?(e: { errorCode: string; errorMessage?: string }): Promise<unknown>;
 }
 
-/** Config for a nano-sdk job worker (the subset this adapter sets). */
-export interface NanoSdkJobWorkerConfig {
+/** Config for an oca-js job worker (the subset this adapter sets). */
+export interface OcaJobWorkerConfig {
   jobType: string;
-  jobHandler: (job: NanoSdkActivatedJob) => Promise<unknown> | unknown;
+  jobHandler: (job: OcaActivatedJob) => Promise<unknown> | unknown;
   workerName?: string;
   maxParallelJobs?: number;
   jobTimeoutMs?: number;
@@ -824,19 +824,23 @@ export interface NanoSdkJobWorkerConfig {
 }
 
 /** The handle returned by `createJobWorker`. */
-export interface NanoSdkJobWorker {
+export interface OcaJobWorker {
   start(): void | Promise<void>;
+  /** The transport the worker actually uses (oca-js `JobWorker.transport`): `"falcon"`,
+   *  `"rest"`, or `"pending"` while `auto|falcon` selection is still in flight. Optional:
+   *  an injected client may not report it. */
+  readonly transport?: string;
   stop(): void | Promise<void>;
   stopGracefully?(opts?: { waitUpToMs?: number }): Promise<void>;
 }
 
 /**
- * The subset of the `@nanobpm/nano-sdk` (Camunda orchestration-cluster) client the
+ * The subset of the oca-js (`@camunda8/orchestration-cluster-api`) client the
  * engine adapter uses. `createCamundaClient` returns a superset of this, so a test —
  * or an author bringing their own transport (e.g. the embedded engine) — can inject
  * any object satisfying it.
  */
-export interface NanoSdkClient {
+export interface OcaClient {
   createDeployment(
     input: { resources: File[]; [k: string]: unknown },
     options?: unknown,
@@ -943,7 +947,7 @@ export interface NanoSdkClient {
     input: { elementInstanceKey: string; variables: Record<string, unknown>; local?: boolean },
     options?: unknown,
   ): Promise<unknown>;
-  createJobWorker(cfg: NanoSdkJobWorkerConfig): NanoSdkJobWorker;
+  createJobWorker(cfg: OcaJobWorkerConfig): OcaJobWorker;
   /** Stop every worker created on this client. Used on teardown to also drain a
    * REST-fallback worker, whose handle the `createJobWorker` proxy starts internally
    * and does not hand back. Optional: not every injected client implements it. */
@@ -954,40 +958,40 @@ export interface NanoSdkClient {
 type Log = (level: "debug" | "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
 
 /**
- * An `EngineClient` backed entirely by a `@nanobpm/nano-sdk` client. Deploy, create,
+ * An `EngineClient` backed entirely by an oca-js client. Deploy, create,
  * message, and user-task calls map one-to-one onto the SDK's client methods; workers
  * are the SDK's own job worker, which handles activation, completion, failure, and
  * long-poll/backoff reconnect behind the same transport.
  */
 export interface SdkEngineClientOptions {
   /** The transport forwards FailJob `retryBackOff` (default `false`). Retry-later preserves the
-   *  retry budget only when this holds: on a transport that drops the back-off (nano-sdk Falcon)
+   *  retry budget only when this holds: on a transport that drops the back-off (e.g. a Falcon transport)
    *  a preserved-retries failure would re-activate the job immediately in a hot loop, so
    *  retry-later fails closed to a normal, retry-consuming failure instead. */
   retryBackOff?: boolean;
 }
 
 export class SdkEngineClient implements EngineClient {
-  private readonly workers = new Set<NanoSdkJobWorker>();
-  private readonly client: NanoSdkClient;
+  private readonly workers = new Set<OcaJobWorker>();
+  private readonly client: OcaClient;
   private readonly log: Log;
   /** Whether the transport forwards FailJob `retryBackOff` (see {@link SdkEngineClientOptions}). */
   private readonly retryBackOff: boolean;
 
-  constructor(client: NanoSdkClient, log: Log = () => {}, options: SdkEngineClientOptions = {}) {
-    this.client = client;
+  constructor(client: OcaClient | EngineSdkClient, log: Log = () => {}, options: SdkEngineClientOptions = {}) {
+    this.client = toOcaClient(client);
     this.log = log;
     this.retryBackOff = options.retryBackOff === true;
   }
 
   /**
-   * The underlying `@nanobpm/nano-sdk` client — the full Camunda orchestration-cluster
+   * The underlying oca-js client — the full Camunda orchestration-cluster
    * surface (decisions, cluster variables, incidents, agents, batch operations, …) over
    * the same connection. Surfaced to handlers as `AppApi.sdk`.
    */
   get sdk(): EngineSdkClient {
-    // biome-ignore lint/plugin: `this.client` is the same `@nanobpm/nano-sdk` client at runtime; exposing its full EngineSdkClient surface is the adapter boundary (see EngineSdkClient in ./sdk.ts).
-    return this.client as NanoSdkClient & EngineSdkClient;
+    // biome-ignore lint/plugin: `this.client` is the same oca-js client at runtime; exposing its full EngineSdkClient surface is the adapter boundary (see EngineSdkClient in ./sdk.ts).
+    return this.client as OcaClient & EngineSdkClient;
   }
 
   async deployResources(
@@ -1604,12 +1608,11 @@ export class SdkEngineClient implements EngineClient {
         }
       },
     });
-    // The nano-sdk job worker owns its own start lifecycle: `createJobWorker` runs
-    // async Nano/Falcon detection and, once the transport is bound, starts polling
-    // itself (Falcon) or hands off to an auto-started REST worker. Calling `start()`
-    // here would race that detection and dereference a still-null transport, so we
-    // don't — the worker autostarts.
+    // The oca-js job worker owns its own start lifecycle: `createJobWorker` runs
+    // async Nano/Falcon selection and, once the transport is bound, starts polling
+    // (REST) or subscribing (Falcon) itself — the worker autostarts.
     this.workers.add(worker);
+    this.reportTransport(worker, jobType);
 
     return {
       jobType,
@@ -1624,7 +1627,7 @@ export class SdkEngineClient implements EngineClient {
    *  shared {@link planRetryLater} decision. Returns `false` when the job must instead fail normally
    *  (bounded total elapsed, retries unknown, deadline unstampable, or the back-off report itself failed). */
   private async failRetryLater(
-    job: NanoSdkActivatedJob,
+    job: OcaActivatedJob,
     jobType: string,
     err: RetryLaterLike,
     message: string,
@@ -1666,9 +1669,32 @@ export class SdkEngineClient implements EngineClient {
     }
   }
 
+  /** Log the transport a worker actually selected (`falcon` or `rest`) once oca-js has
+   *  resolved it, so a silent REST fallback (no Falcon advertised, a failed upgrade) is
+   *  visible in the runtime log. Polls the worker's `transport` getter while it reads
+   *  `"pending"`; stops once the worker is torn down. A worker that does not report a
+   *  transport (an injected client) logs nothing. */
+  private reportTransport(worker: OcaJobWorker, jobType: string): void {
+    const check = (): void => {
+      if (!this.workers.has(worker)) return;
+      const transport = worker.transport;
+      if (typeof transport !== "string") return;
+      if (transport === "pending") {
+        const t: unknown = setTimeout(check, TRANSPORT_POLL_MS);
+        unrefTimer(t);
+        return;
+      }
+      this.log(transport === "rest" ? "warn" : "info", `worker ${jobType} transport: ${transport}`, {
+        jobType,
+        transport,
+      });
+    };
+    check();
+  }
+
   /** Stop one worker, tolerating a Falcon worker whose transport never bound
    *  (detection still pending) — its `stop` throws, which must not fail teardown. */
-  private async stopWorker(worker: NanoSdkJobWorker): Promise<void> {
+  private async stopWorker(worker: OcaJobWorker): Promise<void> {
     try {
       await (worker.stopGracefully ? worker.stopGracefully() : worker.stop());
     } catch {
@@ -1694,51 +1720,105 @@ export class SdkEngineClient implements EngineClient {
   }
 }
 
-export interface NanoSdkEngineOptions {
+/**
+ * View a real oca-js client as the {@link OcaClient} subset the adapter drives. oca-js types its
+ * inputs with branded keys and its results as interfaces (no index signature), so its client is
+ * not structurally assignable to the loose, fake-friendly `OcaClient` — but it implements every
+ * method with the same runtime contract (the parity is pinned by oca.test.ts against a real
+ * oca-js client). This is the single typed boundary between the two shapes.
+ */
+function toOcaClient(client: OcaClient | EngineSdkClient): OcaClient {
+  // biome-ignore lint/plugin: oca-js's branded/interface-typed client implements the OcaClient subset at runtime (pinned by oca.test.ts); this is the one adapter boundary.
+  return client as OcaClient;
+}
+
+/** How often a pending worker transport selection is re-checked for the log. */
+const TRANSPORT_POLL_MS = 50;
+
+/** Let a timer not hold the process open (Node/Deno timers expose `unref`). */
+function unrefTimer(t: unknown): void {
+  if (isRecord(t) && typeof t.unref === "function") t.unref();
+}
+
+/** Map Urban's `CAMUNDA_TRANSPORT` value onto oca-js's `CAMUNDA_WORKER_TRANSPORT`. */
+export function workerTransportFor(transport: string | undefined): "auto" | "falcon" | "rest" {
+  const mode = (transport ?? "auto").trim().toLowerCase();
+  if (mode === "" || mode === "auto") return "auto";
+  if (mode === "falcon" || mode === "rest") return mode;
+  if (mode === "embedded") {
+    throw new Error(
+      'CAMUNDA_TRANSPORT "embedded" is not built from env: inject an embedded engine client via the `engine` (or `client`) option',
+    );
+  }
+  throw new Error(`unknown CAMUNDA_TRANSPORT "${transport}" (expected auto, falcon, or rest)`);
+}
+
+export interface OcaEngineOptions {
   /** REST base, e.g. http://localhost:8080/v2. */
   restAddress: string;
   token?: string;
-  /** CAMUNDA_TRANSPORT: "auto" | "falcon" | "rest" | "embedded". Passed to createCamundaClient. */
+  /** CAMUNDA_TRANSPORT: "auto" | "falcon" | "rest". Mapped onto oca-js `CAMUNDA_WORKER_TRANSPORT`. */
   transport?: string;
   log?: Log;
-  /** Test seam: inject a ready-made SDK client (or a compatible fake). */
-  client?: NanoSdkClient;
+  /** Inject a ready-made client: a real oca-js `createCamundaClient(...)` client (no glue
+   *  needed), or a compatible fake / custom transport satisfying {@link OcaClient}. */
+  client?: OcaClient | EngineSdkClient;
   /** Override whether the transport forwards FailJob `retryBackOff`. Default: only `transport: "rest"`
-   *  (nano-sdk's Falcon transport, selected by `auto` on Nano, currently drops it). */
+   *  (a Falcon transport, selected by `auto` on Nano, is not relied on to forward it). */
   retryBackOff?: boolean;
-  /** Test seam: provide the SDK client factory instead of importing @nanobpm/nano-sdk. */
-  createClient?: (opts: { restAddress: string; token?: string; transport?: string }) => NanoSdkClient;
+  /** Extra oca-js configuration (e.g. `CAMUNDA_AUTH_STRATEGY`, `CAMUNDA_BASIC_AUTH_USERNAME`,
+   *  OAuth settings), merged under the address/token/transport keys this function derives.
+   *  oca-js also reads `CAMUNDA_*` from the process environment itself. */
+  config?: Record<string, string | undefined>;
+  /** Test seam: provide the SDK client factory instead of importing oca-js. */
+  createClient?: (opts: { restAddress: string; token?: string; transport?: string }) => OcaClient | EngineSdkClient;
 }
 
-async function importNanoSdk(): Promise<
-  (opts: Record<string, unknown>) => NanoSdkClient
+async function importOca(): Promise<
+  (opts: Record<string, unknown>) => OcaClient
 > {
   // Indirect the specifier so the (lazily loaded) module is not resolved at
   // typecheck time and stays out of the import graph for injected-client paths.
-  const spec = "@nanobpm/nano-sdk";
+  const spec = "@camunda8/orchestration-cluster-api";
   const mod: unknown = await import(spec);
-  if (!isNanoSdkModule(mod)) {
-    throw new Error("@nanobpm/nano-sdk does not export createCamundaClient");
+  if (!isOcaModule(mod)) {
+    throw new Error("@camunda8/orchestration-cluster-api does not export createCamundaClient");
   }
   return mod.createCamundaClient;
 }
 
-function isNanoSdkModule(value: unknown): value is {
-  createCamundaClient: (opts: Record<string, unknown>) => NanoSdkClient;
+function isOcaModule(value: unknown): value is {
+  createCamundaClient: (opts: Record<string, unknown>) => OcaClient;
 } {
   return isRecord(value) && typeof value.createCamundaClient === "function";
 }
 
+/** The oca-js `createCamundaClient` config the default engine client is built with. A
+ *  static `token` (Urban's `CAMUNDA_TOKEN`) becomes oca-js `CAMUNDA_BEARER_TOKEN` and selects
+ *  BEARER unless a strategy was configured explicitly; oca-js reuses the client's auth headers
+ *  on the Falcon upgrade for every strategy (BEARER, BASIC, OAUTH). */
+export function ocaClientConfig(opts: OcaEngineOptions): Record<string, string> {
+  const config: Record<string, string> = {};
+  for (const [k, v] of Object.entries(opts.config ?? {})) if (v !== undefined) config[k] = v;
+  config.CAMUNDA_REST_ADDRESS = opts.restAddress;
+  if (opts.token) {
+    config.CAMUNDA_BEARER_TOKEN = opts.token;
+    config.CAMUNDA_AUTH_STRATEGY ??= "BEARER";
+  }
+  config.CAMUNDA_WORKER_TRANSPORT = workerTransportFor(opts.transport);
+  return config;
+}
+
 /**
- * Build the Urban runtime's `EngineClient`, backed by a single `@nanobpm/nano-sdk`
+ * Build the Urban runtime's `EngineClient`, backed by a single oca-js
  * client. Provide a `client`/`createClient` seam to inject a fake (tests, embedded
  * transport); otherwise a client is constructed from `restAddress`/`token`/`transport`.
  */
-export async function createNanoSdkEngineClient(
-  opts: NanoSdkEngineOptions,
+export async function createOcaEngineClient(
+  opts: OcaEngineOptions,
 ): Promise<EngineClient> {
   const log = opts.log ?? (() => {});
-  let client: NanoSdkClient;
+  let client: OcaClient | EngineSdkClient;
   if (opts.client) {
     client = opts.client;
   } else if (opts.createClient) {
@@ -1748,14 +1828,24 @@ export async function createNanoSdkEngineClient(
       transport: opts.transport,
     });
   } else {
-    const createCamundaClient = await importNanoSdk();
-    client = createCamundaClient({
-      config: {
-        CAMUNDA_REST_ADDRESS: opts.restAddress,
-        ...(opts.token ? { CAMUNDA_TOKEN: opts.token } : {}),
-        CAMUNDA_TRANSPORT: opts.transport ?? "auto",
-      },
-    });
+    const config = ocaClientConfig(opts);
+    const createCamundaClient = await importOca();
+    client = createCamundaClient({ config });
   }
   return new SdkEngineClient(client, log, { retryBackOff: opts.retryBackOff ?? opts.transport === "rest" });
 }
+
+// ── Deprecated nano-sdk names (kept for one minor release so injecting apps don't break) ──
+
+/** @deprecated Use {@link OcaActivatedJob}. */
+export type NanoSdkActivatedJob = OcaActivatedJob;
+/** @deprecated Use {@link OcaJobWorkerConfig}. */
+export type NanoSdkJobWorkerConfig = OcaJobWorkerConfig;
+/** @deprecated Use {@link OcaJobWorker}. */
+export type NanoSdkJobWorker = OcaJobWorker;
+/** @deprecated Use {@link OcaClient}. */
+export type NanoSdkClient = OcaClient;
+/** @deprecated Use {@link OcaEngineOptions}. */
+export type NanoSdkEngineOptions = OcaEngineOptions;
+/** @deprecated Use {@link createOcaEngineClient}. */
+export const createNanoSdkEngineClient: typeof createOcaEngineClient = createOcaEngineClient;

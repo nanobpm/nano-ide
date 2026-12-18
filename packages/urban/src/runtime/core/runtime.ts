@@ -36,7 +36,7 @@ export function resolvePort(explicit: number | undefined, envPort: string | unde
   return n;
 }
 
-/** Read the underlying nano-sdk client off an engine when it exposes one (the
+/** Read the underlying oca-js client off an engine when it exposes one (the
  *  `SdkEngineClient` does). Non-SDK engines (e.g. an in-memory test double) have no
  *  `sdk`, so handlers get `undefined` and fall back to the transport-agnostic seam. */
 interface EngineWithSdk extends EngineClient {

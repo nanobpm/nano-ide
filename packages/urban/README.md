@@ -50,9 +50,14 @@ Deno users can still import the TypeScript source directly via the `./source` ex
 
 The engine address comes from `$CAMUNDA_REST_ADDRESS` (default
 `http://localhost:8080/v2`). Transport comes from `$CAMUNDA_TRANSPORT` (default
-`auto`): the `@nanobpm/nano-sdk` client upgrades instance creation and job
+`auto`): the oca-js (`@camunda8/orchestration-cluster-api`) client upgrades job
 serving to Falcon on a Nano server and falls back to REST elsewhere. Set it to
-`rest`, `falcon`, or `embedded` to pin a specific transport.
+`rest` or `falcon` to pin a specific worker transport. Credentials come from
+`$CAMUNDA_TOKEN` (bearer) or the oca-js auth settings (`$CAMUNDA_AUTH_STRATEGY`,
+`$CAMUNDA_BASIC_AUTH_USERNAME`/`_PASSWORD`, `$CAMUNDA_CLIENT_ID`/`_SECRET`,
+`$CAMUNDA_OAUTH_URL`, …); the Falcon upgrade carries the same auth as REST for
+every strategy. Each worker logs the transport it actually selected
+(`worker <type> transport: falcon|rest`, a REST fallback at `warn`).
 
 ### `urban data --serve` — the long-lived data gateway
 
@@ -152,10 +157,14 @@ await app.start();
 await app.stop();                                // releases workers, server, datasources
 ```
 
-The runtime has a single engine client, `SdkEngineClient`, backed by one
-`@nanobpm/nano-sdk` client (a direct dependency). `createNanoSdkEngineClient`
-selects the wire transport via `CAMUNDA_TRANSPORT`: `auto` (default) upgrades to
-Falcon on a Nano server and falls back to REST elsewhere.
+The runtime has a single engine client, `SdkEngineClient`, backed by one oca-js
+(`@camunda8/orchestration-cluster-api`) client (a direct dependency). `createOcaEngineClient`
+selects the job-worker transport via `CAMUNDA_TRANSPORT` (oca-js `CAMUNDA_WORKER_TRANSPORT`):
+`auto` (default) upgrades to Falcon on a Nano server and falls back to REST elsewhere. An app
+can inject its own oca-js client with no glue:
+`createOcaEngineClient({ restAddress, client: createCamundaClient({ config }) })`. The
+nano-sdk-era names (`createNanoSdkEngineClient`, `NanoSdkClient`, …) remain as deprecated
+aliases for one minor release.
 
 ### Failing a job: throw, retry later, or model a timer
 
@@ -185,11 +194,11 @@ normally (spending retries), so a permanently down dependency still ends in an i
 urban-testkit WASM engine honours the back-off on its virtual clock (`engine.advanceTime`), so
 "fails during the window → succeeds after reset, no incident" is deterministic to test.
 
-> **Transport caveat:** nano-sdk's Falcon transport (selected by the default `CAMUNDA_TRANSPORT=auto`
-> on a Nano server) currently drops `retryBackOff`. Preserving retries there would re-activate the job
+> **Transport caveat:** the Falcon transport (selected by the default `CAMUNDA_TRANSPORT=auto`
+> on a Nano server) is not relied on to forward `retryBackOff`. Preserving retries there would re-activate the job
 > immediately in a hot loop, so on any transport other than `rest` a retry-later **fails closed** to a
 > normal, retry-consuming failure. Set `CAMUNDA_TRANSPORT=rest` to get back-off without spending
-> retries (or pass `retryBackOff: true` to `createNanoSdkEngineClient` once your transport forwards it).
+> retries (or pass `retryBackOff: true` to `createOcaEngineClient` once your transport forwards it).
 
 ### Structured logging
 

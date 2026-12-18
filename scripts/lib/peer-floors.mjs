@@ -19,7 +19,7 @@ const SIMPLE_RANGE = /^(\^|~|>=)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
 
 /**
  * @param {Array<{dir: string, manifest: {name?: string, version?: string, peerDependencies?: Record<string, string>}}>} workspaces
- * @returns {{ drift: Array<{dir: string, name: string, dep: string, from: string, to: string}>, unsupported: Array<{dir: string, dep: string, range: string}> }}
+ * @returns {{ drift: Array<{dir: string, name: string, dep: string, from: string, to: string}>, unsupported: Array<{dir: string, dep: string, range: string}>, targets: Array<{dir: string, dep: string, to: string}> }}
  */
 export function planPeerFloors(workspaces) {
 	const versions = new Map();
@@ -28,6 +28,7 @@ export function planPeerFloors(workspaces) {
 	}
 	const drift = [];
 	const unsupported = [];
+	const targets = [];
 	for (const { dir, manifest } of workspaces) {
 		for (const [dep, range] of Object.entries(manifest.peerDependencies ?? {})) {
 			const version = versions.get(dep);
@@ -38,10 +39,11 @@ export function planPeerFloors(workspaces) {
 				continue;
 			}
 			const to = `${m[1] ?? ""}${version}`;
+			targets.push({ dir, dep, to });
 			if (to !== range) drift.push({ dir, name: manifest.name ?? dir, dep, from: range, to });
 		}
 	}
-	return { drift, unsupported };
+	return { drift, unsupported, targets };
 }
 
 /**
@@ -61,14 +63,31 @@ export function applyToManifest(dir, manifest, drift) {
 }
 
 /**
- * Apply drift entries to the root package-lock.json object, whose `packages["<dir>"]`
- * entries mirror each workspace's peerDependencies (mutates; returns whether it changed).
+ * Lockfile mirror entries (`packages["<dir>"].peerDependencies`) that differ from the
+ * derived targets. Checked independently of the manifests: a manifest can already be
+ * derived while its lockfile mirror is stale.
  * @param {{packages?: Record<string, {peerDependencies?: Record<string, string>}>}} lock
- * @param {Array<{dir: string, dep: string, to: string}>} drift
+ * @param {Array<{dir: string, dep: string, to: string}>} targets
  */
-export function applyToLockfile(lock, drift) {
+export function lockfileDrift(lock, targets) {
+	const out = [];
+	for (const t of targets) {
+		const from = lock.packages?.[t.dir]?.peerDependencies?.[t.dep];
+		if (from !== undefined && from !== t.to) out.push({ dir: t.dir, dep: t.dep, from, to: t.to });
+	}
+	return out;
+}
+
+/**
+ * Bring the root package-lock.json mirror of each workspace's peerDependencies to the
+ * derived targets (pass `targets`, not only manifest drift, so lockfile-only drift is
+ * repaired too). Mutates; returns whether it changed.
+ * @param {{packages?: Record<string, {peerDependencies?: Record<string, string>}>}} lock
+ * @param {Array<{dir: string, dep: string, to: string}>} targets
+ */
+export function applyToLockfile(lock, targets) {
 	let changed = false;
-	for (const d of drift) {
+	for (const d of targets) {
 		const entry = lock.packages?.[d.dir];
 		if (!entry?.peerDependencies || !(d.dep in entry.peerDependencies)) continue;
 		if (entry.peerDependencies[d.dep] === d.to) continue;

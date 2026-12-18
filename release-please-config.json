@@ -6,7 +6,7 @@
   "separator": "@",
   "separate-pull-requests": false,
   "plugins": [
-    "node-workspace"
+    { "type": "node-workspace", "updatePeerDependencies": true }
   ],
   "changelog-sections": [
     { "type": "feat", "section": "Features" },

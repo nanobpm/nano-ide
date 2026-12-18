@@ -12,7 +12,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { applyToLockfile, applyToManifest, planPeerFloors } from "./lib/peer-floors.mjs";
+import { applyToLockfile, applyToManifest, lockfileDrift, planPeerFloors } from "./lib/peer-floors.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const write = process.argv.includes("--write");
@@ -27,7 +27,10 @@ const workspaces = readdirSync(join(repoRoot, "packages"), { withFileTypes: true
 		return { dir, manifest: readJson(join(repoRoot, dir, "package.json")) };
 	});
 
-const { drift, unsupported } = planPeerFloors(workspaces);
+const { drift, unsupported, targets } = planPeerFloors(workspaces);
+const lockPath = join(repoRoot, "package-lock.json");
+const lock = readJson(lockPath);
+const lockDrift = lockfileDrift(lock, targets);
 
 for (const u of unsupported) {
 	console.error(
@@ -40,11 +43,10 @@ if (write) {
 	for (const { dir, manifest } of workspaces) {
 		if (applyToManifest(dir, manifest, drift)) writeJson(join(repoRoot, dir, "package.json"), manifest);
 	}
-	const lockPath = join(repoRoot, "package-lock.json");
-	const lock = readJson(lockPath);
-	if (applyToLockfile(lock, drift)) writeJson(lockPath, lock);
+	if (applyToLockfile(lock, targets)) writeJson(lockPath, lock);
 	for (const d of drift) console.log(`sync:peer-floors — ${d.dir}: ${d.dep} ${d.from} -> ${d.to}`);
-	if (drift.length === 0) console.log("sync:peer-floors — nothing to update.");
+	for (const d of lockDrift) console.log(`sync:peer-floors — package-lock.json ${d.dir}: ${d.dep} ${d.from} -> ${d.to}`);
+	if (drift.length === 0 && lockDrift.length === 0) console.log("sync:peer-floors — nothing to update.");
 	process.exit(unsupported.length > 0 ? 1 : 0);
 }
 
@@ -54,5 +56,11 @@ for (const d of drift) {
 			`expected "${d.to}". Run \`npm run sync:peer-floors\`.`,
 	);
 }
-if (drift.length > 0 || unsupported.length > 0) process.exit(1);
+for (const d of lockDrift) {
+	console.error(
+		`::error::package-lock.json packages["${d.dir}"].peerDependencies["${d.dep}"] is "${d.from}"; ` +
+			`expected "${d.to}". Run \`npm run sync:peer-floors\`.`,
+	);
+}
+if (drift.length > 0 || lockDrift.length > 0 || unsupported.length > 0) process.exit(1);
 console.log("check:peer-floors — every intra-repo peerDependencies range tracks its sibling's version. ✅");

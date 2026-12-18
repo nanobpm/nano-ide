@@ -32,3 +32,13 @@ test("isNonRetryableError is structural and rejects ordinary errors", () => {
   assert.equal(isNonRetryableError(null), false);
   assert.equal(isNonRetryableError("x"), false);
 });
+
+test("requireVar accepts interface-shaped variables without an index signature (compile-time guard)", () => {
+  interface In {
+    planKey: string;
+    count?: number;
+  }
+  const vars: In = { planKey: "p1" };
+  assert.equal(requireVar(vars, "planKey"), "p1");
+  assert.throws(() => requireVar(vars, "count"), MissingVariableError);
+});

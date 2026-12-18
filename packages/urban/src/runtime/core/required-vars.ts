@@ -34,8 +34,10 @@ export function isNonRetryableError(err: unknown): boolean {
  * (`undefined`) or `null`. Use it at the top of a handler for every variable the process is
  * expected to have seeded: `const planKey = requireVar(job.variables, "planKey")`.
  */
-export function requireVar(vars: Readonly<Record<string, unknown>>, name: string): unknown {
-  const v = Object.hasOwn(vars, name) ? vars[name] : undefined;
+export function requireVar(vars: object, name: string): unknown {
+  // `object` (not a string-indexed record) so plain interfaces without an index signature — the
+  // shape `EngineJob<In>`/`AppJobHandler<In>` support — are accepted without a cast.
+  const v: unknown = Object.hasOwn(vars, name) ? Reflect.get(vars, name) : undefined;
   if (v === undefined || v === null) throw new MissingVariableError(name);
   return v;
 }

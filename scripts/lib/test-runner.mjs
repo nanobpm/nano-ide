@@ -344,12 +344,10 @@ export function isBuildFresh(ws) {
 	const out = join(ws.dir, ws.output);
 	if (!existsSync(out)) return false;
 	const outMtime = statSync(out).mtimeMs;
-	// A runner build that failed may still have emitted output (tsc without
-	// noEmitOnError). The marker is written after that build, so output not
-	// rewritten since is untrusted; output written later (e.g. an explicit
-	// `npm run build` that succeeded) supersedes the marker.
-	const marker = buildFailedMarker(ws);
-	if (existsSync(marker) && outMtime <= statSync(marker).mtimeMs) return false;
+	// A failed build may still have emitted output (tsc without noEmitOnError),
+	// so output timestamps never prove success. Every build entry point records
+	// its outcome via `recordedBuild`; only a recorded success clears the marker.
+	if (existsSync(buildFailedMarker(ws))) return false;
 	return outMtime >= newestSourceMtime(ws.dir);
 }
 
@@ -393,6 +391,46 @@ export function buildFailedMarker(ws) {
 }
 
 /**
+ * Run `build(ws)` and record its outcome: a failure writes the failed-build
+ * marker (then rethrows), a success clears it. Every build entry point — the
+ * runner and the root `npm run build` — goes through this, so success is
+ * recorded explicitly rather than inferred from output timestamps.
+ *
+ * @param {Workspace} ws
+ * @param {(ws: Workspace) => void} build
+ */
+export function recordedBuild(ws, build) {
+	const marker = buildFailedMarker(ws);
+	try {
+		build(ws);
+	} catch (err) {
+		mkdirSync(join(marker, ".."), { recursive: true });
+		writeFileSync(marker, `${new Date().toISOString()}\n`);
+		throw err;
+	}
+	rmSync(marker, { force: true });
+}
+
+/**
+ * Build `workspaces` in dependency order through `recordedBuild` (the root
+ * `npm run build`). Stops at the first failure, which is rethrown.
+ *
+ * @param {Workspace[]} workspaces
+ * @param {(ws: Workspace) => void} build
+ * @param {(msg: string) => void} [log]
+ */
+export function buildWorkspaces(workspaces, build, log = () => {}) {
+	const byName = new Map(workspaces.map((w) => [w.name, w]));
+	const order = topologicalBuildOrder(workspaces);
+	log(`Building ${order.length} workspace(s) in dependency order:`);
+	for (const name of order) log(`  - ${name}`);
+	for (const name of order) {
+		const w = byName.get(name);
+		if (w) recordedBuild(w, build);
+	}
+}
+
+/**
  * Build every stale workspace `self`'s tests need, in build order. A failed
  * build leaves a marker so its (possibly emitted) output is never trusted as
  * fresh; a successful one clears it. With `env.TEST_BUILD === "0"` nothing is
@@ -422,15 +460,11 @@ export function ensureBuilds({ self, workspaces, includeSelf, env, build, log = 
 	/** @type {string[]} */
 	const built = [];
 	for (const w of stale) {
-		const marker = buildFailedMarker(w);
 		try {
-			build(w);
+			recordedBuild(w, build);
 		} catch {
-			mkdirSync(join(marker, ".."), { recursive: true });
-			writeFileSync(marker, `${new Date().toISOString()}\n`);
-			return { ok: false, message: `building ${w.name} failed; fix the build (\`npm run build -w ${w.name}\`) before testing.` };
+			return { ok: false, message: `building ${w.name} failed; fix the build (\`npm run build\`) before testing.` };
 		}
-		rmSync(marker, { force: true });
 		built.push(w.name);
 	}
 	return { ok: true, built };

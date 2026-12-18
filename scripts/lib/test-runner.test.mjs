@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import {
 	buildClosure,
 	buildOutput,
+	buildWorkspaces,
 	ensureBuilds,
 	findTestFiles,
 	globToRegExp,
@@ -368,11 +369,22 @@ test("ensureBuilds: a failed build that emitted output is not trusted as fresh n
 	});
 });
 
+/** Simulate the root `npm run build` (scripts/build-workspaces.mjs) over the fake repo. */
+function explicitBuild(dir) {
+	const later = new Date(Date.now() + 5_000);
+	buildWorkspaces(readWorkspaces(dir), (w) => {
+		try {
+			execFileSync(process.execPath, ["build.cjs"], { cwd: w.dir, stdio: "ignore" });
+		} finally {
+			if (existsSync(join(w.dir, "dist", "index.js"))) utimesSync(join(w.dir, "dist", "index.js"), later, later);
+		}
+	});
+}
+
 test("ensureBuilds: a successful explicit build after a failed runner build clears the failure (TEST_BUILD=0)", async () => {
 	await withTmp((dir) => {
 		const { run } = fakeRepo(dir);
-		const pkgA = join(dir, "packages", "a");
-		const src = join(pkgA, "src", "index.js");
+		const src = join(dir, "packages", "a", "src", "index.js");
 		writeFileSync(src, "BROKEN");
 		const past = new Date(Date.now() - 30_000);
 		utimesSync(src, past, past);
@@ -380,11 +392,32 @@ test("ensureBuilds: a successful explicit build after a failed runner build clea
 		// The user fixes the source and runs `npm run build` themselves (not via the runner).
 		writeFileSync(src, "fixed");
 		utimesSync(src, past, past);
-		const later = new Date(Date.now() + 5_000);
-		for (const p of ["a", "b"]) {
-			execFileSync(process.execPath, ["build.cjs"], { cwd: join(dir, "packages", p), stdio: "ignore" });
-			utimesSync(join(dir, "packages", p, "dist", "index.js"), later, later);
-		}
+		explicitBuild(dir);
 		assert.deepEqual(run({ TEST_BUILD: "0" }), { ok: true, built: [] });
+	});
+});
+
+test("ensureBuilds: a failed explicit build that emits newer output is still untrusted (TEST_BUILD=0)", async () => {
+	await withTmp((dir) => {
+		const { run } = fakeRepo(dir);
+		const src = join(dir, "packages", "a", "src", "index.js");
+		writeFileSync(src, "BROKEN");
+		const past = new Date(Date.now() - 30_000);
+		utimesSync(src, past, past);
+		assert.equal(run().ok, false);
+		assert.throws(() => explicitBuild(dir));
+		assert.equal(run({ TEST_BUILD: "0" }).ok, false);
+	});
+});
+
+test("ensureBuilds: a failed explicit build with no prior runner build is untrusted (TEST_BUILD=0)", async () => {
+	await withTmp((dir) => {
+		const { run } = fakeRepo(dir);
+		const src = join(dir, "packages", "a", "src", "index.js");
+		writeFileSync(src, "BROKEN");
+		const past = new Date(Date.now() - 30_000);
+		utimesSync(src, past, past);
+		assert.throws(() => explicitBuild(dir));
+		assert.equal(run({ TEST_BUILD: "0" }).ok, false);
 	});
 });

@@ -99,7 +99,8 @@
 		"test": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/**/*.test.ts\"",
 		"test:conformance": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/context/conformance/**/*.conformance.ts\"",
 		"check:pii": "node --experimental-strip-types scripts/check-pii.ts",
-		"test:deno": "deno test -A --no-check src/"
+		"test:deno": "deno test -A --no-check src/",
+		"test:browser": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/**/*.browser-e2e.ts\""
 	},
 	"dependencies": {
 		"@modelcontextprotocol/sdk": "^1.30.0",
@@ -114,6 +115,7 @@
 	},
 	"devDependencies": {
 		"@types/node": "^22.20.1",
+		"playwright-core": "^1.66.1",
 		"typescript": "^5.9.3"
 	}
 }

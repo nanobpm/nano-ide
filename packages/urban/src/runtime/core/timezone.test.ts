@@ -58,3 +58,18 @@ test("#705: localDay rejects an invalid instant or zone instead of mis-bucketing
   assert.throws(() => localDay("not a date", "UTC"), RangeError);
   assert.throws(() => localDay(0, "+05:00"), RangeError);
 });
+
+test("#705: validation and formatting share one cached Intl.DateTimeFormat per zone", (t) => {
+  const Real = Intl.DateTimeFormat;
+  let constructed = 0;
+  t.mock.method(Intl, "DateTimeFormat", function (...args: ConstructorParameters<typeof Intl.DateTimeFormat>) {
+    constructed++;
+    return new Real(...args);
+  });
+  // A zone no earlier test used, so the cache starts cold for it.
+  const zone = "Asia/Kathmandu";
+  assert.equal(localDay(Date.UTC(2026, 0, 1, 12), zone), "2026-01-01");
+  assert.equal(isIanaTimeZone(zone), true);
+  assert.equal(localDay(Date.UTC(2026, 0, 2, 12), zone), "2026-01-02");
+  assert.equal(constructed, 1);
+});

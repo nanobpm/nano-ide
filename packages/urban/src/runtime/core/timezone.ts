@@ -26,12 +26,31 @@ const IANA_NAME = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){0,2}$/;
 export function isIanaTimeZone(value: unknown): value is string {
   if (typeof value !== "string" || value.length === 0 || value.length > 64) return false;
   if (!IANA_NAME.test(value)) return false;
+  return dayFormatter(value) !== null;
+}
+
+/** Max distinct zones whose formatter is kept; the oldest entry is evicted beyond this. */
+export const DAY_FORMATTER_CACHE_MAX = 64;
+const dayFormatters = new Map<string, Intl.DateTimeFormat | null>();
+
+/** The `YYYY-MM-DD` day formatter for `zone`, built once per zone and reused for both validation
+ *  and formatting through a bounded insertion-ordered cache (`null` = Intl rejects the zone).
+ *  Callers must have checked the IANA grammar and length first, so the cache keys stay bounded. */
+function dayFormatter(zone: string): Intl.DateTimeFormat | null {
+  if (dayFormatters.has(zone)) return dayFormatters.get(zone) ?? null;
+  let fmt: Intl.DateTimeFormat | null;
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value });
-    return true;
+    // en-CA formats as YYYY-MM-DD; localDay assembles from parts so the shape never depends on locale data.
+    fmt = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
   } catch {
-    return false;
+    fmt = null;
   }
+  if (dayFormatters.size >= DAY_FORMATTER_CACHE_MAX) {
+    const oldest = dayFormatters.keys().next().value;
+    if (oldest !== undefined) dayFormatters.delete(oldest);
+  }
+  dayFormatters.set(zone, fmt);
+  return fmt;
 }
 
 /** The host process zone — the fallback when the viewer's zone is absent or invalid. */
@@ -52,14 +71,9 @@ export function viewerTimeZone(req: { headers: Headers }): string {
 export function localDay(instant: number | string | Date, timeZone: string): string {
   const d = instant instanceof Date ? instant : new Date(instant);
   if (Number.isNaN(d.getTime())) throw new RangeError(`localDay: invalid instant ${String(instant)}`);
-  if (!isIanaTimeZone(timeZone)) throw new RangeError(`localDay: invalid IANA timezone ${timeZone}`);
-  // en-CA formats as YYYY-MM-DD; assemble from parts so the shape never depends on locale data.
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(d);
+  const fmt = isIanaTimeZone(timeZone) ? dayFormatter(timeZone) : null;
+  if (fmt === null) throw new RangeError(`localDay: invalid IANA timezone ${timeZone}`);
+  const parts = fmt.formatToParts(d);
   const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";
   return `${get("year")}-${get("month")}-${get("day")}`;
 }

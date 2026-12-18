@@ -317,7 +317,7 @@ export async function mountWorkers(
   let drains: Promise<void>[] | undefined;
   const subDone: boolean[] = [];
   const stopAwaiters = new Set<Promise<unknown>>();
-  // Self-stop exclusions added by stop(), retired together when the enclosing teardown ends.
+  // Self-stop exclusions added by stop(), each retired when ITS caller's enclosing teardown ends.
   const selfExcluded = new Set<Promise<unknown>>();
   const wakes = new Set<() => void>();
   const ownStore = ctx.host.createAsyncStore?.<{ own?: Promise<unknown> }>();
@@ -470,7 +470,7 @@ export async function mountWorkers(
       const ownSlot = ownStore?.current();
       await Promise.resolve();
       const own = ownSlot?.own;
-      // The exclusion lives until the ENCLOSING app teardown ends (`retire()`), not just this call:
+      // The exclusion lives until this caller's ENCLOSING app teardown ends (`retire()`), not just this call:
       // after this stop() returns the self-stopper goes on to await the rest of teardown (e.g. an
       // engine close that awaits OTHER handlers), so re-awaiting it from a sibling self-stopper's
       // still-running stop() would form a cycle. retire() then drops it on success AND failure, so a
@@ -537,8 +537,14 @@ export async function mountWorkers(
       }
     },
     retire() {
-      for (const p of selfExcluded) stopAwaiters.delete(p);
-      selfExcluded.clear();
+      // Per caller: drop only the exclusion of the handler whose own app teardown just ended (read
+      // from the async store, which follows that teardown's await chain). A sibling self-stopper or
+      // an overlapping external stop still in flight must not keep this handler excluded once it
+      // has caught its failure and resumed work.
+      const own = ownStore?.current()?.own;
+      if (own === undefined || !selfExcluded.has(own)) return;
+      selfExcluded.delete(own);
+      stopAwaiters.delete(own);
     },
     settled: () => active.size === 0,
     describe: () => ({ jobTypes }),

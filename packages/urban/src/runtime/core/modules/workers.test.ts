@@ -836,6 +836,8 @@ test("a self-stopper that catches a settlement timeout and keeps working is awai
         await handle.stop();
       } catch (e) {
         caught = e;
+      } finally {
+        handle.retire?.(); // this handler's enclosing (failed) app teardown ended
       }
       await tailGate; // keeps working after catching the timeout
       selfDone = true;
@@ -861,7 +863,6 @@ test("a self-stopper that catches a settlement timeout and keeps working is awai
   assert.ok(caught instanceof WorkerSettlementError, `expected a WorkerSettlementError, got ${String(caught)}`);
   releasePeer();
   await peer;
-  handle.retire?.(); // the enclosing (failed) app teardown ended
   // Pre-fix the retry skipped the still-live former self-stopper and resolved at once.
   await assert.rejects(handle.stop(), WorkerSettlementError, "the retry must await the still-live former self-stopper");
   releaseTail();
@@ -1083,9 +1084,17 @@ test("a self-stop exclusion survives its stop() returning and is retired by reti
     releaseTail = resolve;
   });
   let stopped = false;
+  let retired = false;
+  let releaseRetire!: () => void;
+  const retireGate = new Promise<void>((resolve) => {
+    releaseRetire = resolve;
+  });
   const self: AppJobHandler = async () => {
     await handle.stop(); // succeeds: only this (excluded) handler is live
     stopped = true;
+    await retireGate; // its enclosing app teardown is still running (e.g. engine close)
+    handle.retire?.(); // retired in the caller's own context when its teardown ends
+    retired = true;
     await tailGate; // keeps working, e.g. after a sibling module's teardown failed
     return {};
   };
@@ -1100,7 +1109,10 @@ test("a self-stop exclusion survives its stop() returning and is retired by reti
   // Until the enclosing teardown retires it, the exclusion stays (a sibling self-stopper's stop()
   // must not re-await this handler while it goes on into engine close).
   await handle.stop();
-  handle.retire?.();
+  handle.retire?.(); // an external caller's retire() must not drop another handler's exclusion
+  await handle.stop();
+  releaseRetire();
+  while (!retired) await new Promise((resolve) => setTimeout(resolve, 5));
   await assert.rejects(handle.stop(), WorkerSettlementError, "an external retry must await the still-live handler");
   releaseTail();
   await job;

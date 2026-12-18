@@ -1049,3 +1049,57 @@ test("two self-stopping handlers do not deadlock when engine close awaits the ot
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("an overlapping external stop re-awaits a self-stopper that caught its own engine settlement timeout (issue #449)", async () => {
+  const dir = await makeFixture();
+  await writeFile(
+    join(dir, "workers", "handlers.ts"),
+    `export const handlers = {
+      "wf.claim": async () => {
+        try {
+          await globalThis.__issue449Stop();
+        } catch {}
+        await globalThis.__issue449Resume;
+        return { dataOpen: globalThis.__issue449DataOpen() };
+      },
+    };`,
+  );
+  let releaseResume!: () => void;
+  const resume = new Promise<void>((resolve) => {
+    releaseResume = resolve;
+  });
+  const closeGates: Array<{ settle: (fail: boolean) => void }> = [];
+  const host = createNodeHost({ cwd: dir, log: () => {} });
+  const engine = new (class extends FakeEngine {
+    override close() {
+      return new Promise<void>((resolve, reject) => {
+        closeGates.push({
+          settle: (fail) =>
+            fail ? reject(new WorkerSettlementError(20, 1, { message: "close() timed out; the engine was NOT freed" })) : resolve(),
+        });
+      });
+    }
+  })();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0, workerSettleTimeoutMs: 1000 });
+  Reflect.set(globalThis, "__issue449Stop", () => app.stop());
+  Reflect.set(globalThis, "__issue449Resume", resume);
+  Reflect.set(globalThis, "__issue449DataOpen", () => app.data !== undefined);
+  try {
+    await app.start();
+    const job = engine.deliver("wf.claim", { jobKey: "1", jobType: "wf.claim", variables: {} });
+    while (closeGates.length < 1) await new Promise((resolve) => setTimeout(resolve, 1));
+    const external = app.stop();
+    while (closeGates.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+    closeGates[0].settle(true); // the self-stopper's teardown times out; it catches and resumes
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    closeGates[1].settle(false); // the external stop's engine close settles
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseResume();
+    assert.deepEqual(await job, { dataOpen: true }, "the data layer must stay open until the resumed handler settles");
+    await external;
+    assert.equal(app.data, undefined);
+  } finally {
+    for (const k of ["__issue449Stop", "__issue449Resume", "__issue449DataOpen"]) Reflect.deleteProperty(globalThis, k);
+    await rm(dir, { recursive: true, force: true });
+  }
+});

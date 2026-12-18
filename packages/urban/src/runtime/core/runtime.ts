@@ -203,20 +203,15 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
 
   // Release every mounted resource and reset internal state so a subsequent
   // start() begins clean. Used by stop() and by start()'s failure path.
-  // Concurrent teardowns (e.g. two handlers that each call app.stop()) share one retire point: a
-  // module's per-teardown state is retired only when the LAST in-flight teardown ends.
-  let teardownDepth = 0;
-  const toRetire = new Set<Mounted>();
+  // Each teardown retires per-teardown module state (a self-stopping handler's exclusion) when IT
+  // ends, in its caller's async context — not when the last overlapping teardown ends, which would
+  // keep a handler that caught its own failure and resumed excluded from an external stop's wait.
   const teardown = async () => {
-    teardownDepth++;
-    for (const m of mounted) toRetire.add(m);
+    const mine = [...mounted];
     try {
       await teardownOnce();
     } finally {
-      if (--teardownDepth === 0) {
-        for (const m of toRetire) m.retire?.();
-        toRetire.clear();
-      }
+      for (const m of mine) m.retire?.();
     }
   };
   const teardownOnce = async () => {
@@ -282,6 +277,14 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
       host.log("warn", "error closing engine", { error: String(e) });
       if (e instanceof WorkerSettlementError) throw e;
       terminalEngineError = { error: e };
+    }
+    // Re-check handler settlement after the engine settled: a self-stopper whose own teardown ended
+    // (its exclusion retired) while this one awaited the engine may have resumed work, so re-await
+    // every still-live module before closing the data layer underneath it. Still-excluded concurrent
+    // self-stoppers are skipped by the module itself; a timeout fails closed like any settlement.
+    for (const m of stillMounted) {
+      if (m.settled?.() !== false) continue;
+      await m.stop();
     }
     if (data) data.closeAll();
     mounted.length = 0;

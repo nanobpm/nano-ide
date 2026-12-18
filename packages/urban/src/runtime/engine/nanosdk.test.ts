@@ -7,6 +7,7 @@ import {
   normalizeWaitStateType,
   requireProcessInstanceKey,
   SdkEngineClient,
+  splitUserTaskVariableFilter,
   userTaskSearchRequest,
   variableSearchRequest,
   type OcaActivatedJob,
@@ -2253,4 +2254,18 @@ test("userTaskSearchRequest forwards the exact-match `name` filter verbatim (bla
 test("variableSearchRequest keeps the legacy trim-and-drop-blank rule for `name`", () => {
   assert.deepEqual(variableSearchRequest({ filter: { name: "  " } }).filter, {});
   assert.deepEqual(variableSearchRequest({ filter: { name: "  total " } }).filter, { name: "total" });
+});
+
+test("splitUserTaskVariableFilter keeps userTaskKey off the generated filter and rejects selectors it cannot honour (#704, #636)", () => {
+  assert.deepEqual(splitUserTaskVariableFilter({ name: { $like: "a*" } }), {
+    taskKey: undefined,
+    filter: { name: { $like: "a*" } },
+  });
+  assert.deepEqual(splitUserTaskVariableFilter({ userTaskKey: "  ", scopeKey: "3" }), { taskKey: undefined, filter: { scopeKey: "3" } });
+  const split = splitUserTaskVariableFilter({ userTaskKey: "11", processInstanceKey: "3", name: " label " });
+  assert.equal(split.taskKey, "11");
+  assert.equal(split.processInstanceKey, "3");
+  assert.equal(split.name, "label");
+  assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "11", name: { $like: "a*" } }), /plain-string `name`/);
+  assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "11", value: "1" }), /cannot be combined with value/);
 });

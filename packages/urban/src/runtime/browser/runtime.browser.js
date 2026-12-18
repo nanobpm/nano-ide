@@ -2976,11 +2976,34 @@ function autoSizeAppView(frame) {
   let observer = null;
   /** @type {any} */
   let mutations = null;
+  /** @type {any} */
+  let embedWindow = null;
+  /** @type {any} */
+  let restoreWindow = null;
   const detach = () => {
     if (observer) { observer.disconnect(); observer = null; }
     if (mutations) { mutations.disconnect(); mutations = null; }
+    if (embedWindow) { embedWindow.removeEventListener("pagehide", onHide); embedWindow = null; }
+    if (restoreWindow) { restoreWindow.removeEventListener("pageshow", onShow); restoreWindow = null; }
   };
-  const attach = () => {
+  /** @param {any} ev */
+  const onHide = (ev) => {
+    const win = embedWindow;
+    detach();
+    // A persisted pagehide means the document went into the back/forward cache: restoring
+    // it fires `pageshow` (persisted), NOT another iframe `load`, so re-attach from there
+    // or sizing would stay disconnected and later growth would clip (nano-ide#702).
+    if (ev && ev.persisted && win) {
+      restoreWindow = win;
+      win.addEventListener("pageshow", onShow);
+    }
+  };
+  /** @param {any} ev */
+  const onShow = (ev) => {
+    if (ev && ev.persisted) attach();
+  };
+  /** @returns {void} */
+  function attach() {
     detach();
     const messageSized = appViewMessageSized.has(frame);
     appViewMessageSized.delete(frame);
@@ -3011,6 +3034,15 @@ function autoSizeAppView(frame) {
       if (root.scrollHeight > (Number.parseInt(frame.style.height, 10) || 0)) frame.setAttribute("scrolling", "auto");
     };
     observer = new RO(measure);
+    // Detach as the embed document unloads (in-frame navigation), not only on the next
+    // `load`: an observer still watching the outgoing document sees it torn down and a real
+    // browser reports a "ResizeObserver loop completed with undelivered notifications"
+    // error for it (nano-ide#702). The next `load` re-attaches to the incoming document.
+    const win = root.ownerDocument && root.ownerDocument.defaultView;
+    if (win && typeof win.addEventListener === "function") {
+      embedWindow = win;
+      win.addEventListener("pagehide", onHide);
+    }
     observer.observe(root);
     const body = root.ownerDocument && root.ownerDocument.body;
     if (body) observer.observe(body);
@@ -3022,7 +3054,7 @@ function autoSizeAppView(frame) {
       mutations.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
     }
     measure();
-  };
+  }
   frame.addEventListener("load", attach);
   return () => {
     frame.removeEventListener("load", attach);

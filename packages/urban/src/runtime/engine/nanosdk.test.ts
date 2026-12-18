@@ -13,6 +13,7 @@ import {
   type NanoSdkJobWorkerConfig,
 } from "./nanosdk.ts";
 import { BpmnError } from "../core/host.ts";
+import { requireVar } from "../core/required-vars.ts";
 import { RETRY_LATER_UNTIL_VARIABLE, RetryLaterError } from "../core/retry-later.ts";
 import {
   assertDeployedWaitStateType,
@@ -1368,6 +1369,31 @@ test("registerWorker falls back to fail() when the BPMN error report itself thro
   assert.equal(failBody?.errorMessage, "no such record");
   // A BpmnError is a modelled, deterministic outcome: pin retries:0 so it does NOT consume the
   // retry budget (unlike a generic handler failure, which omits retries to self-heal).
+  assert.equal(failBody?.retries, 0);
+});
+
+test("registerWorker fails a missing required variable with retries:0 and a message naming it (#154)", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", (job) => {
+    requireVar(job.variables, "planKey");
+  });
+  const rec = client.workers[0];
+  let failBody: { errorMessage: string; retries?: number } | undefined;
+  const job: NanoSdkActivatedJob = {
+    jobKey: "j1",
+    variables: {},
+    async complete() {
+      throw new Error("should not complete");
+    },
+    async fail(body: { errorMessage: string; retries?: number }) {
+      failBody = body;
+      return "failed";
+    },
+  };
+  await rec.dispatch(job);
+  assert.equal(failBody?.errorMessage, "required variable `planKey` is not set");
+  // Deterministic: redelivery would re-fail identically, so it parks as an incident at once.
   assert.equal(failBody?.retries, 0);
 });
 

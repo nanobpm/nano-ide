@@ -6,7 +6,8 @@
 // cannot cap parallelism from outside: the cap must live here.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, relative, sep } from "node:path";
 import { topologicalBuildOrder } from "./build-order.mjs";
@@ -437,7 +438,9 @@ export function recordedBuild(ws, build, isFresh) {
 }
 
 /**
- * Per-workspace build lock directory (atomic `mkdir`), beside the marker.
+ * Per-workspace build lock file, beside the marker. Its content is the
+ * holder's token (`<pid>:<nonce>`); it is created atomically *with* that
+ * content (hard-link of a fully written temp file), so it is never ownerless.
  *
  * @param {Workspace} ws
  */
@@ -455,36 +458,105 @@ function pidAlive(pid) {
 	}
 }
 
+/** @param {unknown} err @param {string} code */
+function isCode(err, code) {
+	return err instanceof Error && "code" in err && err.code === code;
+}
+
+/** @param {string} path @returns {string | undefined} */
+function readToken(path) {
+	try {
+		return readFileSync(path, "utf8");
+	} catch (err) {
+		if (isCode(err, "ENOENT")) return undefined;
+		throw err;
+	}
+}
+
 /**
- * Acquire the workspace build lock, blocking (synchronously) while a live
- * process holds it. A lock left by a dead process (killed build) is broken.
+ * Whether a lock token names a live holder. A malformed token (corrupt or
+ * legacy lock) has no live owner and is breakable.
+ *
+ * @param {string} token
+ */
+function tokenAlive(token) {
+	const m = /^(\d+):[0-9a-f]+$/.exec(token);
+	return m !== null && pidAlive(Number(m[1]));
+}
+
+/**
+ * Break the build lock iff it still holds the stale `token`. Competing
+ * recoverers of the same token are serialised by an exclusive per-token
+ * breaker (`mkdir`), and the lock can only leave state `token` through that
+ * breaker, so a recoverer can never delete a lock a different owner acquired.
  *
  * @param {Workspace} ws
- * @returns {() => void} release
+ * @param {string} token the stale content observed in the lock
+ * @returns {boolean} whether this call removed the lock
+ */
+export function breakStaleLock(ws, token) {
+	const lock = buildLockDir(ws);
+	const breaker = `${lock}.break-${createHash("sha256").update(token).digest("hex").slice(0, 16)}`;
+	try {
+		mkdirSync(breaker);
+	} catch (err) {
+		if (!isCode(err, "EEXIST")) throw err;
+		// Another recoverer owns this token. Its critical section is two fs ops,
+		// so a breaker older than that is abandoned (recoverer died): clear it.
+		try {
+			if (Date.now() - statSync(breaker).mtimeMs > 10_000) rmSync(breaker, { recursive: true, force: true });
+		} catch {
+			// Removed concurrently: nothing to clear.
+		}
+		return false;
+	}
+	try {
+		if (readToken(lock) !== token) return false;
+		rmSync(lock, { force: true });
+		return true;
+	} finally {
+		rmSync(breaker, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Acquire the workspace build lock, blocking (synchronously) while a live
+ * process holds it. A lock left by a dead (or unidentifiable) owner is broken.
+ *
+ * @param {Workspace} ws
+ * @returns {() => void} release (removes the lock only while it is still ours)
  */
 export function acquireBuildLock(ws) {
-	const dir = buildLockDir(ws);
-	const owner = join(dir, "pid");
+	const lock = buildLockDir(ws);
+	const token = `${process.pid}:${randomBytes(8).toString("hex")}`;
+	const tmp = `${lock}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	const sleeper = new Int32Array(new SharedArrayBuffer(4));
-	for (;;) {
-		try {
-			mkdirSync(dir);
-			writeFileSync(owner, String(process.pid));
-			return () => rmSync(dir, { recursive: true, force: true });
-		} catch (err) {
-			if (!(err instanceof Error && "code" in err && err.code === "EEXIST")) throw err;
+	writeFileSync(tmp, token);
+	try {
+		for (;;) {
+			try {
+				linkSync(tmp, lock);
+				return () => {
+					if (readToken(lock) === token) rmSync(lock, { force: true });
+				};
+			} catch (err) {
+				if (!isCode(err, "EEXIST")) throw err;
+			}
+			let held;
+			try {
+				held = readToken(lock);
+			} catch (err) {
+				// A pre-existing lock *directory* (older runner layout) is ownerless.
+				if (!isCode(err, "EISDIR")) throw err;
+				rmSync(lock, { recursive: true, force: true });
+				continue;
+			}
+			if (held === undefined) continue; // released meanwhile
+			if (!tokenAlive(held) && breakStaleLock(ws, held)) continue;
+			Atomics.wait(sleeper, 0, 0, 50);
 		}
-		let pid = Number.NaN;
-		try {
-			pid = Number(readFileSync(owner, "utf8"));
-		} catch {
-			// Owner file not written yet (holder between mkdir and write): wait.
-		}
-		if (Number.isInteger(pid) && pid > 0 && !pidAlive(pid)) {
-			rmSync(dir, { recursive: true, force: true });
-			continue;
-		}
-		Atomics.wait(sleeper, 0, 0, 50);
+	} finally {
+		rmSync(tmp, { force: true });
 	}
 }
 

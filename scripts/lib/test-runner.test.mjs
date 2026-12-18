@@ -9,7 +9,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
+	acquireBuildLock,
+	breakStaleLock,
 	buildClosure,
+	buildLockDir,
 	buildFailedMarker,
 	buildOutput,
 	buildWorkspaces,
@@ -530,5 +533,70 @@ test("recordedBuild: concurrent builds across processes are serialised, so a suc
 		assert.equal(readFileSync(join(dir, "order"), "utf8"), "B\nA\n");
 		assert.equal(existsSync(buildFailedMarker(w)), false);
 		assert.equal(existsSync(join(dir, "node_modules", ".cache", "run-tests", "build.lock")), false);
+	});
+});
+
+/** A pid that is certainly dead: a child that has already exited. */
+function deadPid() {
+	return Number(execFileSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }));
+}
+
+for (const [label, seed] of [
+	["an empty owner record (holder died before writing it)", (lock) => writeFileSync(lock, "")],
+	["a garbage owner record", (lock) => writeFileSync(lock, "not-a-pid")],
+	["an ownerless legacy lock directory", (lock) => mkdirSync(lock)],
+	["a dead owner", (lock) => writeFileSync(lock, `${deadPid()}:abcd`)],
+]) {
+	test(`acquireBuildLock: recovers an abandoned lock with ${label} instead of waiting forever`, async () => {
+		await withTmp(async (dir) => {
+			const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+			const lock = buildLockDir(w);
+			mkdirSync(dirname(lock), { recursive: true });
+			seed(lock);
+			const child = execFileAsync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`import { acquireBuildLock } from ${JSON.stringify(join(repoRoot, "scripts", "lib", "test-runner.mjs"))};
+					acquireBuildLock(${JSON.stringify(w)})();`,
+				],
+				{ timeout: 10_000 },
+			);
+			await child;
+			assert.equal(existsSync(lock), false);
+		});
+	});
+}
+
+test("breakStaleLock: competing recoverers of the same dead owner never delete the lock a new owner acquired", async () => {
+	await withTmp(async (dir) => {
+		const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+		const lock = buildLockDir(w);
+		mkdirSync(dirname(lock), { recursive: true });
+		const stale = `${deadPid()}:abcd`;
+		writeFileSync(lock, stale);
+		// A and B both observed `stale`. B wins the takeover and acquires the lock.
+		assert.equal(breakStaleLock(w, stale), true);
+		const releaseB = acquireBuildLock(w);
+		const bToken = readFileSync(lock, "utf8");
+		// A now acts on its stale observation: it must not remove B's live lock.
+		assert.equal(breakStaleLock(w, stale), false);
+		assert.equal(readFileSync(lock, "utf8"), bToken);
+		releaseB();
+		assert.equal(existsSync(lock), false);
+	});
+});
+
+test("acquireBuildLock: release never deletes a lock that a different owner now holds", async () => {
+	await withTmp(async (dir) => {
+		const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+		const lock = buildLockDir(w);
+		mkdirSync(dirname(lock), { recursive: true });
+		const release = acquireBuildLock(w);
+		// Simulate our lock being taken over and replaced by another owner.
+		writeFileSync(lock, `${process.pid}:ffff`);
+		release();
+		assert.equal(readFileSync(lock, "utf8"), `${process.pid}:ffff`);
 	});
 });

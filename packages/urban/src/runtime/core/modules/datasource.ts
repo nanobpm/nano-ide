@@ -121,21 +121,74 @@ export function makeProvenanceRecorder(
   };
 }
 
-/** Resolve a datasource `url` to its on-disk SQLite path against `root`. The result is absolute
- * when the resolved path is absolute (either because `url` names an absolute path or `root` is
- * absolute); if `root` is relative (e.g. "." as used by the CLI/tests) a relative `url` stays
- * correspondingly relative. The single source of truth for this resolution, shared by
- * `openSqliteSource` (to open the file) and `provisionSqlite` (to report where it provisioned),
- * so the opened path and the logged path can never drift. */
+/**
+ * The datasource path-confinement policy (lexical half; parity with the hardened console data SDK
+ * in nano-bpm). A datasource `url` must name a file INSIDE the app root, so it is refused when it:
+ * - carries a query or fragment (`?mode=…`, `?vfs=…`, `#…`) — SQLite URI parameters can change
+ *   how/what is opened;
+ * - names an absolute path (POSIX, drive-letter, UNC, drive-root) or a drive-relative `C:x.db`;
+ * - contains a `..` segment (either separator).
+ * Returns the confined, root-relative path. `openSqliteSource` layers the symlink-aware
+ * containment check ({@link assertSqlitePathContained}) on top.
+ */
+export function confineSqliteUrl(url: string): string {
+  if (/[?#]/.test(url)) {
+    throw new Error(`datasource url "${url}" must not carry a query or fragment`);
+  }
+  const p = sqlitePathFromUrl(url);
+  if (p.trim() === "") throw new Error(`datasource url "${url}" names no file`);
+  if (isAbsolutePath(p) || /^[A-Za-z]:/.test(p)) {
+    throw new Error(`datasource url "${url}" must be a path relative to the project root, not absolute`);
+  }
+  if (p.split(/[/\\]/).includes("..")) {
+    throw new Error(`datasource url "${url}" must not contain ".." segments (it must stay inside the project root)`);
+  }
+  return p;
+}
+
+/** Resolve a datasource `url` to its on-disk SQLite path against `root`, after enforcing
+ * {@link confineSqliteUrl} (so it throws for an absolute / `..` / query url). The result is
+ * absolute when `root` is; with a relative `root` (e.g. "." as used by the CLI/tests) it stays
+ * relative. The single source of truth for this resolution, shared by `openSqliteSource` (to
+ * open the file) and `provisionSqlite` (to report where it provisioned), so the opened path and
+ * the logged path can never drift. */
 export function resolveSqlitePath(root: string, url: string): string {
-  return resolveAppPath(root, sqlitePathFromUrl(url));
+  return resolveAppPath(root, confineSqliteUrl(url));
+}
+
+/** True when canonical `child` is `parent` or lies beneath it. */
+function isWithin(parent: string, child: string): boolean {
+  if (child === parent) return true;
+  const base = parent.replace(/[/\\]+$/, "");
+  return child.startsWith(`${base}/`) || child.startsWith(`${base}\\`);
+}
+
+/**
+ * Symlink-aware containment: canonicalize `abs` through the host (deepest existing ancestor, the
+ * file itself may not exist yet — opening creates it; dangling symlinks are followed) and require
+ * it to lie inside the canonical `root`. A symlinked directory or file pointing outside the
+ * project is refused. A host without
+ * `realPath` gets the lexical confinement only.
+ */
+export async function assertSqlitePathContained(
+  host: HostContext,
+  root: string,
+  abs: string,
+): Promise<void> {
+  if (!host.realPath) return;
+  const realRoot = await host.realPath(root);
+  const resolved = await host.realPath(abs);
+  if (!isWithin(realRoot, resolved)) {
+    throw new Error(`datasource path "${abs}" resolves outside the project root (through a symlink)`);
+  }
 }
 
 /**
  * Open (creating if needed) the SQLite file a `file:`/`sqlite:` URL points at, resolved against
  * `root`, with WAL journalling — but WITHOUT applying migrations. Provisioning (`provisionSqlite`)
  * layers migrations on top; the `urban data` DB-manager gateway (dataops.ts) wants the raw handle
- * so read/`migrations`-list ops don't silently mutate the schema on open.
+ * so read/`migrations`-list ops don't silently mutate the schema on open. The url is confined to
+ * the project root (lexically and through symlinks) before anything is opened.
  */
 export async function openSqliteSource(
   host: HostContext,
@@ -143,6 +196,7 @@ export async function openSqliteSource(
   url: string,
 ): Promise<SqliteDb> {
   const abs = resolveSqlitePath(root, url);
+  await assertSqlitePathContained(host, root, abs);
   const dir = parentDir(abs);
   if (dir && !(await host.exists(dir))) {
     // The host API doesn't expose mkdir and openSqlite won't create parent dirs,

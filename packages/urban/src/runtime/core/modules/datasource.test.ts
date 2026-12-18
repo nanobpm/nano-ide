@@ -14,19 +14,27 @@ test("resolveSqlitePath joins a relative url verbatim against root", () => {
   assert.equal(resolveSqlitePath(".", "sqlite:db/app.db"), "./db/app.db");
 });
 
-test("resolveSqlitePath passes an absolute path through unchanged", () => {
-  assert.equal(resolveSqlitePath("/srv/app", "file:/var/data/app.db"), "/var/data/app.db");
-});
-
-test("resolveSqlitePath honours Windows absolute paths (drive-letter + UNC) as-is", () => {
-  // A Node host on Windows can hand us a drive-letter or UNC absolute path; it must NOT be
-  // treated as relative and prefixed with `root`.
-  assert.equal(resolveSqlitePath("/srv/app", "file:C:\\data\\app.db"), "C:\\data\\app.db");
-  assert.equal(resolveSqlitePath("/srv/app", "sqlite:C:/data/app.db"), "C:/data/app.db");
-  assert.equal(
-    resolveSqlitePath("/srv/app", "file:\\\\server\\share\\app.db"),
-    "\\\\server\\share\\app.db",
-  );
+test("resolveSqlitePath refuses absolute, drive-relative, `..` and query urls (root confinement)", () => {
+  for (const url of [
+    "file:/var/data/app.db",
+    "sqlite:///etc/passwd",
+    "file:C:\\data\\app.db",
+    "sqlite:C:/data/app.db",
+    "file:\\\\server\\share\\app.db",
+    "file:\\data\\app.db",
+    "file:C:app.db",
+    "file:../outside.db",
+    "sqlite:db/../../outside.db",
+    "file:db\\..\\..\\outside.db",
+    "file:app.db?mode=memory",
+    "file:app.db?vfs=unix-none",
+    "file:app.db#x",
+    "file:",
+  ]) {
+    assert.throws(() => resolveSqlitePath("/srv/app", url), /datasource url/, url);
+  }
+  // Names that merely contain dots stay allowed.
+  assert.equal(resolveSqlitePath("/srv/app", "file:db/..app.db"), "/srv/app/db/..app.db");
 });
 
 test("isAbsolutePath recognises POSIX, drive-letter and UNC roots (and rejects relative)", () => {

@@ -223,7 +223,7 @@ export { cancelInstanceReconciling } from "./core/modules/cancel.ts";
 export type { CancelInstanceResult, CancelInstanceState } from "./core/modules/cancel.ts";
 export { mountActions, resolveActionHandler } from "./core/modules/actions.ts";
 export type { ActionHandler, ActionRequest, ActionResult, ActionsHandle } from "./core/modules/actions.ts";
-export { VIEWER_TIMEZONE_HEADER, hostTimeZone, isIanaTimeZone, localDay, viewerTimeZone } from "./core/timezone.ts";
+export { VIEWER_TIMEZONE_HEADER, canonicalTimeZone, hostTimeZone, isIanaTimeZone, localDay, viewerTimeZone } from "./core/timezone.ts";
 export { defineOperation, mountApi, readApiBinding, resolveOperationHandler, NotImplemented } from "./core/modules/api.ts";
 export type {
   ApiBinding,

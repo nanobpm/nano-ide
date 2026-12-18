@@ -21,12 +21,31 @@ export const VIEWER_TIMEZONE_HEADER = "x-nano-timezone";
 // length, so a hostile header can never reach Intl with megabytes of input.
 const IANA_NAME = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){0,2}$/;
 
-/** True when `value` is an IANA timezone name the runtime's Intl database recognises. Rejects
- *  UTC-offset strings (`+05:00`), which Intl also accepts but which are not IANA names. */
+/** The canonical zone ids accepted downstream: Intl's supported list plus `UTC` (which the list
+ *  omits). Anything forwarded to SQL timezone functions is one of these. */
+let canonicalZones: ReadonlySet<string> | undefined;
+function canonicalZoneSet(): ReadonlySet<string> {
+  canonicalZones ??= new Set([...Intl.supportedValuesOf("timeZone"), "UTC"]);
+  return canonicalZones;
+}
+
+/** The canonical IANA zone id for `value`, or `null` when it is not an acceptable IANA zone.
+ *  Requires an `Area/Location` name (or exactly `UTC`), so ICU-only abbreviations and POSIX-style
+ *  aliases (`EST`, `CET`, `PST8PDT`) and UTC offsets (`+05:00`) are rejected even though Intl
+ *  accepts them. Links (`Asia/Kolkata`, `US/Eastern`) are canonicalised to the id Intl resolves
+ *  them to, which must be in `Intl.supportedValuesOf('timeZone')`. */
+export function canonicalTimeZone(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > 64) return null;
+  if (value !== "UTC" && !(IANA_NAME.test(value) && value.includes("/"))) return null;
+  const fmt = dayFormatter(value);
+  if (fmt === null) return null;
+  const canonical = fmt.resolvedOptions().timeZone;
+  return canonicalZoneSet().has(canonical) ? canonical : null;
+}
+
+/** True when `value` is an IANA timezone name accepted by `canonicalTimeZone`. */
 export function isIanaTimeZone(value: unknown): value is string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 64) return false;
-  if (!IANA_NAME.test(value)) return false;
-  return dayFormatter(value) !== null;
+  return canonicalTimeZone(value) !== null;
 }
 
 /** Max distinct zones whose formatter is kept; the oldest entry is evicted beyond this. */
@@ -59,10 +78,9 @@ export function hostTimeZone(): string {
 }
 
 /** The validated viewer timezone carried by `req` (its `x-nano-timezone` header), else the host
- *  zone. Always returns an IANA name safe to bind as a query parameter or hand to `Intl`. */
+ *  zone. Always returns a canonical IANA id safe to bind as a query parameter or hand to `Intl`. */
 export function viewerTimeZone(req: { headers: Headers }): string {
-  const raw = req.headers.get(VIEWER_TIMEZONE_HEADER)?.trim();
-  return isIanaTimeZone(raw) ? raw : hostTimeZone();
+  return canonicalTimeZone(req.headers.get(VIEWER_TIMEZONE_HEADER)?.trim()) ?? hostTimeZone();
 }
 
 /** The calendar day (`YYYY-MM-DD`) an instant falls on in `timeZone` — the day-bucket key for a

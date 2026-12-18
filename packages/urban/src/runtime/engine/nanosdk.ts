@@ -498,39 +498,51 @@ function isAgentHistoryRole(value: unknown): value is AgentInstanceHistoryRoleEn
   return AGENT_HISTORY_ROLES.some((r) => r === value);
 }
 
-/** The pre-#630 bare-string selectors whose historical contract is "trimmed, and dropped when
- *  blank" (they mirrored `presentEngineKey`). Only these keep that presence rule; every other
- *  generated string filter (e.g. `tenantId`) is forwarded verbatim, so a bare string and its
- *  `{ $eq }` form always mean the same thing — `tenantId: ""` must never widen into "no filter". */
-const LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
+/** The pre-#630/#636 bare-string selectors whose historical contract is "trimmed, and dropped when
+ *  blank" (they mirrored `presentEngineKey`), scoped PER OPERATION to exactly the selectors that
+ *  operation's legacy (pre-generated-filter) method trimmed. Every other generated string filter is
+ *  an exact match upstream and is forwarded verbatim, so a bare string and its `{ $eq }` form
+ *  always mean the same thing — e.g. a user task's `elementId: ""` or an agent search's
+ *  `processDefinitionId: ""` must never widen into "no filter" or match a different row. */
+const AGENT_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
   "processInstanceKey",
-  "parentProcessInstanceKey",
   "rootProcessInstanceKey",
   "elementInstanceKey",
-  "scopeKey",
-  "processDefinitionId",
   "status",
   "elementId",
   "role",
 ]);
 
-/** A variable search additionally keeps the pre-#630 trimming of its bare-string `name` selector.
- *  Scoped to that one operation on purpose: a user task's `name` is an exact string filter
- *  upstream, so `name: ""` or a padded name must reach the engine verbatim, never widen into "no
- *  filter" or match a different task. */
-const LEGACY_TRIMMED_VARIABLE_SELECTORS: ReadonlySet<string> = new Set([
-  ...LEGACY_TRIMMED_SELECTORS,
+/** A process-instance search's legacy selectors: its instance linkage keys and definition id. */
+const PROCESS_INSTANCE_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
+  "processInstanceKey",
+  "parentProcessInstanceKey",
+  "rootProcessInstanceKey",
+  "processDefinitionId",
+]);
+
+/** A user-task search's legacy selectors: only its process-instance linkage keys. */
+const USER_TASK_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
+  "processInstanceKey",
+  "parentProcessInstanceKey",
+  "rootProcessInstanceKey",
+]);
+
+/** A variable search's legacy selectors: its instance/scope keys and its `name`. */
+const VARIABLE_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
+  "processInstanceKey",
+  "scopeKey",
   "name",
 ]);
 
 /** Normalize a generated search filter for the wire, generically over EVERY property (so no
  *  per-field pass-through code can fall behind the engine spec — issue #630): an
- *  `undefined`/`null` value is dropped; a legacy selector ({@link LEGACY_TRIMMED_SELECTORS}) that
+ *  `undefined`/`null` value is dropped; a legacy selector (in the operation's `trimmedSelectors`) that
  *  is a bare string is trimmed and dropped when blank; every other value (strings included,
  *  numbers, booleans and advanced-operator objects `{ $gte, $in, … }`) passes through unchanged. */
 export function normalizeSearchFilter(
   filter: object | undefined,
-  trimmedSelectors: ReadonlySet<string> = LEGACY_TRIMMED_SELECTORS,
+  trimmedSelectors: ReadonlySet<string>,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!filter) return out;
@@ -661,7 +673,7 @@ function mapAgentInstanceMetrics(value: unknown): AgentInstanceMetrics | undefin
 export function agentInstanceSearchRequest(
   query: AgentInstanceSearchQuery | undefined,
 ): { filter: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> } {
-  return searchRequest(query, normalizeSearchFilter(query?.filter));
+  return searchRequest(query, normalizeSearchFilter(query?.filter, AGENT_LEGACY_TRIMMED_SELECTORS));
 }
 
 /** The wire request for an agent-history search (see {@link agentInstanceSearchRequest}). A bare
@@ -671,7 +683,7 @@ export function agentInstanceSearchRequest(
 export function agentHistorySearchRequest(
   query: AgentHistorySearchQuery | undefined,
 ): { filter: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> } {
-  const filter = normalizeSearchFilter(query?.filter);
+  const filter = normalizeSearchFilter(query?.filter, AGENT_LEGACY_TRIMMED_SELECTORS);
   if (typeof filter.role === "string" && !isAgentHistoryRole(filter.role)) delete filter.role;
   return searchRequest(query, filter);
 }
@@ -697,14 +709,14 @@ export function mapSearchPage<T>(
 export function userTaskSearchRequest(
   query: UserTaskSearchQuery | undefined,
 ): ReturnType<typeof searchRequest> {
-  return searchRequest(query, normalizeSearchFilter(query?.filter));
+  return searchRequest(query, normalizeSearchFilter(query?.filter, USER_TASK_LEGACY_TRIMMED_SELECTORS));
 }
 
 /** The wire request for a variable search (see {@link userTaskSearchRequest}). */
 export function variableSearchRequest(
   query: VariableSearchQuery | undefined,
 ): ReturnType<typeof searchRequest> {
-  return searchRequest(query, normalizeSearchFilter(query?.filter, LEGACY_TRIMMED_VARIABLE_SELECTORS));
+  return searchRequest(query, normalizeSearchFilter(query?.filter, VARIABLE_LEGACY_TRIMMED_SELECTORS));
 }
 
 /** A variable search split on the urban-only `userTaskKey` selector (#704). `taskKey` is the
@@ -752,7 +764,7 @@ export function processInstanceSearchRequest(
   query: ProcessInstanceSearchQuery | undefined,
 ): ReturnType<typeof searchRequest> {
   const { processInstanceKeys, ...rest }: ProcessInstanceFilter = query?.filter ?? {};
-  const filter = normalizeSearchFilter(rest);
+  const filter = normalizeSearchFilter(rest, PROCESS_INSTANCE_LEGACY_TRIMMED_SELECTORS);
   const keys = (processInstanceKeys ?? [])
     .map((k) => presentEngineKey(k))
     .filter((k): k is string => k !== undefined);

@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  agentInstanceSearchRequest,
   createOcaEngineClient,
   normalizeProcessInstanceState,
   normalizeElementInstanceState,
   normalizeWaitStateType,
+  processInstanceSearchRequest,
   requireProcessInstanceKey,
   SdkEngineClient,
   splitUserTaskVariableFilter,
@@ -2249,6 +2251,24 @@ test("effective-variables errors other than 501/404 propagate (#704)", async () 
 test("userTaskSearchRequest forwards the exact-match `name` filter verbatim (blank and padded)", () => {
   assert.deepEqual(userTaskSearchRequest({ filter: { name: "" } }).filter, { name: "" });
   assert.deepEqual(userTaskSearchRequest({ filter: { name: "  Review  " } }).filter, { name: "  Review  " });
+});
+
+test("legacy trimming is scoped per operation: exact-match selectors outside it are forwarded verbatim (#721 review)", () => {
+  // Agent search: processDefinitionId is an exact string filter, never trimmed or widened.
+  assert.deepEqual(agentInstanceSearchRequest({ filter: { processDefinitionId: "" } }).filter, { processDefinitionId: "" });
+  assert.deepEqual(agentInstanceSearchRequest({ filter: { processDefinitionId: " p " } }).filter, { processDefinitionId: " p " });
+  // User-task search: elementId is exact; only the process-instance linkage keys keep the legacy rule.
+  assert.deepEqual(userTaskSearchRequest({ filter: { elementId: "" } }).filter, { elementId: "" });
+  assert.deepEqual(userTaskSearchRequest({ filter: { elementId: " t " } }).filter, { elementId: " t " });
+  assert.deepEqual(
+    userTaskSearchRequest({ filter: { processInstanceKey: " 1 ", parentProcessInstanceKey: " ", rootProcessInstanceKey: "" } }).filter,
+    { processInstanceKey: "1" },
+  );
+  // Process-instance search keeps its legacy processDefinitionId and linkage-key trimming.
+  assert.deepEqual(
+    processInstanceSearchRequest({ filter: { processDefinitionId: " p ", parentProcessInstanceKey: " 2 ", rootProcessInstanceKey: " " } }).filter,
+    { processDefinitionId: "p", parentProcessInstanceKey: "2" },
+  );
 });
 
 test("variableSearchRequest keeps the legacy trim-and-drop-blank rule for `name`", () => {

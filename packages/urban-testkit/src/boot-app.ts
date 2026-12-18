@@ -15,7 +15,7 @@
 // The whole point is determinism: no ports, no wall clock, no polling races — the exact
 // class of flakiness that made "converging all day" reconcile bugs so hard to pin down.
 
-import { createUrbanApp, type UrbanApp } from "@nanobpm/urban/runtime";
+import { createUrbanApp, readApiBinding, type UrbanApp } from "@nanobpm/urban/runtime";
 import type { DataLayer, HttpResponse } from "@nanobpm/urban/runtime";
 import { createManualScheduler, type ManualScheduler } from "./manual-scheduler.ts";
 import {
@@ -148,20 +148,17 @@ function toHeaders(headers: RouteRequest["headers"]): Headers {
   return new Headers(headers ?? {});
 }
 
-/** Read the `api.spec` path from a manifest, guarded (mirrors urban's `readApiBinding`: an `api`
- *  block with a non-empty string `spec`). Returns undefined when the app declares no api surface. */
+/** The `api` spec path for a manifest — read through urban's own `readApiBinding` (defaults
+ *  included, e.g. `api: { enabled: true }` → `openapi.yaml`) so the testkit can't drift from the
+ *  runtime. Returns undefined when the app declares no api surface. */
 function readApiSpecPath(manifest: unknown): string | undefined {
-  if (!manifest || typeof manifest !== "object") return undefined;
-  const api = Reflect.get(manifest, "api");
-  if (!api || typeof api !== "object") return undefined;
-  const spec = Reflect.get(api, "spec");
-  return typeof spec === "string" && spec.trim().length > 0 ? spec.trim() : undefined;
+  return readApiBinding(manifest)?.spec;
 }
 
 /** Derive the declared worker job types from a manifest — the `taskType` of each `workers[]`
  *  entry (schema key `taskType`, mirroring urban's `workerJobType`). Read guardedly rather than
  *  via the typed `AppManifest` so the testkit stays decoupled from a specific schema version
- *  (same self-containment rationale as `readApiSpecPath`). Empty/duplicate/blank types are
+ *  (self-contained by design). Empty/duplicate/blank types are
  *  dropped; order of first appearance is preserved. */
 function deriveWorkerJobTypes(manifest: unknown): string[] {
   if (!manifest || typeof manifest !== "object") return [];

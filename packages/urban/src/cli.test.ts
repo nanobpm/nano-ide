@@ -330,3 +330,36 @@ test("#699: urban check reports a null manifest instead of throwing", async (t) 
   }
   assert.match(errors.join("\n"), /JSON object/);
 });
+
+// ADR 0059: `urban check` is the single toolkit gate for the bound OpenAPI spec — coherence lints
+// fail it, and `api: { enabled: true }` resolves the conventional `openapi.yaml`.
+test("#167: urban check runs the spec coherence lints on api: { enabled: true }", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "urban-check-api-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "nano.app.json"), JSON.stringify({ schemaVersion: 1, id: "a", name: "A", api: { enabled: true } }));
+  const good = "openapi: 3.1.0\ninfo: { title: t, version: '1' }\npaths:\n  /a:\n    get:\n      operationId: getA\n      responses:\n        '200': { description: ok }\n";
+  const bad = "openapi: 3.1.0\ninfo: { title: t, version: '1' }\npaths:\n  /a:\n    get:\n      operationId: getA\n  /b:\n    get:\n      operationId: getA\n      responses:\n        '200': { description: ok }\n";
+  const flags: Parameters<typeof cmdCheck>[0] = {
+    root: dir, manifest: "nano.app.json", check: false, deno: false, models: true, stdout: false,
+    install: true, serve: false, help: false, version: false, _: ["check"],
+  };
+  const errors: string[] = [];
+  const origErr = console.error;
+  const origLog = console.log;
+  console.error = (...a: unknown[]) => { errors.push(a.join(" ")); };
+  console.log = () => {};
+  try {
+    assert.equal(await cmdCheck(flags), 1, "a missing openapi.yaml fails the gate");
+    assert.ok(errors.some((e) => e.includes("openapi.yaml") && e.includes("unreadable OpenAPI spec")), errors.join("\n"));
+    await writeFile(join(dir, "openapi.yaml"), good);
+    errors.length = 0;
+    assert.equal(await cmdCheck(flags), 0, errors.join("\n"));
+    await writeFile(join(dir, "openapi.yaml"), bad);
+    assert.equal(await cmdCheck(flags), 1);
+    assert.ok(errors.some((e) => e.includes("[duplicate-operation-id]")), errors.join("\n"));
+    assert.ok(errors.some((e) => e.includes("GET /a declares no responses")), errors.join("\n"));
+  } finally {
+    console.error = origErr;
+    console.log = origLog;
+  }
+});

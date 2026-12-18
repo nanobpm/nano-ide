@@ -122,12 +122,19 @@ export {
 } from "./derivers/system-brief.ts";
 export type { DecisionRef, Ownership, SystemBrief } from "./derivers/system-brief.ts";
 
+// The manifest `api` binding reader — one canonical resolver, defaults included (ADR 0059).
+export { DEFAULT_API_DIR, DEFAULT_API_SPEC, readApiBinding, type ApiBinding } from "../openapi/binding.ts";
+
 // The OpenAPI machinery the deriver + runtime share (ADR 0058).
 export {
   collectOperations,
   HTTP_METHODS,
   isSafeOperationId,
   operationsWithoutId,
+  operationsWithoutResponse,
+  duplicateOperationIds,
+  specCoherenceIssues,
+  type SpecCoherenceIssue,
   operationsWithUnsafeId,
   parseSpec,
   refName,

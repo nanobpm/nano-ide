@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.12.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.11.0...@nanobpm/urban-testkit-1.12.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** process-instance/user-task/variable searches take generated filters + paging ([#721](https://github.com/nanobpm/nano-ide/issues/721)) ([4d42d0d](https://github.com/nanobpm/nano-ide/commit/4d42d0d248b983d4678ab07010f06d4b9e33c33e))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.105.0 to ^0.106.0
+
 ## [1.11.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.10.0...@nanobpm/urban-testkit-1.11.0) (2026-12-18)
 
 

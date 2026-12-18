@@ -1740,9 +1740,14 @@ function unrefTimer(t: unknown): void {
   if (isRecord(t) && typeof t.unref === "function") t.unref();
 }
 
+/** The one canonical spelling of a `CAMUNDA_TRANSPORT` value (trimmed, lower-cased; unset = auto). */
+function normalizeTransport(transport: string | undefined): string {
+  return (transport ?? "auto").trim().toLowerCase();
+}
+
 /** Map Urban's `CAMUNDA_TRANSPORT` value onto oca-js's `CAMUNDA_WORKER_TRANSPORT`. */
 export function workerTransportFor(transport: string | undefined): "auto" | "falcon" | "rest" {
-  const mode = (transport ?? "auto").trim().toLowerCase();
+  const mode = normalizeTransport(transport);
   if (mode === "" || mode === "auto") return "auto";
   if (mode === "falcon" || mode === "rest") return mode;
   if (mode === "embedded") {
@@ -1832,7 +1837,7 @@ export async function createOcaEngineClient(
     const createCamundaClient = await importOca();
     client = createCamundaClient({ config });
   }
-  return new SdkEngineClient(client, log, { retryBackOff: opts.retryBackOff ?? opts.transport === "rest" });
+  return new SdkEngineClient(client, log, { retryBackOff: opts.retryBackOff ?? normalizeTransport(opts.transport) === "rest" });
 }
 
 // ── Deprecated nano-sdk names (kept for one minor release so injecting apps don't break) ──

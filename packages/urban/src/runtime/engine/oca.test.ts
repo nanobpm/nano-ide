@@ -23,6 +23,7 @@ import {
 } from "./nanosdk.ts";
 import { engineAuthConfig } from "../run.ts";
 import { BpmnError } from "../core/host.ts";
+import { isRecord } from "../core/guards.ts";
 
 interface StubJob {
   jobKey: string;
@@ -100,7 +101,12 @@ async function startStub(jobs: StubJob[] = []): Promise<Stub> {
       return;
     }
     if (req.method === "POST" && url === "/v2/jobs/activation") {
-      const job = pending.shift();
+      // Hand out only a job of the requested type, so concurrent workers never consume
+      // each other's fixtures (the outcome must not depend on request ordering).
+      const requested: unknown = raw ? JSON.parse(raw) : undefined;
+      const wantType = isRecord(requested) && typeof requested.type === "string" ? requested.type : undefined;
+      const idx = pending.findIndex((j) => j.type === wantType);
+      const job = idx === -1 ? undefined : pending.splice(idx, 1)[0];
       const respond = () => res.end(JSON.stringify({ jobs: job ? [activatedJob(job)] : [] }));
       // An empty long poll resolves after a short wait, like the engine's request timeout.
       if (job) respond();

@@ -1987,7 +1987,7 @@ test("registerWorker fails a RetryLaterError normally when the transport may dro
 
 test("createOcaEngineClient enables retry-later back-off only on the REST transport (or explicit opt-in)", async () => {
   for (const [transport, retryBackOff, expectBackOff] of [
-    ["rest", undefined, true], ["auto", undefined, false], ["falcon", undefined, false], [undefined, undefined, false], ["auto", true, true],
+    ["rest", undefined, true], ["REST", undefined, true], [" rest ", undefined, true], ["auto", undefined, false], ["falcon", undefined, false], [undefined, undefined, false], ["auto", true, true],
   ] as const) {
     const client = fakeSdkClient({ async createElementInstanceVariables() { return {}; } });
     const engine = await createOcaEngineClient({

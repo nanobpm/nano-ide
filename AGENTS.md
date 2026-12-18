@@ -53,6 +53,12 @@ the moment two agents touch the repo at once.
   nano-workforce#263); `scripts/publish.mjs` (via `release.yml`, gated on green CI,
   npm OIDC Trusted Publisher) then publishes the bumped versions. The release PR
   auto-merges once its required checks pass — no manual step, no bypass token.
+- **Intra-repo `peerDependencies` floors are derived too.** release-please's
+  `node-workspace` plugin only bumps intra-repo deps/devDeps, so a sibling peer
+  range (e.g. `@nanobpm/urban-testkit` → `@nanobpm/urban`) is rewritten to
+  `^<sibling version>` on the release PR by `scripts/sync-peer-floors.mjs --write`
+  and guarded in CI by `npm run check:peer-floors`. Don't hand-edit it; run
+  `npm run sync:peer-floors` if the guard fails.
 - **Depending on an unreleased change in this repo?** Don't guess the version.
   Land your change, let release-please cut the release, then pin against the
   published `<name>@<version>` (see nano-workforce#263).

@@ -875,6 +875,28 @@ for (const [shape, groupsClaim, tokenClaims, wantGroups, wantRoles] of [
       assert.equal(r.caller.kind, "user");
       assert.deepEqual(r.caller.groups, wantGroups);
       assert.deepEqual(r.caller.roles, wantRoles);
+
+      // Session path: login → IdP approval → callback (projectClaim → signed cookie) → resolve.
+      iss.userClaims = { preferred_username: "ada", ...tokenClaims };
+      const routes = auth.routes();
+      const login = routes.find((x) => x.path.endsWith("/login"));
+      const callback = routes.find((x) => x.path.endsWith("/callback"));
+      assert.ok(login && callback);
+      const lr = await login.handler(req("GET", "/app/auth/login", { host: "127.0.0.1" }));
+      const authorizeUrl = lr?.headers?.location ?? "";
+      const state = new URL(authorizeUrl).searchParams.get("state") ?? "";
+      const tx = (lr?.cookies ?? []).find((c) => c.startsWith("urban_oidc_tx="))?.split(";")[0] ?? "";
+      assert.ok(state && tx);
+      const code = iss.approve(authorizeUrl);
+      const cb = await callback.handler(req("GET", "/app/auth/callback", { host: "127.0.0.1", cookie: tx }, new URLSearchParams({ code, state }).toString()));
+      assert.equal(cb?.status, 302, `${shape}: callback completes the login`);
+      const session = (cb?.cookies ?? []).find((c) => c.startsWith(`${SESSION_COOKIE}=`))?.split(";")[0] ?? "";
+      assert.ok(session, `${shape}: callback sets the session cookie`);
+      const sr = await auth.resolve(req("GET", "/x", { cookie: session }));
+      assert.equal(sr.error, undefined);
+      assert.equal(sr.caller.kind, "user");
+      assert.deepEqual(sr.caller.groups, wantGroups, `${shape}: session groups`);
+      assert.deepEqual(sr.caller.roles, wantRoles, `${shape}: session roles`);
     });
   });
 }

@@ -219,11 +219,22 @@ export function runTestFile({ cwd, file, testTimeoutMs, fileTimeoutMs, env }) {
 			timedOut = true;
 			killGroup(child, "SIGKILL");
 		}, fileTimeoutMs);
-		child.on("close", (code) => {
+		let settled = false;
+		/** @param {number | null} code */
+		const finish = (code) => {
+			if (settled) return;
+			settled = true;
 			clearTimeout(timer);
 			activeGroups.delete(child);
 			resolve({ file, code, timedOut, ms: performance.now() - started, output });
+		};
+		// A spawn failure (bad cwd, EAGAIN/ENOMEM) emits 'error' rather than
+		// 'close'; report it as a failed file instead of crashing the runner.
+		child.on("error", (err) => {
+			output += `\nrun-tests: failed to run ${file}: ${err.message}\n`;
+			finish(1);
 		});
+		child.on("close", (code) => finish(code));
 	});
 }
 
@@ -391,8 +402,9 @@ export function buildFailedMarker(ws) {
 }
 
 /**
- * Run `build(ws)` and record its outcome: a failure writes the failed-build
- * marker (then rethrows), a success clears it. Every build entry point — the
+ * Run `build(ws)` and record its outcome: the failed-build marker is written
+ * before the build and cleared only on success, so a failed or interrupted
+ * build leaves it in place. Every build entry point — the
  * runner and the root `npm run build` — goes through this, so success is
  * recorded explicitly rather than inferred from output timestamps.
  *
@@ -401,13 +413,12 @@ export function buildFailedMarker(ws) {
  */
 export function recordedBuild(ws, build) {
 	const marker = buildFailedMarker(ws);
-	try {
-		build(ws);
-	} catch (err) {
-		mkdirSync(join(marker, ".."), { recursive: true });
-		writeFileSync(marker, `${new Date().toISOString()}\n`);
-		throw err;
-	}
+	// Pessimistic: the marker is written before the build starts and removed
+	// only after it succeeds, so an interrupted build (SIGKILL, Ctrl-C, CI
+	// cancel) that emitted partial output is never trusted as fresh.
+	mkdirSync(join(marker, ".."), { recursive: true });
+	writeFileSync(marker, `${new Date().toISOString()}\n`);
+	build(ws);
 	rmSync(marker, { force: true });
 }
 

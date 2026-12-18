@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
 	buildClosure,
+	buildFailedMarker,
 	buildOutput,
 	buildWorkspaces,
 	ensureBuilds,
@@ -18,9 +19,11 @@ import {
 	isBuildFresh,
 	nodeTestArgs,
 	readWorkspaces,
+	recordedBuild,
 	requiredBuilds,
 	resolveConcurrency,
 	runPool,
+	runTestFile,
 	testsNeedOwnBuild,
 } from "./test-runner.mjs";
 
@@ -419,5 +422,47 @@ test("ensureBuilds: a failed explicit build with no prior runner build is untrus
 		utimesSync(src, past, past);
 		assert.throws(() => explicitBuild(dir));
 		assert.equal(run({ TEST_BUILD: "0" }).ok, false);
+	});
+});
+
+test("recordedBuild: an interrupted build (killed mid-way, output newer than sources) is never fresh", async () => {
+	await withTmp((dir) => {
+		const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+		mkdirSync(join(dir, "src"));
+		writeFileSync(join(dir, "package.json"), "{}");
+		writeFileSync(join(dir, "src", "index.ts"), "");
+		const old = new Date(Date.now() - 60_000);
+		for (const f of ["package.json", "src/index.ts"]) utimesSync(join(dir, f), old, old);
+		const interrupted = new Error("simulated SIGKILL: the process never returns");
+		assert.throws(
+			() =>
+				recordedBuild(w, () => {
+					// tsc emitted partial output, then the process was killed before
+					// returning; no catch/finally of the runner ever ran.
+					mkdirSync(join(dir, "dist"));
+					writeFileSync(join(dir, "dist", "index.js"), "partial");
+					assert.equal(existsSync(buildFailedMarker(w)), true, "marker exists while the build runs");
+					throw interrupted;
+				}),
+			interrupted,
+		);
+		assert.equal(isBuildFresh(w), false);
+		recordedBuild(w, () => writeFileSync(join(dir, "dist", "index.js"), "full"));
+		assert.equal(existsSync(buildFailedMarker(w)), false);
+		assert.equal(isBuildFresh(w), true);
+	});
+});
+
+test("runTestFile: a spawn failure is reported as a failed file and the run continues", async () => {
+	await withTmp(async (dir) => {
+		writeFileSync(join(dir, "ok.test.mjs"), 'import { test } from "node:test";\ntest("ok", () => {});\n');
+		const opts = { testTimeoutMs: 30_000, fileTimeoutMs: 60_000 };
+		const results = await Promise.all([
+			runTestFile({ ...opts, cwd: join(dir, "does-not-exist"), file: "ok.test.mjs" }),
+			runTestFile({ ...opts, cwd: dir, file: "ok.test.mjs" }),
+		]);
+		assert.notEqual(results[0].code, 0);
+		assert.match(results[0].output, /failed to run ok\.test\.mjs/);
+		assert.equal(results[1].code, 0, results[1].output);
 	});
 });

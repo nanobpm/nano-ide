@@ -123,3 +123,15 @@ process.stdout.write(hostTimeZone() + " " + z + " " + localDay("2024-01-01T05:00
     assert.equal(out, "UTC UTC 2024-01-01", `TZ=${tz}`);
   }
 });
+
+test("#705: localDay zero-pads early years and keeps BC days distinct and sortable", () => {
+  assert.equal(localDay(Date.parse("0005-01-02T12:00:00Z"), "UTC"), "0005-01-02");
+  const ad1 = localDay(Date.parse("0001-06-01T12:00:00Z"), "UTC");
+  const bc1 = localDay(Date.parse("0000-06-01T12:00:00Z"), "UTC");
+  assert.equal(ad1, "0001-06-01");
+  assert.equal(bc1, "0000-06-01");
+  assert.equal(localDay(Date.parse("-000001-06-01T12:00:00Z"), "UTC"), "-000001-06-01");
+  assert.equal(localDay(Date.parse("+010000-06-01T12:00:00Z"), "UTC"), "+010000-06-01");
+  assert.notEqual(ad1, bc1);
+  assert.ok(bc1 < ad1);
+});

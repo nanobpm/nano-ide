@@ -66,7 +66,7 @@ function dayFormatter(zone: string): Intl.DateTimeFormat | null {
   let fmt: Intl.DateTimeFormat | null;
   try {
     // en-CA formats as YYYY-MM-DD; localDay assembles from parts so the shape never depends on locale data.
-    fmt = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
+    fmt = new Intl.DateTimeFormat("en-CA", { timeZone: zone, era: "short", year: "numeric", month: "2-digit", day: "2-digit" });
   } catch {
     fmt = null;
   }
@@ -91,7 +91,7 @@ export function viewerTimeZone(req: { headers: Headers }): string {
   return canonicalTimeZone(req.headers.get(VIEWER_TIMEZONE_HEADER)?.trim()) ?? hostTimeZone();
 }
 
-/** The calendar day (`YYYY-MM-DD`) an instant falls on in `timeZone` — the day-bucket key for a
+/** The calendar day (`YYYY-MM-DD`; ISO extended `±YYYYYY-MM-DD` outside years 0000-9999) an instant falls on in `timeZone` — the day-bucket key for a
  *  per-day derivation. Accepts epoch milliseconds, an ISO string, or a Date. Throws on an invalid
  *  instant or zone, so a bad row never silently lands in a wrong bucket. */
 export function localDay(instant: number | string | Date, timeZone: string): string {
@@ -101,5 +101,11 @@ export function localDay(instant: number | string | Date, timeZone: string): str
   if (fmt === null) throw new RangeError(`localDay: invalid IANA timezone ${timeZone}`);
   const parts = fmt.formatToParts(d);
   const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";
-  return `${get("year")}-${get("month")}-${get("day")}`;
+  // Astronomical year (1 BC = 0, 2 BC = -1), zero-padded to 4 digits, or an ISO 8601 extended
+  // signed 6-digit year outside 0000-9999, so distinct days give distinct, sortable keys.
+  const eraYear = Number(get("year"));
+  const year = get("era").startsWith("B") ? 1 - eraYear : eraYear;
+  const yyyy =
+    year >= 0 && year <= 9999 ? String(year).padStart(4, "0") : `${year < 0 ? "-" : "+"}${String(Math.abs(year)).padStart(6, "0")}`;
+  return `${yyyy}-${get("month")}-${get("day")}`;
 }

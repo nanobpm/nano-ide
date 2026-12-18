@@ -260,12 +260,36 @@ function apiUrl(u) {
     : u;
 }
 
+// The viewer's IANA timezone travels with every app request (issue #705), so a server-side
+// datasource/derivation can bucket by the VIEWER's calendar day rather than the host zone. The
+// server validates it (core/timezone.ts, VIEWER_TIMEZONE_HEADER — a test pins this literal to it).
+const VIEWER_TIMEZONE_HEADER = "x-nano-timezone";
+/** @returns {string | undefined} */
+function viewerTimeZone() {
+  try {
+    return new Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** Add the viewer-timezone header to a request init, preserving any caller-set headers.
+ * @param {RequestInit=} opts
+ * @returns {RequestInit}
+ */
+function withViewerTimeZone(opts) {
+  const tz = viewerTimeZone();
+  if (!tz) return opts || {};
+  const headers = new Headers(opts && opts.headers);
+  if (!headers.has(VIEWER_TIMEZONE_HEADER)) headers.set(VIEWER_TIMEZONE_HEADER, tz);
+  return { ...(opts || {}), headers };
+}
+
 /** @param {string} url
  * @param {RequestInit=} opts
  * @returns {Promise<any>}
  */
 async function getJSON(url, opts) {
-  const r = await fetch(apiUrl(url), opts);
+  const r = await fetch(apiUrl(url), withViewerTimeZone(opts));
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.error || ("HTTP " + r.status));
   return body;
@@ -3280,4 +3304,4 @@ function boot() {
 // renderer functions / RENDERERS registry can be imported directly.
 if (typeof document !== "undefined" && document.getElementById("page")) boot();
 
-export { RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, applyAppViewResize, autoSizeAppView, applyPageWidth, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };
+export { VIEWER_TIMEZONE_HEADER, withViewerTimeZone, getJSON, RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, applyAppViewResize, autoSizeAppView, applyPageWidth, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };

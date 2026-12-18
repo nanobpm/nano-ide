@@ -7,6 +7,7 @@ import type { AppManifest } from "../manifest.ts";
 import type { EngineClient, HostContext, HttpRequest } from "../host.ts";
 import { makeRouter } from "../router.ts";
 import { DataLayer } from "./datasource.ts";
+import { VIEWER_TIMEZONE_HEADER, hostTimeZone } from "../timezone.ts";
 import { mountApi, resolveOperationHandler, apiDocsPath, deriveSwaggerUrls, NotImplemented, type ApiHandle, type OperationHandler } from "./api.ts";
 
 function req(
@@ -212,6 +213,18 @@ test("routes an operation to its delegate with validated params + body", async (
   assert.deepEqual(JSON.parse(res.body!), { id: "i1", amount: 5 });
   assert.deepEqual(seen, [{ params: {}, body: { id: "i1", amount: 5 } }]);
   assert.deepEqual(imported, ["/app/operations/createInvoice"]);
+});
+
+test("#705: a delegate receives the validated viewer timezone, falling back to the host zone", async () => {
+  const seen: string[] = [];
+  const { router } = build(
+    { spec: "openapi.json" },
+    { "/app/operations/getInvoice": { default: (i: { viewerTimeZone: string }) => { seen.push(i.viewerTimeZone); return { body: { ok: true } }; } } },
+  );
+  await router(req("GET", "/app/api/invoices/1", { headers: { [VIEWER_TIMEZONE_HEADER]: "Pacific/Kiritimati" } }));
+  await router(req("GET", "/app/api/invoices/1", { headers: { [VIEWER_TIMEZONE_HEADER]: "UTC'; DROP TABLE t; --" } }));
+  await router(req("GET", "/app/api/invoices/1"));
+  assert.deepEqual(seen, ["Pacific/Kiritimati", hostTimeZone(), hostTimeZone()]);
 });
 
 test("captures path params and passes them to the delegate", async () => {

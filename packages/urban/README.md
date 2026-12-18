@@ -516,6 +516,39 @@ against the issuer's JWKS. Every operation delegate and action handler gets
 never from the body. `x-urban-required-role: operator` on an OpenAPI operation answers 401/403.
 Walkthrough with GitHub via Dex: [`docs/examples/oidc-dex-github.md`](../../docs/examples/oidc-dex-github.md).
 
+### The viewer's timezone — bucketing by the viewer's calendar day
+
+Datasources and operations run server-side in the host process zone (`process.env.TZ`), so a
+per-day derivation (e.g. "merged per day") is off by a day for a viewer in another zone. The
+browser page runtime therefore sends the viewer's IANA zone
+(`Intl.DateTimeFormat().resolvedOptions().timeZone`) in the `x-nano-timezone` header
+(`VIEWER_TIMEZONE_HEADER`) on every app request it makes — datasource reads, actions and pages.
+
+The server treats it as untrusted input: it is accepted only when it is a real IANA name
+(`isIanaTimeZone`; UTC-offset strings and anything else are rejected) and otherwise falls back to the
+host zone. An operation delegate receives the validated value as `input.viewerTimeZone`; any other
+handler can call `viewerTimeZone(req)`. Bucket in JS with `localDay` (SQLite has no zone database):
+
+```ts
+import { defineOperation, localDay } from "@nanobpm/urban/runtime";
+
+export default defineOperation("mergedPerDay", async ({ viewerTimeZone }) => {
+  const rows = await loadMergedPulls(); // your read of the datasource
+  const perDay: Record<string, number> = {};
+  for (const r of rows) {
+    const day = localDay(String(r.merged_at), viewerTimeZone); // "YYYY-MM-DD" in the viewer's zone
+    perDay[day] = (perDay[day] ?? 0) + 1;
+  }
+  return { body: perDay };
+});
+```
+
+If you pass the zone to SQL, bind it as a `?` parameter — never interpolate it.
+
+The generic page table read (`GET /app/data/<source>/<table>`) runs no app code: it returns raw
+rows (instants, not day buckets), so there is nothing zone-dependent to bucket there. A per-day
+derivation belongs in an operation as above, which is where the validated zone is delivered.
+
 ### Effect — typed errors & scoped resources (`@nanobpm/urban/effect`)
 
 A tiny, **zero-dependency**, Effect-like core for the imperative seams (workers,

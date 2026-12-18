@@ -1,0 +1,137 @@
+import { test } from "node:test";
+import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { VIEWER_TIMEZONE_HEADER, canonicalTimeZone, hostTimeZone, isIanaTimeZone, localDay, viewerTimeZone } from "./timezone.ts";
+
+// A zone guaranteed to differ from the host's, so the test proves the viewer zone — not the host
+// zone — drives the bucket (UTC+14 vs UTC-11 are a whole calendar day apart).
+const NON_HOST_ZONE = hostTimeZone() === "Pacific/Kiritimati" ? "Pacific/Pago_Pago" : "Pacific/Kiritimati";
+
+const withHeader = (value?: string): { headers: Headers } => ({
+  headers: new Headers(value === undefined ? {} : { [VIEWER_TIMEZONE_HEADER]: value }),
+});
+
+test("#705: isIanaTimeZone accepts IANA names and rejects everything else", () => {
+  for (const ok of ["UTC", "Etc/GMT+10", "Etc/GMT-14", "Europe/Berlin", "America/Argentina/Buenos_Aires", "Asia/Kolkata", "Australia/Sydney"]) {
+    assert.equal(isIanaTimeZone(ok), true, ok);
+  }
+  for (const bad of [
+    "",
+    "+05:00",
+    "Not/AZone",
+    "EST",
+    "CET",
+    "GMT",
+    "PST8PDT",
+    "Etc/GMT+13",
+    "Etc/GMT+1x",
+    "Europe/Berlin'; DROP TABLE x; --",
+    "../../etc/passwd",
+    "Europe/Berlin ",
+    `${"A".repeat(65)}`,
+    undefined,
+    null,
+    42,
+  ]) {
+    assert.equal(isIanaTimeZone(bad), false, String(bad));
+  }
+});
+
+test("#705: canonicalTimeZone canonicalises IANA links and rejects ICU-only abbreviations", () => {
+  assert.equal(canonicalTimeZone("Europe/Berlin"), "Europe/Berlin");
+  assert.equal(canonicalTimeZone("UTC"), "UTC");
+  assert.equal(canonicalTimeZone("US/Eastern"), "America/New_York");
+  assert.equal(canonicalTimeZone("EST"), null);
+  assert.equal(canonicalTimeZone("PST8PDT"), null);
+  assert.equal(viewerTimeZone(withHeader("EST")), hostTimeZone(), "abbreviation → host zone");
+  assert.equal(viewerTimeZone(withHeader("US/Eastern")), "America/New_York", "link → canonical id");
+  assert.throws(() => localDay(0, "EST"), RangeError);
+});
+
+test("#705: viewerTimeZone reads the validated header, else falls back to the host zone", () => {
+  assert.equal(viewerTimeZone(withHeader(NON_HOST_ZONE)), NON_HOST_ZONE);
+  assert.equal(viewerTimeZone(withHeader("  Europe/Berlin  ")), "Europe/Berlin");
+  assert.equal(viewerTimeZone(withHeader()), hostTimeZone(), "absent → host zone");
+  assert.equal(viewerTimeZone(withHeader("x'); DROP TABLE t;--")), hostTimeZone(), "invalid → host zone");
+  assert.equal(viewerTimeZone(withHeader("Mars/Olympus")), hostTimeZone(), "unknown → host zone");
+});
+
+test("#705: localDay buckets an instant by the viewer's zone, not the host's", () => {
+  // 2026-03-01T11:00Z is still Feb 28 west of the date line (UTC-11) but already Mar 2 at UTC+14.
+  const instant = Date.parse("2026-03-01T11:00:00Z");
+  assert.equal(localDay(instant, "Pacific/Pago_Pago"), "2026-03-01");
+  assert.equal(localDay(Date.parse("2026-03-01T10:00:00Z"), "Pacific/Pago_Pago"), "2026-02-28");
+  assert.equal(localDay(instant, "Pacific/Kiritimati"), "2026-03-02");
+  assert.equal(localDay("2026-03-01T11:00:00Z", "UTC"), "2026-03-01");
+  assert.equal(localDay(new Date(instant), "UTC"), "2026-03-01");
+  // The viewer-zone bucket differs from the host-zone bucket for this instant.
+  const late = Date.parse("2026-03-01T23:30:00Z");
+  assert.notEqual(
+    localDay(late, viewerTimeZone(withHeader("Pacific/Kiritimati"))),
+    localDay(late, viewerTimeZone(withHeader("Pacific/Pago_Pago"))),
+  );
+});
+
+test("#705: localDay rejects an invalid instant or zone instead of mis-bucketing", () => {
+  assert.throws(() => localDay("not a date", "UTC"), RangeError);
+  assert.throws(() => localDay(0, "+05:00"), RangeError);
+});
+
+test("#705: validation and formatting share one cached Intl.DateTimeFormat per zone", (t) => {
+  const Real = Intl.DateTimeFormat;
+  let constructed = 0;
+  t.mock.method(Intl, "DateTimeFormat", function (...args: ConstructorParameters<typeof Intl.DateTimeFormat>) {
+    constructed++;
+    return new Real(...args);
+  });
+  // A zone no earlier test used, so the cache starts cold for it.
+  const zone = "Asia/Kathmandu";
+  assert.equal(localDay(Date.UTC(2026, 0, 1, 12), zone), "2026-01-01");
+  assert.equal(isIanaTimeZone(zone), true);
+  assert.equal(localDay(Date.UTC(2026, 0, 2, 12), zone), "2026-01-02");
+  assert.equal(constructed, 1);
+});
+
+test("#705: Etc/GMT±N zones (omitted by Intl.supportedValuesOf) are accepted for viewer and host", () => {
+  assert.equal(canonicalTimeZone("Etc/GMT+10"), "Etc/GMT+10");
+  assert.equal(canonicalTimeZone("Etc/UTC"), "UTC");
+  assert.equal(viewerTimeZone(withHeader("Etc/GMT+10")), "Etc/GMT+10");
+  // 2024-01-01T05:00Z is still 2023-12-31 at UTC-10.
+  assert.equal(localDay("2024-01-01T05:00:00Z", viewerTimeZone(withHeader("Etc/GMT+10"))), "2023-12-31");
+  // Host fallback under TZ=Etc/GMT+10 must bucket, not throw.
+  const script = `import { localDay, viewerTimeZone } from ${JSON.stringify(new URL("./timezone.ts", import.meta.url).href)};
+process.stdout.write(viewerTimeZone({ headers: new Headers() }) + " " + localDay("2024-01-01T05:00:00Z", viewerTimeZone({ headers: new Headers() })));`;
+  // Spawn `node` explicitly: under `deno test` (urban-deno CI), `process.execPath` is Deno, which rejects these Node-only flags.
+  const out = execFileSync("node", ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+    env: { ...process.env, TZ: "Etc/GMT+10" },
+    encoding: "utf8",
+  });
+  assert.equal(out, "Etc/GMT+10 2023-12-31");
+});
+
+test("#705: a non-IANA host zone (POSIX PST8PDT/EST5EDT) falls back to UTC so localDay never throws", () => {
+  assert.equal(isIanaTimeZone(hostTimeZone()), true, "in-process host zone is always IANA-acceptable");
+  const script = `import { hostTimeZone, localDay, viewerTimeZone } from ${JSON.stringify(new URL("./timezone.ts", import.meta.url).href)};
+const z = viewerTimeZone({ headers: new Headers() });
+process.stdout.write(hostTimeZone() + " " + z + " " + localDay("2024-01-01T05:00:00Z", z));`;
+  for (const tz of ["PST8PDT", "EST5EDT"]) {
+    // Spawn `node` explicitly: under `deno test`, `process.execPath` is Deno, which rejects these Node-only flags.
+    const out = execFileSync("node", ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+      env: { ...process.env, TZ: tz },
+      encoding: "utf8",
+    });
+    assert.equal(out, "UTC UTC 2024-01-01", `TZ=${tz}`);
+  }
+});
+
+test("#705: localDay zero-pads early years and keeps BC days distinct and sortable", () => {
+  assert.equal(localDay(Date.parse("0005-01-02T12:00:00Z"), "UTC"), "0005-01-02");
+  const ad1 = localDay(Date.parse("0001-06-01T12:00:00Z"), "UTC");
+  const bc1 = localDay(Date.parse("0000-06-01T12:00:00Z"), "UTC");
+  assert.equal(ad1, "0001-06-01");
+  assert.equal(bc1, "0000-06-01");
+  assert.equal(localDay(Date.parse("-000001-06-01T12:00:00Z"), "UTC"), "-000001-06-01");
+  assert.equal(localDay(Date.parse("+010000-06-01T12:00:00Z"), "UTC"), "+010000-06-01");
+  assert.notEqual(ad1, bc1);
+  assert.ok(bc1 < ad1);
+});

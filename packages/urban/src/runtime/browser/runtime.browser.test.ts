@@ -7,7 +7,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PAGE_NODE_TYPES } from "../core/page-nodes.ts";
-import { RENDERERS, renderText, renderAppView, relayAppViewMessage, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell } from "./runtime.browser.js";
+import { VIEWER_TIMEZONE_HEADER } from "../core/timezone.ts";
+import { VIEWER_TIMEZONE_HEADER as BROWSER_TZ_HEADER, withViewerTimeZone, getJSON, RENDERERS, renderText, renderAppView, relayAppViewMessage, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell } from "./runtime.browser.js";
 
 // ── Minimal fake DOM ────────────────────────────────────────────────────────
 // Just enough of the Element/Document surface that el()/renderText touch:
@@ -698,4 +699,38 @@ test("#518: relayAppViewMessage rejects a CROSS-ORIGIN message even from a known
 
   assert.equal(stagedWin.posts.length, 0, "a cross-origin message must not be relayed across");
   assert.equal(parent.posts.length, 0, "a cross-origin message must not be forwarded up");
+});
+
+// ── #705: the viewer's IANA timezone rides every app request ───────────────
+test("#705: the browser's timezone header literal matches the server's VIEWER_TIMEZONE_HEADER", () => {
+  // Drift guard: the browser runtime cannot import the TS constant, so pin the two literals.
+  assert.equal(BROWSER_TZ_HEADER, VIEWER_TIMEZONE_HEADER);
+});
+
+test("#705: withViewerTimeZone adds the viewer zone and preserves caller headers", () => {
+  const tz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const init = withViewerTimeZone({ method: "POST", headers: { "content-type": "application/json" } });
+  assert.equal(init.method, "POST");
+  const h = new Headers(init.headers);
+  assert.equal(h.get(VIEWER_TIMEZONE_HEADER), tz);
+  assert.equal(h.get("content-type"), "application/json");
+  // A caller-set zone is not overwritten.
+  const own = new Headers(withViewerTimeZone({ headers: { [VIEWER_TIMEZONE_HEADER]: "UTC" } }).headers);
+  assert.equal(own.get(VIEWER_TIMEZONE_HEADER), "UTC");
+});
+
+test("#705: getJSON (every datasource read) sends the viewer timezone header", async (t) => {
+  const priorFetch = Reflect.getOwnPropertyDescriptor(globalThis, "fetch");
+  const sent: Headers[] = [];
+  Reflect.set(globalThis, "fetch", (_url: unknown, init?: RequestInit) => {
+    sent.push(new Headers(init?.headers));
+    return Promise.resolve(new Response(JSON.stringify({ rows: [] }), { status: 200 }));
+  });
+  t.after(() => {
+    if (priorFetch) Reflect.defineProperty(globalThis, "fetch", priorFetch);
+    else Reflect.deleteProperty(globalThis, "fetch");
+  });
+  await getJSON("https://example.com/app/data/app/tasks");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].get(VIEWER_TIMEZONE_HEADER), new Intl.DateTimeFormat().resolvedOptions().timeZone);
 });

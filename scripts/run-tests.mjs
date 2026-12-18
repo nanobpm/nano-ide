@@ -86,8 +86,11 @@ const totals = { tests: 0, pass: 0, fail: 0 };
 const results = await runPool(files, concurrency, async (file) => {
 	const r = await runTestFile({ cwd, file, testTimeoutMs, fileTimeoutMs });
 	for (const key of Object.keys(totals)) {
-		const m = r.output.match(new RegExp(`^ℹ ${key} (\\d+)$`, "m"));
-		if (m) totals[key] += Number(m[1]);
+		// The file's own summary is the LAST one: a test that spawns its own
+		// `node --test` child can echo an earlier, nested summary.
+		const all = [...r.output.matchAll(new RegExp(`^ℹ ${key} (\\d+)$`, "gm"))];
+		const last = all.at(-1);
+		if (last) totals[key] += Number(last[1]);
 	}
 	const secs = (r.ms / 1000).toFixed(1);
 	if (r.timedOut) {

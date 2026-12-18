@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.103.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.102.2...@nanobpm/urban-0.103.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** let workers fail a job with back-off without spending a retry ([#697](https://github.com/nanobpm/nano-ide/issues/697)) ([6fe8a11](https://github.com/nanobpm/nano-ide/commit/6fe8a114989e0049f3179d6b5def172d5d59cc8f))
+* **urban:** page width layout option and content-sized appView height ([#700](https://github.com/nanobpm/nano-ide/issues/700)) ([65ee8d2](https://github.com/nanobpm/nano-ide/commit/65ee8d257573ad8bc4e58bdc7775bc40c837782e))
+* **urban:** typed non-retryable incident for missing required variables ([#706](https://github.com/nanobpm/nano-ide/issues/706)) ([83a6784](https://github.com/nanobpm/nano-ide/commit/83a6784fc1180186d58af633c7e5c867f3ad2ed3))
+
 ## [0.102.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.102.1...@nanobpm/urban-0.102.2) (2026-12-14)
 
 

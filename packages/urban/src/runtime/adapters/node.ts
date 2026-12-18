@@ -21,7 +21,7 @@ import type {
   WatchHandle,
 } from "../core/host.ts";
 import { resolveModulePath } from "../core/module-path.ts";
-import { confinementFor, guardSqlite } from "../core/sqlite-guard.ts";
+import { guardSqlite } from "../core/sqlite-guard.ts";
 import { canonicalPath } from "./canonical-path.ts";
 import { LOOPBACK_HOST } from "../core/manifest.ts";
 import { formatLogLine, levelEnabled, parseLogLevel } from "../core/logger.ts";
@@ -186,7 +186,7 @@ export function createNodeHost(opts: NodeHostOptions = {}): HostContext {
     openSqlite(path) {
       const file = abs(path);
       const db = new DatabaseSync(file);
-      return guardSqlite(db, wrapNodeSqlite(db), { confinement: confinementFor(file, process.cwd()) });
+      return guardSqlite(db, wrapNodeSqlite(db));
     },
     importModule: (p) => {
       const resolved = resolveModulePath(abs(p), existsSync);

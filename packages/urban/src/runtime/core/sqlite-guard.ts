@@ -4,7 +4,8 @@
 //
 // - `ATTACH` / `DETACH` statements are denied — ATTACH would open (and create) an arbitrary file on
 //   the host, sidestepping the datasource path confinement in `modules/datasource.ts`.
-// - `VACUUM INTO` is allowed only into the confined datasource directory; plain `VACUUM` is allowed.
+// - `VACUUM INTO` is denied: it writes a new host file, and containment of its target cannot be
+//   proved synchronously (symlinks, platform filename semantics). Plain `VACUUM` is allowed.
 // - `load_extension(...)` is denied — loading a native shared library is arbitrary code execution.
 //
 // Primary mechanism is SQLite's authorizer (`DatabaseSync#setAuthorizer`, Node >= 24.10 / recent
@@ -12,7 +13,6 @@
 // policy and identifiers like `attach_x` stay valid). Parity with the hardened console data SDK in nano-bpm.
 
 import type { SqliteDb } from "./host.ts";
-import { isWithin, parentDir, resolveAppPath } from "./modules/datasource.ts";
 
 // SQLite C API constants (stable ABI: sqlite3.h). Hardcoded so this runtime-agnostic module never
 // imports `node:sqlite`; `sqlite-guard.test.ts` pins them against `node:sqlite`'s `constants`.
@@ -22,58 +22,15 @@ export const SQLITE_ATTACH = 24;
 export const SQLITE_DETACH = 25;
 export const SQLITE_FUNCTION = 31;
 
-/** A lexical path normaliser: resolve `p` against `cwd` (as SQLite does for a relative
- * `VACUUM INTO` target) and collapse `.`/`..` segments. Symlinks are NOT followed — the guard is
- * synchronous; the datasource path itself is symlink-confined at open time. */
-export function normalizeSqlitePath(cwd: string, p: string): string {
-  const abs = resolveAppPath(cwd, p);
-  const sep = abs.includes("\\") && !abs.startsWith("/") ? "\\" : "/";
-  const m = /^(?:[A-Za-z]:[/\\]|\\\\|[/\\])/.exec(abs);
-  const prefix = m ? m[0].replace(/[/\\]/g, sep) : "";
-  const out: string[] = [];
-  for (const seg of abs.slice(prefix.length).split(/[/\\]+/)) {
-    if (seg === "" || seg === ".") continue;
-    if (seg === "..") out.pop();
-    else out.push(seg);
-  }
-  return prefix + out.join(sep);
-}
-
-/** Where a guarded handle may write: the confined datasource directory, plus the cwd SQLite
- * resolves relative paths against. Absent (e.g. `:memory:`) means no file target is allowed. */
-export interface SqliteConfinement {
-  /** Canonical directory of the datasource file; `VACUUM INTO` may only target paths inside it. */
-  dir: string;
-  /** The process cwd SQLite resolves a relative filename against. */
-  cwd: string;
-}
-
-/** True when `target` (a `VACUUM INTO` filename) resolves inside the confined directory. URI
- * filenames (`file:…`) are refused outright: their query parameters can redirect the open. */
-function isAllowedVacuumTarget(target: string, conf: SqliteConfinement | undefined): boolean {
-  if (!conf || conf.dir === "" || target === "" || /^file:/i.test(target)) return false;
-  const dir = normalizeSqlitePath(conf.cwd, conf.dir);
-  const abs = normalizeSqlitePath(conf.cwd, target);
-  return abs !== dir && isWithin(dir, abs);
-}
-
-/** The confinement for a handle opened on `dbPath` (absolute) in a process whose cwd is `cwd`. */
-export function confinementFor(dbPath: string, cwd: string): SqliteConfinement | undefined {
-  const dir = parentDir(dbPath);
-  return dir === "" ? undefined : { dir, cwd };
-}
-
 /** Build the authorizer callback: deny DETACH and calls to `load_extension`; allow SQLITE_ATTACH
- * only for (a) the anonymous temp database plain `VACUUM` attaches internally (empty filename —
- * no host file is reached) and (b) a `VACUUM INTO` target inside the confined directory. A
- * user-written `ATTACH` statement is additionally refused at statement level by
- * {@link isDeniedSql}, which `guardSqlite` runs on every runtime. For SQLITE_FUNCTION, SQLite
- * passes the function name as the SECOND argument. */
-export function makeSqliteAuthorizer(conf?: SqliteConfinement) {
+ * only for the anonymous temp database plain `VACUUM` attaches internally (empty filename — no host
+ * file is reached). Every file ATTACH, including the one `VACUUM INTO` performs, is denied. A
+ * user-written `ATTACH ''` is additionally refused at statement level by {@link isDeniedSql},
+ * which `guardSqlite` runs on every runtime. For SQLITE_FUNCTION, SQLite passes the function name
+ * as the SECOND argument. */
+export function makeSqliteAuthorizer() {
   return (action: number, arg1: string | null, arg2: string | null): number => {
-    if (action === SQLITE_ATTACH) {
-      return arg1 === "" || (arg1 != null && isAllowedVacuumTarget(arg1, conf)) ? SQLITE_OK : SQLITE_DENY;
-    }
+    if (action === SQLITE_ATTACH) return arg1 === "" ? SQLITE_OK : SQLITE_DENY;
     if (action === SQLITE_DETACH) return SQLITE_DENY;
     if (action === SQLITE_FUNCTION && arg2 != null && DENIED_FUNCTIONS.has(arg2.toLowerCase())) {
       return SQLITE_DENY;
@@ -143,28 +100,23 @@ const isWord = (t: SqlToken | undefined, w: string): boolean =>
   t?.kind === "word" && t.text.toLowerCase() === w;
 
 /** Statement-level check of one `;`-free token run. */
-function isDeniedStatement(stmt: SqlToken[], conf: SqliteConfinement | undefined): boolean {
+function isDeniedStatement(stmt: SqlToken[]): boolean {
   let k = 0;
   if (isWord(stmt[k], "explain")) {
     k += 1;
     if (isWord(stmt[k], "query") && isWord(stmt[k + 1], "plan")) k += 2;
   }
   if (isWord(stmt[k], "attach") || isWord(stmt[k], "detach")) return true;
-  if (isWord(stmt[k], "vacuum")) {
-    const into = stmt.findIndex((t, idx) => idx > k && isWord(t, "into"));
-    if (into === -1) return false; // plain `VACUUM [schema]`
-    // Only a single string-literal target can be checked; any expression/parameter is refused.
-    const rest = stmt.slice(into + 1);
-    return !(rest.length === 1 && rest[0].kind === "string" && isAllowedVacuumTarget(rest[0].text, conf));
-  }
+  // `VACUUM [schema] INTO …` is denied; plain `VACUUM [schema]` is allowed.
+  if (isWord(stmt[k], "vacuum")) return stmt.some((t, idx) => idx > k && isWord(t, "into"));
   return false;
 }
 
 /** Token-based policy check: true when `sql` contains a statement that attaches/detaches a
- * database, a `VACUUM … INTO` whose target is not a literal path inside the confined directory, or
+ * database, a `VACUUM … INTO` (any target), or
  * a CALL of `load_extension` (bare or quoted-identifier name followed by `(`). Identifiers and
  * string literals merely CONTAINING these words (`attach_x`, `'attach'`) are allowed. */
-export function isDeniedSql(sql: string, conf?: SqliteConfinement): boolean {
+export function isDeniedSql(sql: string): boolean {
   const toks = tokenizeSql(sql);
   for (let i = 0; i + 1 < toks.length; i += 1) {
     const t = toks[i];
@@ -180,7 +132,7 @@ export function isDeniedSql(sql: string, conf?: SqliteConfinement): boolean {
   let stmt: SqlToken[] = [];
   for (const t of [...toks, { kind: "punct" as const, text: ";" }]) {
     if (t.kind === "punct" && t.text === ";") {
-      if (isDeniedStatement(stmt, conf)) return true;
+      if (isDeniedStatement(stmt)) return true;
       stmt = [];
     } else {
       stmt.push(t);
@@ -191,8 +143,6 @@ export function isDeniedSql(sql: string, conf?: SqliteConfinement): boolean {
 
 /** Options for {@link guardSqlite}. */
 export interface GuardOptions {
-  /** Confinement for `VACUUM INTO`; omitted → every `VACUUM INTO` is denied. */
-  confinement?: SqliteConfinement;
   /** Skip the native authorizer (tests of the lexical-only path on runtimes that have it). */
   forceLexical?: boolean;
 }
@@ -204,15 +154,14 @@ export interface GuardOptions {
  * {@link isDeniedSql} on every runtime. `forceLexical` exists for tests of the lexical-only path.
  */
 export function guardSqlite(native: object, inner: SqliteDb, opts: GuardOptions = {}): SqliteDb {
-  const conf = opts.confinement;
   // Feature-detect (the `@types/node` floor predates `setAuthorizer`, so this is typed structurally).
   if (!opts.forceLexical && "setAuthorizer" in native && typeof native.setAuthorizer === "function") {
-    native.setAuthorizer(makeSqliteAuthorizer(conf));
+    native.setAuthorizer(makeSqliteAuthorizer());
   }
   // The statement-level check runs on EVERY runtime, so both paths enforce one policy: the native
   // authorizer cannot tell a user ATTACH from the temp ATTACH plain VACUUM performs internally.
   const check = (sql: string): void => {
-    if (isDeniedSql(sql, conf)) {
+    if (isDeniedSql(sql)) {
       throw new Error("not authorized: ATTACH, DETACH, VACUUM INTO and load_extension are denied on datasource connections");
     }
   };

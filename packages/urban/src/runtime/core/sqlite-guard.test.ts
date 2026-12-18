@@ -164,39 +164,37 @@ test("openSqliteSource refuses a path that escapes the project root through a sy
   }
 });
 
-test("isDeniedSql allows VACUUM INTO only into the confined directory", () => {
-  const conf = { dir: "/srv/app/data", cwd: "/srv/app" };
-  for (const sql of ["VACUUM INTO '/srv/app/data/copy.db'", "VACUUM main INTO 'data/copy.db'", "vacuum into './data/sub/../c.db'"]) {
-    assert.equal(isDeniedSql(sql, conf), false, sql);
-  }
+test("isDeniedSql denies every VACUUM INTO (containment cannot be proved synchronously)", () => {
   for (const sql of [
+    "VACUUM INTO '/srv/app/data/copy.db'",
+    "VACUUM main INTO 'data/copy.db'",
+    "vacuum into './data/sub/../c.db'",
+    // POSIX: a backslash is a filename character, not a separator, so this names a sibling file.
+    "VACUUM INTO '/srv/app/data\\copy.db'",
     "VACUUM INTO '/etc/copy.db'",
-    "VACUUM INTO 'copy.db'",
-    "VACUUM INTO 'data/../../x.db'",
-    "VACUUM INTO '/srv/app/data'",
-    "VACUUM INTO '/srv/app/data2/x.db'",
     "VACUUM INTO 'file:data/x.db'",
     "VACUUM INTO ?",
     "VACUUM INTO '/srv/app/data/' || 'x.db'",
   ]) {
-    assert.equal(isDeniedSql(sql, conf), true, sql);
+    assert.equal(isDeniedSql(sql), true, sql);
   }
-  assert.equal(isDeniedSql("VACUUM INTO '/srv/app/data/copy.db'"), true, "no confinement → denied");
+  assert.equal(isDeniedSql("VACUUM"), false);
+  assert.equal(isDeniedSql("VACUUM main"), false);
 });
 
-test("native authorizer allows the internal temp ATTACH of plain VACUUM, denies file ATTACH outside", () => {
-  const auth = makeSqliteAuthorizer({ dir: "/srv/app/data", cwd: "/srv/app" });
+test("native authorizer allows only the internal temp ATTACH of plain VACUUM", () => {
+  const auth = makeSqliteAuthorizer();
   assert.equal(auth(SQLITE_ATTACH, "", null), SQLITE_OK);
-  assert.equal(auth(SQLITE_ATTACH, "/srv/app/data/c.db", null), SQLITE_OK);
+  assert.equal(auth(SQLITE_ATTACH, "/srv/app/data/c.db", null), SQLITE_DENY);
+  assert.equal(auth(SQLITE_ATTACH, "/srv/app/data\\c.db", null), SQLITE_DENY);
   assert.equal(auth(SQLITE_ATTACH, "/etc/c.db", null), SQLITE_DENY);
   assert.equal(auth(SQLITE_ATTACH, null, null), SQLITE_DENY);
   assert.equal(auth(SQLITE_DETACH, "x", null), SQLITE_DENY);
   assert.equal(auth(SQLITE_FUNCTION, null, "LOAD_EXTENSION"), SQLITE_DENY);
-  assert.equal(makeSqliteAuthorizer()(SQLITE_ATTACH, "/srv/app/data/c.db", null), SQLITE_DENY);
 });
 
 for (const forceLexical of [false, true]) {
-  test(`guard (${forceLexical ? "lexical only" : "native + lexical"}) allows ordinary table ops and VACUUM, confines VACUUM INTO`, async () => {
+  test(`guard (${forceLexical ? "lexical only" : "native + lexical"}) allows ordinary table ops and VACUUM, denies VACUUM INTO`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "urban-vac-"));
     const outside = await mkdtemp(join(tmpdir(), "urban-vac-out-"));
     try {
@@ -207,14 +205,18 @@ for (const forceLexical of [false, true]) {
         all: () => [],
         close: () => native.close(),
       };
-      const db = guardSqlite(native, inner, { forceLexical, confinement: { dir, cwd: process.cwd() } });
+      // A symlink inside the datasource dir pointing outside it: a lexical path check would pass it.
+      await symlink(outside, join(dir, "export"));
+      const db = guardSqlite(native, inner, { forceLexical });
       db.exec("CREATE TABLE attach_x (detach_y TEXT)");
       db.exec("INSERT INTO attach_x VALUES ('attach')");
       db.exec("ALTER TABLE attach_x RENAME TO detach_x");
       db.exec("ALTER TABLE detach_x ADD COLUMN load_extension_z INT");
       db.exec("VACUUM");
-      db.exec(`VACUUM INTO '${join(dir, "copy.db")}'`);
       for (const sql of [
+        `VACUUM INTO '${join(dir, "copy.db")}'`,
+        `VACUUM INTO '${join(dir, "export", "copy.db")}'`,
+        `VACUUM INTO '${dir}\\copy.db'`,
         `VACUUM INTO '${join(outside, "copy.db")}'`,
         `ATTACH DATABASE '${join(dir, "b.db")}' AS b`,
         "ATTACH '' AS t",

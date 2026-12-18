@@ -263,3 +263,12 @@ for (const forceLexical of [false, true]) {
     }
   });
 }
+
+test("isDeniedSql screens large statements in linear time (no per-token context rescans)", () => {
+  const rows = Array.from({ length: 50_000 }, (_, n) => `(${n}, 'v${n}')`).join(", ");
+  const sql = `INSERT INTO t(a, b) VALUES ${rows}`;
+  const start = performance.now();
+  assert.equal(isDeniedSql(sql), false);
+  assert.ok(performance.now() - start < 2_000, "screening a 50k-row INSERT must not be quadratic");
+  assert.equal(isDeniedSql(`${sql}; SELECT load_extension('x')`), true);
+});

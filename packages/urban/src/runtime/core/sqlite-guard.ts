@@ -169,6 +169,16 @@ export function isDeniedSql(sql: string): boolean {
   const toks = tokenizeSql(sql);
   for (let i = 0; i + 1 < toks.length; i += 1) {
     const t = toks[i];
+    // Cheap candidate test first: only a denied name followed by `(` pays for the (linear)
+    // context scans below, so screening stays linear for ordinary large statements.
+    if (
+      !(t.kind === "word" || t.kind === "ident") ||
+      !DENIED_FUNCTIONS.has(t.text.toLowerCase()) ||
+      toks[i + 1].kind !== "punct" ||
+      toks[i + 1].text !== "("
+    ) {
+      continue;
+    }
     const prev = toks[i - 1];
     const tableName =
       prev !== undefined &&
@@ -176,15 +186,7 @@ export function isDeniedSql(sql: string): boolean {
         (prev.kind === "word" && TABLE_NAME_CONTEXT.has(prev.text.toLowerCase())) ||
         (isWord(prev, "on") && isIndexOn(toks, i - 1)) ||
         isCteHead(toks, i + 1));
-    if (
-      !tableName &&
-      (t.kind === "word" || t.kind === "ident") &&
-      DENIED_FUNCTIONS.has(t.text.toLowerCase()) &&
-      toks[i + 1].kind === "punct" &&
-      toks[i + 1].text === "("
-    ) {
-      return true;
-    }
+    if (!tableName) return true;
   }
   let stmt: SqlToken[] = [];
   for (const t of [...toks, { kind: "punct" as const, text: ";" }]) {

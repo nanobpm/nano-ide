@@ -1,0 +1,340 @@
+// Shared test runner core (see scripts/run-tests.mjs and nano-ide#730).
+//
+// Every workspace's `test` script goes through ONE runner so the test
+// concurrency cap, the per-file timeout and the build-order guard have a single
+// implementation. Node rejects `--test-concurrency` in NODE_OPTIONS, so a host
+// cannot cap parallelism from outside: the cap must live here.
+
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { availableParallelism } from "node:os";
+import { join, relative, sep } from "node:path";
+import { topologicalBuildOrder } from "./build-order.mjs";
+
+/** Default per-test timeout handed to `node --test --test-timeout`. */
+export const DEFAULT_TEST_TIMEOUT_MS = 60_000;
+/** Default per-FILE wall-clock budget before the runner kills a hung file. */
+export const DEFAULT_FILE_TIMEOUT_MS = 300_000;
+
+/**
+ * Parse a positive integer env value, falling back to `fallback` when unset.
+ * A set-but-invalid value is an error, never silently ignored.
+ *
+ * @param {string | undefined} raw
+ * @param {number} fallback
+ * @param {string} name
+ */
+export function positiveIntEnv(raw, fallback, name) {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const n = Number(raw);
+	if (!Number.isInteger(n) || n < 1) {
+		throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
+	}
+	return n;
+}
+
+/**
+ * The number of test files run at once: `TEST_CONCURRENCY`, else half the
+ * cores (at least 1), so a shared host keeps headroom for other work.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @param {number} [cores]
+ */
+export function resolveConcurrency(env, cores = availableParallelism()) {
+	return positiveIntEnv(
+		env.TEST_CONCURRENCY,
+		Math.max(1, Math.floor(cores / 2)),
+		"TEST_CONCURRENCY",
+	);
+}
+
+/**
+ * Translate a test glob (`*` within a segment, `**` across segments) into an
+ * anchored RegExp over `/`-separated relative paths.
+ *
+ * @param {string} glob
+ */
+export function globToRegExp(glob) {
+	let re = "";
+	for (let i = 0; i < glob.length; i++) {
+		const c = glob[i];
+		if (c === "*" && glob[i + 1] === "*") {
+			i++;
+			if (glob[i + 1] === "/") {
+				i++;
+				re += "(?:.*/)?";
+			} else {
+				re += ".*";
+			}
+		} else if (c === "*") {
+			re += "[^/]*";
+		} else if (c === "?") {
+			re += "[^/]";
+		} else {
+			re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+		}
+	}
+	return new RegExp(`^${re}$`);
+}
+
+/** Node's own default when `node --test` is given no pattern. */
+export const DEFAULT_TEST_GLOBS = ["js", "mjs", "cjs", "ts", "mts", "cts"].map(
+	(ext) => `**/*.test.${ext}`,
+);
+
+const SKIP_DIRS = new Set(["node_modules", "dist", ".git"]);
+
+/**
+ * List every file under `root` matching any of `globs`, sorted, as
+ * `/`-separated paths relative to `root`.
+ *
+ * @param {string} root
+ * @param {string[]} globs
+ */
+export function findTestFiles(root, globs) {
+	const patterns = (globs.length > 0 ? globs : DEFAULT_TEST_GLOBS).map(globToRegExp);
+	/** @type {string[]} */
+	const out = [];
+	/** @param {string} dir */
+	const walk = (dir) => {
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			if (entry.isDirectory()) {
+				if (!SKIP_DIRS.has(entry.name)) walk(join(dir, entry.name));
+			} else if (entry.isFile()) {
+				const rel = relative(root, join(dir, entry.name)).split(sep).join("/");
+				if (patterns.some((p) => p.test(rel))) out.push(rel);
+			}
+		}
+	};
+	walk(root);
+	return out.sort();
+}
+
+/**
+ * The argv for running one test file under `node --test`.
+ *
+ * @param {string} file
+ * @param {number} testTimeoutMs
+ */
+export function nodeTestArgs(file, testTimeoutMs) {
+	const ts = /\.[mc]?ts$/.test(file);
+	return [
+		"--test",
+		`--test-timeout=${testTimeoutMs}`,
+		"--test-force-exit",
+		...(ts ? ["--experimental-strip-types"] : []),
+		file,
+	];
+}
+
+/**
+ * Run `tasks` with at most `limit` in flight. Results keep input order.
+ *
+ * @template T, R
+ * @param {T[]} tasks
+ * @param {number} limit
+ * @param {(task: T) => Promise<R>} run
+ * @returns {Promise<R[]>}
+ */
+export async function runPool(tasks, limit, run) {
+	/** @type {R[]} */
+	const results = new Array(tasks.length);
+	let next = 0;
+	const worker = async () => {
+		while (next < tasks.length) {
+			const i = next++;
+			results[i] = await run(tasks[i]);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
+	return results;
+}
+
+/**
+ * @typedef {{ file: string, code: number | null, timedOut: boolean, ms: number, output: string }} FileResult
+ */
+
+/**
+ * Run one test file in its own process group, killing the whole group if it
+ * outlives `fileTimeoutMs`.
+ *
+ * @param {{ cwd: string, file: string, testTimeoutMs: number, fileTimeoutMs: number, env?: NodeJS.ProcessEnv }} opts
+ * @returns {Promise<FileResult>}
+ */
+export function runTestFile({ cwd, file, testTimeoutMs, fileTimeoutMs, env }) {
+	const started = performance.now();
+	// A runner launched from inside `node --test` inherits NODE_TEST_CONTEXT,
+	// which would make each child report to a parent that is not listening.
+	const { NODE_TEST_CONTEXT: _ignored, ...childEnv } = env ?? process.env;
+	return new Promise((resolve) => {
+		const child = spawn(process.execPath, nodeTestArgs(file, testTimeoutMs), {
+			cwd,
+			env: childEnv,
+			detached: true,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let output = "";
+		child.stdout.on("data", (d) => {
+			output += d;
+		});
+		child.stderr.on("data", (d) => {
+			output += d;
+		});
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			try {
+				if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+			} catch {
+				child.kill("SIGKILL");
+			}
+		}, fileTimeoutMs);
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			resolve({ file, code, timedOut, ms: performance.now() - started, output });
+		});
+	});
+}
+
+/**
+ * @typedef {{ name: string, dir: string, hasBuild: boolean, deps: string[], output: string | undefined }} Workspace
+ */
+
+/**
+ * Read every workspace package under `<repoRoot>/packages`.
+ *
+ * @param {string} repoRoot
+ * @returns {Workspace[]}
+ */
+export function readWorkspaces(repoRoot) {
+	const packagesDir = join(repoRoot, "packages");
+	/** @type {Workspace[]} */
+	const out = [];
+	for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+		if (!entry.isDirectory()) continue;
+		const dir = join(packagesDir, entry.name);
+		let pkg;
+		try {
+			pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+		} catch {
+			continue;
+		}
+		if (!pkg.name) continue;
+		out.push({
+			name: pkg.name,
+			dir,
+			hasBuild: Boolean(pkg.scripts?.build),
+			deps: Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies }),
+			output: buildOutput(pkg),
+		});
+	}
+	return out;
+}
+
+/**
+ * The file a package's build emits for its main entry point.
+ *
+ * @param {{ main?: string, exports?: unknown }} pkg
+ */
+export function buildOutput(pkg) {
+	if (typeof pkg.main === "string") return pkg.main;
+	const dot =
+		pkg.exports && typeof pkg.exports === "object" && "." in pkg.exports
+			? pkg.exports["."]
+			: pkg.exports;
+	if (typeof dot === "string") return dot;
+	if (dot && typeof dot === "object") {
+		const target = dot.import ?? dot.default;
+		if (typeof target === "string") return target;
+	}
+	return undefined;
+}
+
+/**
+ * The workspaces `name`'s tests need built — itself and every transitive
+ * intra-repo dependency that has a build script — in build order.
+ *
+ * @param {string} name
+ * @param {Workspace[]} workspaces
+ */
+export function buildClosure(name, workspaces) {
+	const byName = new Map(workspaces.map((w) => [w.name, w]));
+	const seen = new Set();
+	/** @param {string} n */
+	const visit = (n) => {
+		if (seen.has(n) || !byName.has(n)) return;
+		seen.add(n);
+		for (const d of byName.get(n)?.deps ?? []) visit(d);
+	};
+	visit(name);
+	const closure = workspaces.filter((w) => seen.has(w.name));
+	return topologicalBuildOrder(closure).map((n) => byName.get(n)).filter((w) => w !== undefined);
+}
+
+/**
+ * Newest mtime of the non-test sources a build reads (`src/`, package.json,
+ * tsconfig*.json).
+ *
+ * @param {string} dir
+ */
+function newestSourceMtime(dir) {
+	let newest = 0;
+	/** @param {string} p */
+	const note = (p) => {
+		newest = Math.max(newest, statSync(p).mtimeMs);
+	};
+	for (const f of readdirSync(dir)) {
+		if (f === "package.json" || /^tsconfig.*\.json$/.test(f)) note(join(dir, f));
+	}
+	/** @param {string} d */
+	const walk = (d) => {
+		for (const entry of readdirSync(d, { withFileTypes: true })) {
+			const p = join(d, entry.name);
+			if (entry.isDirectory()) walk(p);
+			else if (entry.isFile() && !/\.test\.[mc]?[jt]s$/.test(entry.name)) note(p);
+		}
+	};
+	if (existsSync(join(dir, "src"))) walk(join(dir, "src"));
+	return newest;
+}
+
+/**
+ * True when a workspace's build output exists and is newer than its sources.
+ *
+ * @param {Workspace} ws
+ */
+export function isBuildFresh(ws) {
+	if (!ws.hasBuild || !ws.output) return true;
+	const out = join(ws.dir, ws.output);
+	if (!existsSync(out)) return false;
+	return statSync(out).mtimeMs >= newestSourceMtime(ws.dir);
+}
+
+/**
+ * True when any of the test files (relative to `dir`) imports the package's own
+ * build output — a `…/dist/…` path or the package's own name — so the package
+ * itself must be built before its tests run. Packages whose tests import only
+ * their sources skip the self-build, keeping the edit/test loop cheap.
+ *
+ * @param {string} dir
+ * @param {string} name
+ * @param {string[]} files
+ */
+export function testsNeedOwnBuild(dir, name, files) {
+	const escaped = name.replace(/[.*+?^$()|[\]{}\\/]/g, "\\$&");
+	const own = new RegExp(`["'\`](?:[^"'\`]*/)?dist/|["']${escaped}(?:/[^"']*)?["']`);
+	return files.some((f) => own.test(readFileSync(join(dir, f), "utf8")));
+}
+
+/**
+ * The workspaces that must be built before `self`'s tests run, in build order:
+ * its transitive intra-repo dependencies, plus itself when its tests import its
+ * own build output.
+ *
+ * @param {Workspace} self
+ * @param {Workspace[]} workspaces
+ * @param {boolean} includeSelf
+ */
+export function requiredBuilds(self, workspaces, includeSelf) {
+	return buildClosure(self.name, workspaces).filter((w) => includeSelf || w.name !== self.name);
+}

@@ -115,7 +115,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/**/*.test.ts\"",
+    "test": "node ../../scripts/run-tests.mjs \"src/**/*.test.ts\"",
     "test:conformance": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/protocol/conformance/corpus.test.ts\""
   },
   "dependencies": {

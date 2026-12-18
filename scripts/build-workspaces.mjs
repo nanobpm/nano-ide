@@ -11,34 +11,14 @@
 // package already declares (see scripts/lib/build-order.mjs).
 
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { topologicalBuildOrder } from "./lib/build-order.mjs";
+import { readWorkspaces } from "./lib/test-runner.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-const packagesDir = join(repoRoot, "packages");
 
-const packages = [];
-for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
-	if (!entry.isDirectory()) continue;
-	let pkg;
-	try {
-		pkg = JSON.parse(
-			readFileSync(join(packagesDir, entry.name, "package.json"), "utf8"),
-		);
-	} catch {
-		continue;
-	}
-	if (!pkg.name) continue;
-	packages.push({
-		name: pkg.name,
-		hasBuild: Boolean(pkg.scripts?.build),
-		deps: Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }),
-	});
-}
-
-const order = topologicalBuildOrder(packages);
+const order = topologicalBuildOrder(readWorkspaces(repoRoot));
 console.log(`Building ${order.length} workspace(s) in dependency order:`);
 for (const name of order) console.log(`  - ${name}`);
 

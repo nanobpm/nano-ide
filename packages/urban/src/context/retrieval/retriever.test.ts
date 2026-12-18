@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -52,8 +52,8 @@ function rec(overrides: Partial<MemoryRecord>): MemoryRecord {
   return { ...base, ...overrides };
 }
 
-/** Populate a fresh substrate with a mix of records via S3's write path. */
-async function seededSubstrate(): Promise<{ dir: string; writer: ContextWriter }> {
+/** Populate a substrate with a mix of records via S3's write path. */
+async function seed(): Promise<string> {
   const dir = await makeSubstrate();
   const writer = new ContextWriter({ localPath: dir, ref: "main" });
   await writer.appendRecord(rec({ id: "epic-measured", scope: "epic", scopeRef: "issue-303", statement: "the measured throughput was 42 rps" }));
@@ -61,7 +61,23 @@ async function seededSubstrate(): Promise<{ dir: string; writer: ContextWriter }
   await writer.appendRecord(rec({ id: "epic-other-ns", scope: "epic", scopeRef: "issue-999", provenance: "instance", mode: "empirical", authority: "authoritative", statement: "instance run observed a retry storm" }));
   await writer.appendRecord(rec({ id: "repo-norm", scope: "repo", scopeRef: "nano-ide", provenance: "human", mode: "normative", authority: "authoritative", statement: "all writes go through governance" }));
   await writer.appendRecord(rec({ id: "corpus-fact", scope: "corpus", scopeRef: undefined, provenance: "measured", mode: "empirical", authority: "authoritative", statement: "throughput baseline across the corpus" }));
-  return { dir, writer };
+  return dir;
+}
+
+// One seeded fixture repo per file (built once through the real write path);
+// each test gets its own byte-for-byte copy (no `origin` remote, unlike a
+// clone) so tests stay isolated without re-running five governed writes apiece.
+// Seeded at module load (top-level await) so its cost is not billed to
+// whichever test happens to run first.
+const seededSource = await seed();
+
+/** A private copy of the shared seeded substrate, checked out on `main`. */
+async function seededSubstrate(): Promise<{ dir: string; writer: ContextWriter }> {
+  const source = seededSource;
+  const dir = await mkdtemp(join(tmpdir(), "s4-substrate-"));
+  TEMP_ROOTS.push(dir);
+  await cp(source, dir, { recursive: true });
+  return { dir, writer: new ContextWriter({ localPath: dir, ref: "main" }) };
 }
 
 test("retrieves all records written via the S3 write path", async () => {

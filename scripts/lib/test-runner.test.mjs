@@ -1,0 +1,213 @@
+// Unit + end-to-end tests for the shared test runner (scripts/run-tests.mjs,
+// scripts/lib/test-runner.mjs) — nano-ide#730.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import {
+	buildClosure,
+	buildOutput,
+	findTestFiles,
+	globToRegExp,
+	isBuildFresh,
+	nodeTestArgs,
+	readWorkspaces,
+	requiredBuilds,
+	resolveConcurrency,
+	runPool,
+	testsNeedOwnBuild,
+} from "./test-runner.mjs";
+
+const execFileAsync = promisify(execFile);
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const runner = join(repoRoot, "scripts", "run-tests.mjs");
+
+/** @param {(dir: string) => Promise<void> | void} fn */
+async function withTmp(fn) {
+	const dir = mkdtempSync(join(tmpdir(), "run-tests-"));
+	try {
+		await fn(dir);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("resolveConcurrency: TEST_CONCURRENCY wins, else half the cores, at least 1", () => {
+	assert.equal(resolveConcurrency({ TEST_CONCURRENCY: "2" }, 8), 2);
+	assert.equal(resolveConcurrency({}, 8), 4);
+	assert.equal(resolveConcurrency({}, 7), 3);
+	assert.equal(resolveConcurrency({}, 1), 1);
+	assert.equal(resolveConcurrency({ TEST_CONCURRENCY: "" }, 4), 2);
+	assert.throws(() => resolveConcurrency({ TEST_CONCURRENCY: "0" }, 4), /TEST_CONCURRENCY/);
+	assert.throws(() => resolveConcurrency({ TEST_CONCURRENCY: "two" }, 4), /TEST_CONCURRENCY/);
+});
+
+test("globToRegExp: * stays in a segment, **/ crosses segments (including none)", () => {
+	const re = globToRegExp("src/**/*.test.ts");
+	assert.ok(re.test("src/a.test.ts"));
+	assert.ok(re.test("src/x/y/a.test.ts"));
+	assert.ok(!re.test("src/a.test.tsx"));
+	assert.ok(!re.test("other/a.test.ts"));
+	assert.ok(!globToRegExp("test/*.test.ts").test("test/sub/a.test.ts"));
+});
+
+test("findTestFiles skips node_modules and dist and defaults to node's test patterns", async () => {
+	await withTmp((dir) => {
+		for (const f of ["a.test.ts", "src/b.test.mjs", "node_modules/x/c.test.js", "dist/d.test.js", "e.ts"]) {
+			mkdirSync(dirname(join(dir, f)), { recursive: true });
+			writeFileSync(join(dir, f), "");
+		}
+		assert.deepEqual(findTestFiles(dir, []), ["a.test.ts", "src/b.test.mjs"]);
+		assert.deepEqual(findTestFiles(dir, ["src/**/*.test.mjs"]), ["src/b.test.mjs"]);
+	});
+});
+
+test("nodeTestArgs keeps --test-force-exit and strips types only for TS", () => {
+	assert.deepEqual(nodeTestArgs("a.test.ts", 60000), [
+		"--test",
+		"--test-timeout=60000",
+		"--test-force-exit",
+		"--experimental-strip-types",
+		"a.test.ts",
+	]);
+	assert.ok(!nodeTestArgs("a.test.mjs", 1).includes("--experimental-strip-types"));
+});
+
+test("runPool never exceeds its limit and keeps result order", async () => {
+	let inFlight = 0;
+	let peak = 0;
+	const out = await runPool([5, 1, 4, 2, 3, 1], 2, async (ms) => {
+		inFlight++;
+		peak = Math.max(peak, inFlight);
+		await new Promise((r) => setTimeout(r, ms * 5));
+		inFlight--;
+		return ms * 10;
+	});
+	assert.equal(peak, 2);
+	assert.deepEqual(out, [50, 10, 40, 20, 30, 10]);
+});
+
+test("TEST_CONCURRENCY=2: the runner never runs more than 2 test files at once", async () => {
+	await withTmp(async (dir) => {
+		const log = join(dir, "log");
+		writeFileSync(log, "");
+		// Each file appends start/end marks; overlap is reconstructed from the log.
+		const body = `import { appendFileSync } from "node:fs";
+import { test } from "node:test";
+test("t", async () => {
+  appendFileSync(${JSON.stringify(log)}, "+\\n");
+  await new Promise((r) => setTimeout(r, 300));
+  appendFileSync(${JSON.stringify(log)}, "-\\n");
+});
+`;
+		for (let i = 0; i < 6; i++) writeFileSync(join(dir, `f${i}.test.mjs`), body);
+		const { stdout } = await execFileAsync(process.execPath, [runner, "*.test.mjs"], {
+			cwd: dir,
+			env: { ...process.env, TEST_CONCURRENCY: "2" },
+		});
+		assert.match(stdout, /concurrency 2/);
+		let now = 0;
+		let peak = 0;
+		for (const mark of readFileSync(log, "utf8").trim().split("\n")) {
+			now += mark === "+" ? 1 : -1;
+			peak = Math.max(peak, now);
+		}
+		assert.equal(peak, 2);
+	});
+});
+
+test("a hung file is killed after TEST_FILE_TIMEOUT_MS and named", async () => {
+	await withTmp(async (dir) => {
+		writeFileSync(
+			join(dir, "hang.test.mjs"),
+			`import { test } from "node:test";\ntest("hang", () => new Promise(() => { setInterval(() => {}, 1000); }));\n`,
+		);
+		writeFileSync(join(dir, "ok.test.mjs"), `import { test } from "node:test";\ntest("ok", () => {});\n`);
+		const err = await execFileAsync(process.execPath, [runner], {
+			cwd: dir,
+			env: { ...process.env, TEST_FILE_TIMEOUT_MS: "1500" },
+		}).then(
+			() => assert.fail("runner should fail"),
+			(e) => e,
+		);
+		assert.equal(err.code, 1);
+		assert.match(err.stdout, /✖ hang\.test\.mjs TIMED OUT after 1500 ms/);
+		assert.match(err.stdout, /✔ ok\.test\.mjs/);
+		assert.match(err.stdout, /Slowest files:/);
+	});
+});
+
+test("buildOutput reads main, then exports['.']", () => {
+	assert.equal(buildOutput({ main: "./dist/index.js" }), "./dist/index.js");
+	assert.equal(buildOutput({ exports: { ".": { types: "x", default: "./dist/a.js" } } }), "./dist/a.js");
+	assert.equal(buildOutput({ exports: "./dist/b.js" }), "./dist/b.js");
+	assert.equal(buildOutput({}), undefined);
+});
+
+const ws = (name, deps, hasBuild = true) => ({ name, dir: "/x", deps, hasBuild, output: "./dist/i.js" });
+
+test("buildClosure: transitive intra-repo deps in build order, buildless ones dropped", () => {
+	const all = [ws("t", ["u", "ext"]), ws("u", ["w", "a"]), ws("w", []), ws("a", []), ws("other", []), ws("nb", [], false)];
+	const names = buildClosure("t", all).map((w) => w.name);
+	assert.deepEqual(new Set(names), new Set(["t", "u", "w", "a"]));
+	assert.ok(names.indexOf("w") < names.indexOf("u"));
+	assert.ok(names.indexOf("u") < names.indexOf("t"));
+	assert.deepEqual(
+		requiredBuilds(all[0], all, false).map((w) => w.name).includes("t"),
+		false,
+	);
+});
+
+test("the real workspace graph: urban-testkit's tests need urban and its deps built", () => {
+	const all = readWorkspaces(repoRoot);
+	const self = all.find((w) => w.name === "@nanobpm/urban-testkit");
+	assert.ok(self);
+	const names = requiredBuilds(self, all, false).map((w) => w.name);
+	for (const dep of ["@nanobpm/urban", "@nanobpm/workflow", "@nanobpm/agentic"]) {
+		assert.ok(names.includes(dep), `${dep} in ${names.join(", ")}`);
+	}
+});
+
+test("testsNeedOwnBuild detects ../dist imports and self-name imports only", async () => {
+	await withTmp((dir) => {
+		writeFileSync(join(dir, "a.test.ts"), `import { x } from "./a.ts";\n`);
+		writeFileSync(join(dir, "b.test.ts"), `import { x } from "../dist/index.js";\n`);
+		writeFileSync(join(dir, "c.test.ts"), `import { x } from "@scope/pkg/sub";\n`);
+		writeFileSync(join(dir, "d.test.ts"), `import { x } from "@scope/pkg-other";\n`);
+		assert.equal(testsNeedOwnBuild(dir, "@scope/pkg", ["a.test.ts", "d.test.ts"]), false);
+		assert.equal(testsNeedOwnBuild(dir, "@scope/pkg", ["b.test.ts"]), true);
+		assert.equal(testsNeedOwnBuild(dir, "@scope/pkg", ["c.test.ts"]), true);
+	});
+});
+
+test("isBuildFresh: missing output is stale; output older than a source is stale", async () => {
+	await withTmp((dir) => {
+		const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+		mkdirSync(join(dir, "src"));
+		writeFileSync(join(dir, "package.json"), "{}");
+		writeFileSync(join(dir, "src", "index.ts"), "");
+		writeFileSync(join(dir, "src", "index.test.ts"), "");
+		assert.equal(isBuildFresh(w), false);
+		mkdirSync(join(dir, "dist"));
+		writeFileSync(join(dir, "dist", "index.js"), "");
+		const old = new Date(Date.now() - 60_000);
+		for (const f of ["package.json", "src/index.ts", "src/index.test.ts"]) utimesSync(join(dir, f), old, old);
+		assert.equal(isBuildFresh(w), true);
+		// Editing a test file does not force a rebuild; editing a source does.
+		utimesSync(join(dir, "src", "index.test.ts"), new Date(), new Date(Date.now() + 5_000));
+		assert.equal(isBuildFresh(w), true);
+		utimesSync(join(dir, "src", "index.ts"), new Date(), new Date(Date.now() + 5_000));
+		assert.equal(isBuildFresh(w), false);
+	});
+});
+
+test("every workspace test script goes through the shared runner", () => {
+	const offenders = readWorkspaces(repoRoot)
+		.map((w) => [w.name, JSON.parse(readFileSync(join(w.dir, "package.json"), "utf8")).scripts?.test])
+		.filter(([, script]) => typeof script === "string" && !script.includes("scripts/run-tests.mjs"));
+	assert.deepEqual(offenders, []);
+});

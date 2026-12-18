@@ -27,7 +27,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "gen": "node --experimental-strip-types src/generate.ts",
-    "test": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/**/*.test.ts\""
+    "test": "node ../../scripts/run-tests.mjs \"src/**/*.test.ts\""
   },
   "devDependencies": {
     "@camunda/zeebe-element-templates-json-schema": "0.44.0",

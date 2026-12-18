@@ -142,7 +142,7 @@ export interface HostContext {
   realPath?(path: string): Promise<string>;
   /**
    * Open (creating if needed) a SQLite database at a filesystem path. Built-in adapters install
-   * the `sqlite-guard.ts` policy (ATTACH/DETACH/load_extension denied) on every handle.
+   * the `sqlite-guard.ts` policy (ATTACH/DETACH/load_extension and out-of-directory VACUUM INTO denied) on every handle.
    */
   openSqlite(path: string): SqliteDb;
   /**

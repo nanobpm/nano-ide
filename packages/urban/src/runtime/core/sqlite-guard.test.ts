@@ -7,6 +7,7 @@ import * as nodeSqlite from "node:sqlite";
 import {
   guardSqlite,
   isDeniedSql,
+  makeSqliteAuthorizer,
   SQLITE_ATTACH,
   SQLITE_DENY,
   SQLITE_DETACH,
@@ -65,6 +66,12 @@ test("isDeniedSql flags ATTACH/DETACH/load_extension but ignores literals and co
     "SELECT 'load_extension'",
     `SELECT "load_extension(" FROM t`,
     "VACUUM",
+    "VACUUM main",
+    "SELECT * FROM attach_x",
+    "CREATE TABLE attach_x (detach_y TEXT, load_extension_z INT)",
+    "ALTER TABLE attach_x RENAME TO detach_x",
+    "ALTER TABLE t ADD COLUMN attach_col TEXT",
+    "SELECT 'x; ATTACH y' AS s",
   ]) {
     assert.equal(isDeniedSql(sql), false, sql);
   }
@@ -93,7 +100,7 @@ function opened(forceLexical: boolean): SqliteDb {
     },
     close: () => native.close(),
   };
-  return guardSqlite(native, inner, forceLexical);
+  return guardSqlite(native, inner, { forceLexical });
 }
 
 for (const forceLexical of [false, true]) {
@@ -156,3 +163,72 @@ test("openSqliteSource refuses a path that escapes the project root through a sy
     await rm(base, { recursive: true, force: true });
   }
 });
+
+test("isDeniedSql allows VACUUM INTO only into the confined directory", () => {
+  const conf = { dir: "/srv/app/data", cwd: "/srv/app" };
+  for (const sql of ["VACUUM INTO '/srv/app/data/copy.db'", "VACUUM main INTO 'data/copy.db'", "vacuum into './data/sub/../c.db'"]) {
+    assert.equal(isDeniedSql(sql, conf), false, sql);
+  }
+  for (const sql of [
+    "VACUUM INTO '/etc/copy.db'",
+    "VACUUM INTO 'copy.db'",
+    "VACUUM INTO 'data/../../x.db'",
+    "VACUUM INTO '/srv/app/data'",
+    "VACUUM INTO '/srv/app/data2/x.db'",
+    "VACUUM INTO 'file:data/x.db'",
+    "VACUUM INTO ?",
+    "VACUUM INTO '/srv/app/data/' || 'x.db'",
+  ]) {
+    assert.equal(isDeniedSql(sql, conf), true, sql);
+  }
+  assert.equal(isDeniedSql("VACUUM INTO '/srv/app/data/copy.db'"), true, "no confinement → denied");
+});
+
+test("native authorizer allows the internal temp ATTACH of plain VACUUM, denies file ATTACH outside", () => {
+  const auth = makeSqliteAuthorizer({ dir: "/srv/app/data", cwd: "/srv/app" });
+  assert.equal(auth(SQLITE_ATTACH, "", null), SQLITE_OK);
+  assert.equal(auth(SQLITE_ATTACH, "/srv/app/data/c.db", null), SQLITE_OK);
+  assert.equal(auth(SQLITE_ATTACH, "/etc/c.db", null), SQLITE_DENY);
+  assert.equal(auth(SQLITE_ATTACH, null, null), SQLITE_DENY);
+  assert.equal(auth(SQLITE_DETACH, "x", null), SQLITE_DENY);
+  assert.equal(auth(SQLITE_FUNCTION, null, "LOAD_EXTENSION"), SQLITE_DENY);
+  assert.equal(makeSqliteAuthorizer()(SQLITE_ATTACH, "/srv/app/data/c.db", null), SQLITE_DENY);
+});
+
+for (const forceLexical of [false, true]) {
+  test(`guard (${forceLexical ? "lexical only" : "native + lexical"}) allows ordinary table ops and VACUUM, confines VACUUM INTO`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "urban-vac-"));
+    const outside = await mkdtemp(join(tmpdir(), "urban-vac-out-"));
+    try {
+      const native = new nodeSqlite.DatabaseSync(join(dir, "a.db"));
+      const inner: SqliteDb = {
+        exec: (sql) => native.exec(sql),
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        all: () => [],
+        close: () => native.close(),
+      };
+      const db = guardSqlite(native, inner, { forceLexical, confinement: { dir, cwd: process.cwd() } });
+      db.exec("CREATE TABLE attach_x (detach_y TEXT)");
+      db.exec("INSERT INTO attach_x VALUES ('attach')");
+      db.exec("ALTER TABLE attach_x RENAME TO detach_x");
+      db.exec("ALTER TABLE detach_x ADD COLUMN load_extension_z INT");
+      db.exec("VACUUM");
+      db.exec(`VACUUM INTO '${join(dir, "copy.db")}'`);
+      for (const sql of [
+        `VACUUM INTO '${join(outside, "copy.db")}'`,
+        `ATTACH DATABASE '${join(dir, "b.db")}' AS b`,
+        "ATTACH '' AS t",
+        "DETACH DATABASE main",
+        "SELECT load_extension('nope')",
+        `SELECT "load_extension"('nope')`,
+        "SELECT [load_extension] ('nope')",
+      ]) {
+        assert.throws(() => db.exec(sql), /not authorized/i, sql);
+      }
+      db.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+}

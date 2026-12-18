@@ -17,7 +17,7 @@ import type {
   SqliteDb,
 } from "../core/host.ts";
 import { resolveModulePath } from "../core/module-path.ts";
-import { guardSqlite } from "../core/sqlite-guard.ts";
+import { confinementFor, guardSqlite } from "../core/sqlite-guard.ts";
 import { canonicalPath } from "./canonical-path.ts";
 import { LOOPBACK_HOST } from "../core/manifest.ts";
 import { formatLogRecord, levelEnabled, parseLogLevel } from "../core/logger.ts";
@@ -160,8 +160,9 @@ export function createDenoHost(opts: DenoHostOptions = {}): HostContext {
     },
     realPath: (p) => canonicalPath(abs(p)),
     openSqlite(path) {
-      const db = new DatabaseSync(abs(path));
-      return guardSqlite(db, wrapSqlite(db));
+      const file = abs(path);
+      const db = new DatabaseSync(file);
+      return guardSqlite(db, wrapSqlite(db), { confinement: confinementFor(file, Deno.cwd()) });
     },
     importModule: (p) => {
       const resolved = resolveModulePath(abs(p), existsSync);

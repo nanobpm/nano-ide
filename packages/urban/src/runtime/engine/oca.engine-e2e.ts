@@ -3,7 +3,8 @@
 // The stub-engine tests in oca.test.ts pin the wire contract, but only a real engine proves
 // that native Falcon works after the SDK migration: deploy, start an instance, a worker
 // activates and completes the job over the Falcon WebSocket, the instance completes, and the
-// worker and client shut down cleanly (the test process must exit with no dangling handle).
+// worker unsubscribes and the client closes without hanging (each test awaits both under the
+// test timeout).
 //
 // The engine accepts unauthenticated loopback calls, so to prove auth forwarding the client
 // talks to the engine through an auth-gating reverse proxy that rejects any request — REST

@@ -100,7 +100,7 @@
 		"test:conformance": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/context/conformance/**/*.conformance.ts\"",
 		"check:pii": "node --experimental-strip-types scripts/check-pii.ts",
 		"test:deno": "deno test -A --no-check src/",
-		"test:engine-e2e": "node --test --test-timeout=120000 --test-concurrency=1 --experimental-strip-types \"src/**/*.engine-e2e.ts\"",
+		"test:engine-e2e": "node --test --test-timeout=120000 --test-force-exit --test-concurrency=1 --experimental-strip-types \"src/**/*.engine-e2e.ts\"",
 		"test:browser": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/**/*.browser-e2e.ts\""
 	},
 	"dependencies": {

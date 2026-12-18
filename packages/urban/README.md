@@ -545,6 +545,10 @@ export default defineOperation(async ({ viewerTimeZone }) => {
 
 If you pass the zone to SQL, bind it as a `?` parameter — never interpolate it.
 
+The generic page table read (`GET /app/data/<source>/<table>`) runs no app code: it returns raw
+rows (instants, not day buckets), so there is nothing zone-dependent to bucket there. A per-day
+derivation belongs in an operation as above, which is where the validated zone is delivered.
+
 ### Effect — typed errors & scoped resources (`@nanobpm/urban/effect`)
 
 A tiny, **zero-dependency**, Effect-like core for the imperative seams (workers,

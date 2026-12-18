@@ -384,13 +384,12 @@ export class WasmEngineClient implements EngineClient {
    *  and may have enqueued fresh engine work, so it loops for another activation pass instead of
    *  returning early on `!activatedAny` and leaving that work undrained until a later `settle`. */
   #completions = 0;
-  /** In-flight public MUTATING operations (see {@link #op}), each mapped to the tracked promise of the
-   *  worker handler that issued it (undefined for an external caller). A public op can be suspended
+  /** In-flight public MUTATING operations (see {@link #op}). A public op can be suspended
    *  across {@link close} — e.g. `createInstance({ awaitCompletion: true })` awaits `drain()` and only
    *  then reads the instance's variables — so close() awaits these alongside {@link #inflight} before
-   *  `free()`, instead of letting the continuation touch a released engine (issue #449). An op issued
-   *  by a handler that is itself parked in close() is excluded, mirroring {@link #closeAwaiters}. */
-  readonly #ops = new Map<Promise<void>, Promise<void> | undefined>();
+   *  `free()`, instead of letting the continuation touch a released engine (issue #449). Every op is
+   *  awaited, including one issued by a handler parked in close(): the op itself never awaits close(). */
+  readonly #ops = new Set<Promise<void>>();
   /** Shutdown lifecycle for {@link close}. `#closing` flips true the instant close() begins and
    *  gates {@link drain} so a concurrently-suspended drain cannot activate jobs on an engine that is
    *  being (or has been) freed. `#shutdown` is aborted at the same point and surfaced via
@@ -447,13 +446,12 @@ export class WasmEngineClient implements EngineClient {
         ),
       );
     }
-    const owner = this.#handlerContext.getStore()?.own;
     const result = run();
     const settled = result.then(
       () => undefined,
       () => undefined,
     );
-    this.#ops.set(settled, owner);
+    this.#ops.add(settled);
     void settled.then(() => {
       this.#ops.delete(settled);
     });
@@ -1548,15 +1546,15 @@ export class WasmEngineClient implements EngineClient {
     return "settled";
   }
 
-  /** Everything {@link #settleInflight} must await before `free()`: every in-flight handler and every
-   *  in-flight public op (issue #449), minus close-awaiters and ops those close-awaiters issued (they
-   *  can only settle after close() returns, so awaiting them would deadlock). */
+  /** Everything {@link #settleInflight} must await before `free()`: every in-flight handler minus
+   *  close-awaiters (their own promise can only settle after close() returns), plus EVERY in-flight
+   *  public op (issue #449). An op is never excluded, even one a close-awaiter issued: an op accepted
+   *  before shutdown does not await close(), so it settles on its own — but its continuation may
+   *  still touch the engine (e.g. `createInstance({ awaitCompletion })` reading the instance's
+   *  variables), so `free()` must wait for it. */
   #unsettledPeers(): Promise<void>[] {
     const handlers = [...this.#inflight].filter((p) => !this.#closeAwaiters.has(p));
-    const ops = [...this.#ops]
-      .filter(([, owner]) => owner === undefined || !this.#closeAwaiters.has(owner))
-      .map(([op]) => op);
-    return [...handlers, ...ops];
+    return [...handlers, ...this.#ops];
   }
 
   /** Surface (once) the first engine-completion error any tracked handler captured, clearing it so

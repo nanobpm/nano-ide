@@ -5,7 +5,7 @@ import type { AppApi, RuntimeContext } from "../context.ts";
 import type { AsyncStore, EngineClient, EngineJob, HostContext, JobHandler, WorkerSubscription } from "../host.ts";
 import type { AppManifest } from "../manifest.ts";
 import { DataLayer, type ProvisionedSource } from "./datasource.ts";
-import { mountWorkers, sdkDecisionEvaluator, type AppJobHandler } from "./workers.ts";
+import { mountWorkers, sdkDecisionEvaluator, WorkerSettlementError, type AppJobHandler } from "./workers.ts";
 import { fakeScheduler } from "./scheduler.test-utils.ts";
 import { makeGateway } from "./gateway.ts";
 import { LineageStore } from "./lineage-store.ts";
@@ -668,4 +668,105 @@ test("stop() called from inside a handler does not dead-await that handler (issu
   handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0));
   const out = await engine.deliver("self", { jobKey: "j1", jobType: "self", processInstanceKey: "pi", variables: {} });
   assert.deepEqual(out, { stopped: true });
+});
+
+/** A Node AsyncLocalStorage-backed {@link AsyncStore}, the store a real Node host provides. */
+async function alsStoreFactory(): Promise<<T>() => AsyncStore<T>> {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  return <T>(): AsyncStore<T> => {
+    const als = new AsyncLocalStorage<T>();
+    return {
+      run<R>(value: T, fn: () => R): R {
+        return als.run(value, fn);
+      },
+      current: () => als.getStore(),
+    };
+  };
+}
+
+test("two handlers that each call stop() do not deadlock awaiting each other (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const selfStopping: AppJobHandler = async () => {
+    await gate; // both handlers are in flight before either stops
+    await handle.stop();
+    return { stopped: true };
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "self", handler: "workers/self.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: selfStopping });
+  ctx.host.createAsyncStore = await alsStoreFactory();
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 5_000 });
+  const a = engine.deliver("self", { jobKey: "a", jobType: "self", processInstanceKey: "pi", variables: {} });
+  const b = engine.deliver("self", { jobKey: "b", jobType: "self", processInstanceKey: "pi", variables: {} });
+  release();
+  assert.deepEqual(await Promise.all([a, b]), [{ stopped: true }, { stopped: true }]);
+});
+
+test("an external stop() already awaiting a handler that then calls stop() does not deadlock (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const lateStopper: AppJobHandler = async () => {
+    await gate;
+    await handle.stop();
+    return { stopped: true };
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "late", handler: "workers/late.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: lateStopper });
+  ctx.host.createAsyncStore = await alsStoreFactory();
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 5_000 });
+  const job = engine.deliver("late", { jobKey: "j1", jobType: "late", processInstanceKey: "pi", variables: {} });
+  const external = handle.stop();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  release();
+  await external;
+  assert.deepEqual(await job, { stopped: true });
+});
+
+test("stop() is bounded in real time for a handler that ignores cancellation (issue #449)", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const stalled: AppJobHandler = async () => {
+    await gate; // a stalled dependency that ignores the shutdown signal
+    return {};
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "stalled", handler: "workers/stalled.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: stalled });
+  const handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 20 });
+  const job = engine.deliver("stalled", { jobKey: "j1", jobType: "stalled", processInstanceKey: "pi", variables: {} });
+  await assert.rejects(handle.stop(), WorkerSettlementError);
+  release();
+  await job;
+  await handle.stop(); // a retry after the handler settled completes
+});
+
+test("without an async store, a self-stopping handler gets a bounded rejection instead of a deadlock (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  let stopError: unknown;
+  const selfStopping: AppJobHandler = async () => {
+    try {
+      await handle.stop();
+    } catch (e) {
+      stopError = e;
+    }
+    return { done: true };
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "self", handler: "workers/self.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: selfStopping });
+  ctx.host.createAsyncStore = undefined;
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 20 });
+  const out = await engine.deliver("self", { jobKey: "j1", jobType: "self", processInstanceKey: "pi", variables: {} });
+  assert.deepEqual(out, { done: true });
+  assert.ok(stopError instanceof WorkerSettlementError, `expected a WorkerSettlementError, got ${String(stopError)}`);
 });

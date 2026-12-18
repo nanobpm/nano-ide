@@ -13,7 +13,7 @@ import { deployModels } from "./modules/deploy.ts";
 import { provisionData, DataLayer } from "./modules/datasource.ts";
 import { installExecStore, type JobExecContext } from "./execContext.ts";
 import { createLogger, type Logger } from "./logger.ts";
-import { mountWorkers } from "./modules/workers.ts";
+import { mountWorkers, WorkerSettlementError } from "./modules/workers.ts";
 import { mountConnectors } from "./modules/connectors.ts";
 import { mountSurfaces } from "./modules/surfaces.ts";
 import { mountTriggers } from "./modules/triggers.ts";
@@ -87,6 +87,13 @@ export interface CreateUrbanAppOptions {
    * (no per-module wiring, no drift).
    */
   scheduler?: SchedulerDeps;
+  /**
+   * Real-time bound (ms) on how long `stop()` awaits in-flight worker handlers (issue #449). On
+   * expiry `stop()` rejects with a `WorkerSettlementError` and leaves the data layer and the engine
+   * open (the handlers are still alive), so the caller can retry. Defaults to
+   * `DEFAULT_WORKER_SETTLE_TIMEOUT_MS`.
+   */
+  workerSettleTimeoutMs?: number;
   /**
    * Pluggable Urban {@link UrbanExtension}s — the agentic families and connector
    * packs that extend the app lifecycle through the typed extension-event taxonomy
@@ -205,24 +212,46 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
       } catch (e) {
         host.log("warn", "error stopping http server", { error: String(e) });
       }
+      server = undefined;
     }
+    // A settlement failure (issue #449) means handlers are STILL in flight and may still use
+    // `app.data`/`app.engine`: releasing either underneath them would recreate the use-after-close
+    // this ordering exists to prevent. Fail closed — keep the data layer, the engine, and the modules
+    // whose stop failed (so a retried stop() re-attempts exactly those), and propagate the failure
+    // instead of reporting a completed stop.
+    let settlementFailure: unknown;
+    const stillMounted: Mounted[] = [];
     for (const m of mounted) {
       try {
         await m.stop();
       } catch (e) {
-        host.log("warn", "error stopping module", { error: String(e) });
+        if (e instanceof WorkerSettlementError) {
+          settlementFailure ??= e;
+          stillMounted.push(m);
+        } else {
+          host.log("warn", "error stopping module", { error: String(e) });
+        }
       }
+    }
+    if (settlementFailure !== undefined) {
+      mounted.length = 0;
+      mounted.push(...stillMounted);
+      throw settlementFailure;
     }
     // Close the engine BEFORE the data layer (issue #449). Engine teardown settles any handler
     // still in flight (the test kit awaits real-time handlers before freeing its engine), and such a
     // handler may still use `app.data` — closing the data layer first would turn an otherwise-valid
     // in-flight handler into a job failure against a closed database. The workers module's `stop()`
     // above already awaited the handlers it dispatched; this ordering covers whatever the engine
-    // still settles itself. Nothing in engine teardown needs the data layer closed first.
+    // still settles itself. An engine close() failure (e.g. the test kit's bounded settlement timing
+    // out with handlers alive, the engine deliberately NOT freed) is a settlement failure too: keep
+    // the data layer open and propagate it, so the caller can retry.
+    mounted.length = 0;
     try {
       await engine.close();
     } catch (e) {
       host.log("warn", "error closing engine", { error: String(e) });
+      throw e;
     }
     if (data) data.closeAll();
     mounted.length = 0;
@@ -298,7 +327,7 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
         };
 
         if (flags.workers) {
-          const w = await mountWorkers(ctx, api, scheduler);
+          const w = await mountWorkers(ctx, api, scheduler, { settleTimeoutMs: opts.workerSettleTimeoutMs });
           mounted.push(w);
           describe.workers = w.describe?.();
           // Connector-pack workers share the `workers` flag: same lifecycle, same
@@ -414,8 +443,13 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
         events.lifecycle.emit({ app: manifest.id, phase: "started" });
       } catch (err) {
         // A failed start must not leave the app half-mounted (leaked workers,
-        // a bound port) or wedged in the "already started" state.
-        await teardown();
+        // a bound port) or wedged in the "already started" state. A teardown settlement failure
+        // must not mask the start failure that caused it, so it is logged and the original rethrown.
+        try {
+          await teardown();
+        } catch (e) {
+          host.log("warn", "teardown after failed start did not complete", { error: String(e) });
+        }
         throw err;
       }
     },

@@ -235,12 +235,40 @@ export interface WorkersHandle extends Mounted {
   readonly jobTypes: string[];
 }
 
+/** Default real-time bound on how long the workers module's `stop()` awaits in-flight handlers
+ *  (issue #449). A handler stalled on a promise that ignores cancellation must not wedge app teardown
+ *  forever. */
+export const DEFAULT_WORKER_SETTLE_TIMEOUT_MS = 30_000;
+
+/**
+ * Raised by the workers module's `stop()` when in-flight handlers did not settle within the real-time
+ * deadline (issue #449). Those handlers are still alive and may still use `app.data`/`app.engine`, so
+ * the runtime must NOT close the data layer or the engine underneath them: it propagates this failure
+ * from `app.stop()` and keeps its teardown state so the caller can retry.
+ */
+export class WorkerSettlementError extends Error {
+  constructor(timeoutMs: number, pending: number) {
+    super(
+      `workers stop() timed out after ${timeoutMs}ms with ${pending} handler(s) still in flight ` +
+        "(a worker handler stalled on work that ignores cancellation?); resources were NOT released",
+    );
+    this.name = "WorkerSettlementError";
+  }
+}
+
+export interface MountWorkersOptions {
+  /** Real-time bound for `stop()`'s handler settlement. Defaults to {@link DEFAULT_WORKER_SETTLE_TIMEOUT_MS}. */
+  settleTimeoutMs?: number;
+}
+
 /** Load handler modules and register a push worker per declared worker. */
 export async function mountWorkers(
   ctx: RuntimeContext,
   app: AppApi,
   sched: SchedulerDeps = defaultScheduler(),
+  opts: MountWorkersOptions = {},
 ): Promise<WorkersHandle> {
+  const settleTimeoutMs = opts.settleTimeoutMs ?? DEFAULT_WORKER_SETTLE_TIMEOUT_MS;
   const decls = ctx.manifest.workers ?? [];
   const subs: WorkerSubscription[] = [];
   const jobTypes: string[] = [];
@@ -267,8 +295,18 @@ export async function mountWorkers(
   // every active handler to settlement so the app's teardown can only close the data layer and the
   // engine underneath a handler AFTER it finished — never while it is mid-flight. A handler that
   // itself triggers the app's teardown (and so awaits this `stop()`) is excluded via the host's async
-  // store, otherwise `stop()` would dead-await the handler that is awaiting it.
+  // store, otherwise `stop()` would dead-await the handler that is awaiting it. EVERY handler awaiting
+  // `stop()` is recorded in `stopAwaiters` (not only the current caller), and a settle pass already
+  // mid-await is woken to re-filter whenever one joins — so two handlers that each stop, or an
+  // external stop whose wait includes a handler that later stops, never await each other.
+  //
+  // Hosts without `createAsyncStore` cannot tell a handler-initiated stop from an external one. Their
+  // policy is the same real-time deadline every stop() has: the wait is bounded, and on expiry stop()
+  // rejects with {@link WorkerSettlementError} (fail closed — the runtime keeps the data layer and the
+  // engine open) instead of hanging.
   const active = new Set<Promise<unknown>>();
+  const stopAwaiters = new Set<Promise<unknown>>();
+  const wakes = new Set<() => void>();
   const ownStore = ctx.host.createAsyncStore?.<{ own?: Promise<unknown> }>();
   const track = <R>(run: () => R | Promise<R>): Promise<R> => {
     const slot: { own?: Promise<unknown> } = {};
@@ -279,6 +317,7 @@ export async function mountWorkers(
     active.add(p);
     const forget = () => {
       active.delete(p);
+      stopAwaiters.delete(p);
     };
     p.then(forget, forget);
     return p;
@@ -403,10 +442,37 @@ export async function mountWorkers(
       // handler (a handler-initiated app stop) so this never dead-awaits itself.
       stopping.abort(new Error("workers stopping"));
       const own = ownStore?.current()?.own;
-      for (;;) {
-        const pending = [...active].filter((p) => p !== own);
-        if (pending.length === 0) break;
-        await Promise.allSettled(pending);
+      if (own !== undefined && active.has(own) && !stopAwaiters.has(own)) {
+        stopAwaiters.add(own);
+        for (const wake of [...wakes]) wake();
+      }
+      const unsettled = () => [...active].filter((p) => !stopAwaiters.has(p));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let expired = false;
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          expired = true;
+          resolve();
+        }, settleTimeoutMs);
+      });
+      try {
+        for (;;) {
+          const pending = unsettled();
+          if (pending.length === 0) return;
+          if (expired) throw new WorkerSettlementError(settleTimeoutMs, pending.length);
+          let wake!: () => void;
+          const woken = new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wakes.add(wake);
+          try {
+            await Promise.race([Promise.allSettled(pending), woken, deadline]);
+          } finally {
+            wakes.delete(wake);
+          }
+        }
+      } finally {
+        clearTimeout(timer);
       }
     },
     describe: () => ({ jobTypes }),

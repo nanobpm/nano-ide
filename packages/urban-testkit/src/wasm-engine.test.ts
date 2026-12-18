@@ -1951,3 +1951,40 @@ test("wasm: close() is bounded in real time for a handler that never settles, an
     await engine.close();
   }
 });
+
+test("wasm: a self-closing handler's own suspended createInstance({ awaitCompletion }) settles before free() (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  const realSetTimeout = globalThis.setTimeout;
+  let nested: Promise<unknown> | undefined;
+  let nestedOutcome: unknown;
+  try {
+    await engine.deployResources([oneTaskProcess("nested-target")]);
+    await engine.registerWorker("nested-target", async () => {
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 20));
+      return {};
+    });
+    await engine.registerWorker("nested-closer", async () => {
+      // Start an op accepted BEFORE shutdown, let it suspend in its drain, then close() before
+      // awaiting it: close() must still wait for that op instead of freeing under its continuation.
+      nested = engine
+        .createInstance({ processDefinitionId: "nested-target", awaitCompletion: true })
+        .then(
+          (out) => (nestedOutcome = out),
+          (err: unknown) => (nestedOutcome = err),
+        );
+      await engine.close();
+      await nested;
+      return {};
+    });
+    await engine.deployResources([oneTaskProcess("nested-closer")]);
+    await engine.createInstance({ processDefinitionId: "nested-closer" });
+    await engine.close();
+    await nested;
+    assert.ok(
+      !(nestedOutcome instanceof Error) || !/used after close/.test(nestedOutcome.message),
+      `the nested op must not touch a freed engine (got ${String(nestedOutcome)})`,
+    );
+  } finally {
+    await engine.close();
+  }
+});

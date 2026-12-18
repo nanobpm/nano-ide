@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { createNodeHost } from "../adapters/node.ts";
 import { createUrbanApp, resolvePort } from "./runtime.ts";
 import type { SchedulerDeps } from "./modules/scheduler.ts";
+import { WorkerSettlementError } from "./modules/workers.ts";
 import { runFromEnv } from "../run.ts";
 import { isRecord } from "./guards.ts";
 import type {
@@ -859,6 +860,71 @@ test("stop() lets a real-time in-flight handler finish its app.data write before
     assert.deepEqual(await job, { claimed: true }, "the handler's data write must not hit a closed database");
   } finally {
     Reflect.deleteProperty(globalThis, "__issue449Gate");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stop() fails closed when a worker handler outlives the settle deadline: data layer stays open, failure propagates, retry completes (issue #449)", async () => {
+  const dir = await makeFixture();
+  await writeFile(
+    join(dir, "workers", "handlers.ts"),
+    `export const handlers = {
+      "wf.claim": async (job, app) => {
+        await globalThis.__issue449Stall;
+        app.data.repo("task").insert({ title: job.variables.title, status: "claimed" });
+        return { claimed: true };
+      },
+    };`,
+  );
+  let release!: () => void;
+  Reflect.set(
+    globalThis,
+    "__issue449Stall",
+    new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+  );
+  const host = createNodeHost({ cwd: dir, log: () => {} });
+  let engineClosed = false;
+  const engine = new (class extends FakeEngine {
+    override async close() {
+      engineClosed = true;
+    }
+  })();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0, workerSettleTimeoutMs: 20 });
+  try {
+    await app.start();
+    const job = engine.deliver("wf.claim", { jobKey: "j1", jobType: "wf.claim", variables: { title: "stalled" } });
+    await assert.rejects(app.stop(), WorkerSettlementError);
+    assert.equal(engineClosed, false, "the engine must not be closed under a live handler");
+    release();
+    assert.deepEqual(await job, { claimed: true }, "the late handler's data write must hit an open database");
+    await app.stop();
+    assert.equal(engineClosed, true, "a retried stop() completes the teardown");
+  } finally {
+    Reflect.deleteProperty(globalThis, "__issue449Stall");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stop() keeps the data layer open and propagates when engine settlement fails (issue #449)", async () => {
+  const dir = await makeFixture();
+  const host = createNodeHost({ cwd: dir, log: () => {} });
+  let failClose = true;
+  const engine = new (class extends FakeEngine {
+    override async close() {
+      if (failClose) throw new Error("close() timed out; the engine was NOT freed");
+    }
+  })();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0 });
+  try {
+    await app.start();
+    await assert.rejects(app.stop(), /NOT freed/);
+    assert.equal(app.data!.repo("task").all().length, 0, "the data layer must remain open after a failed settlement");
+    failClose = false;
+    await app.stop();
+    assert.equal(app.data, undefined, "a retried stop() completes the teardown");
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

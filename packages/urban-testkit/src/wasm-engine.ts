@@ -70,6 +70,7 @@ import {
   type VariableFilter,
   type VariableSummary,
   type WorkerSubscription,
+  WorkerSettlementError,
 } from "@nanobpm/urban/runtime";
 import * as urbanRuntime from "@nanobpm/urban/runtime";
 import { applyOutcome, MockWorkerBuilder } from "./worker-mock.ts";
@@ -1219,7 +1220,12 @@ export class WasmEngineClient implements EngineClient {
         fail = reject;
       });
       this.#doClose(options?.settleTimeoutMs ?? DEFAULT_CLOSE_SETTLE_TIMEOUT_MS).then(settle, (err: unknown) => {
-        if (!this.#freed) this.#closeRun = undefined;
+        if (!this.#freed) {
+          this.#closeRun = undefined;
+          // A pre-free failure retires this run's exclusions: a handler that caught the failure and
+          // kept working is live again, so a retried close() must await it unless it re-enters close().
+          this.#closeAwaiters.clear();
+        }
         fail(err);
       });
     }
@@ -1505,10 +1511,11 @@ export class WasmEngineClient implements EngineClient {
       const outcome = await Promise.race([settling, expired]);
       if (outcome === "expired") {
         abandoned = true;
-        throw new Error(
-          `close() timed out after ${timeoutMs}ms waiting for in-flight handlers/operations to settle ` +
+        throw new WorkerSettlementError(timeoutMs, this.#unsettledPeers().length, {
+          message:
+            `close() timed out after ${timeoutMs}ms waiting for in-flight handlers/operations to settle ` +
             "(a worker handler stalled on real-time work?); the engine was NOT freed",
-        );
+        });
       }
     } finally {
       clearTimeout(timer);
@@ -1538,10 +1545,11 @@ export class WasmEngineClient implements EngineClient {
       this.#closeAwaiterWake = undefined;
     }
     if (this.#unsettledPeers().length > 0) {
-      throw new Error(
-        `close() did not settle in-flight handlers after ${MAX_DRAIN_ITERATIONS} iterations ` +
+      throw new WorkerSettlementError(0, this.#unsettledPeers().length, {
+        message:
+          `close() did not settle in-flight handlers after ${MAX_DRAIN_ITERATIONS} iterations ` +
           "(a worker handler perpetually re-creating in-flight work?)",
-      );
+      });
     }
     return "settled";
   }

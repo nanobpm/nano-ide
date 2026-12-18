@@ -770,3 +770,58 @@ test("without an async store, a self-stopping handler gets a bounded rejection i
   assert.deepEqual(out, { done: true });
   assert.ok(stopError instanceof WorkerSettlementError, `expected a WorkerSettlementError, got ${String(stopError)}`);
 });
+
+test("a self-stopper that catches a settlement timeout and keeps working is awaited by an external retry (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  let releasePeer!: () => void;
+  const peerGate = new Promise<void>((resolve) => {
+    releasePeer = resolve;
+  });
+  let releaseTail!: () => void;
+  const tailGate = new Promise<void>((resolve) => {
+    releaseTail = resolve;
+  });
+  let selfDone = false;
+  let caught: unknown;
+  const handlers: Record<string, AppJobHandler> = {
+    peer: async () => {
+      await peerGate; // ignores cancellation, outlives the settle deadline
+      return {};
+    },
+    self: async () => {
+      try {
+        await handle.stop();
+      } catch (e) {
+        caught = e;
+      }
+      await tailGate; // keeps working after catching the timeout
+      selfDone = true;
+      return {};
+    },
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx(
+    {
+      workers: [
+        { taskType: "peer", handler: "workers/peer.ts" },
+        { taskType: "self", handler: "workers/self.ts" },
+      ],
+    },
+    engine,
+  );
+  ctx.host.importModule = async (spec: string) => ({ default: spec.includes("peer") ? handlers.peer : handlers.self });
+  ctx.host.createAsyncStore = await alsStoreFactory();
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 20 });
+  const peer = engine.deliver("peer", { jobKey: "p", jobType: "peer", processInstanceKey: "pi", variables: {} });
+  const self = engine.deliver("self", { jobKey: "s", jobType: "self", processInstanceKey: "pi", variables: {} });
+  while (caught === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(caught instanceof WorkerSettlementError, `expected a WorkerSettlementError, got ${String(caught)}`);
+  releasePeer();
+  await peer;
+  // Pre-fix the retry skipped the still-live former self-stopper and resolved at once.
+  await assert.rejects(handle.stop(), WorkerSettlementError, "the retry must await the still-live former self-stopper");
+  releaseTail();
+  await self;
+  await handle.stop();
+  assert.ok(selfDone);
+});

@@ -246,12 +246,20 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
     // still settles itself. An engine close() failure (e.g. the test kit's bounded settlement timing
     // out with handlers alive, the engine deliberately NOT freed) is a settlement failure too: keep
     // the data layer open and propagate it, so the caller can retry.
+    //
+    // Only an INCOMPLETE settlement (`WorkerSettlementError`: handlers still alive, engine not
+    // released) fails closed. Any other close() error is terminal — e.g. the test kit freed the
+    // engine and then surfaced a late handler completion error, memoizing that rejection — so
+    // keeping state would wedge every retry on the same rejection: finish the data-layer and
+    // lifecycle cleanup, then still propagate the error.
     mounted.length = 0;
+    let terminalEngineError: { error: unknown } | undefined;
     try {
       await engine.close();
     } catch (e) {
       host.log("warn", "error closing engine", { error: String(e) });
-      throw e;
+      if (e instanceof WorkerSettlementError) throw e;
+      terminalEngineError = { error: e };
     }
     if (data) data.closeAll();
     mounted.length = 0;
@@ -267,6 +275,7 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
     // down, so a subsequent start() — or a dev-server HMR reload — leaks nothing.
     events.lifecycle.emit({ app: manifest.id, phase: "stopped" });
     bus.dispose();
+    if (terminalEngineError !== undefined) throw terminalEngineError.error;
   };
 
   const app: UrbanApp = {

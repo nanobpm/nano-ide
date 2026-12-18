@@ -913,7 +913,7 @@ test("stop() keeps the data layer open and propagates when engine settlement fai
   let failClose = true;
   const engine = new (class extends FakeEngine {
     override async close() {
-      if (failClose) throw new Error("close() timed out; the engine was NOT freed");
+      if (failClose) throw new WorkerSettlementError(20, 1, { message: "close() timed out; the engine was NOT freed" });
     }
   })();
   const app = await createUrbanApp({ host, engine, root: ".", port: 0 });
@@ -924,6 +924,24 @@ test("stop() keeps the data layer open and propagates when engine settlement fai
     failClose = false;
     await app.stop();
     assert.equal(app.data, undefined, "a retried stop() completes the teardown");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stop() finishes teardown and still propagates a terminal (post-release) engine close error (issue #449)", async () => {
+  const dir = await makeFixture();
+  const host = createNodeHost({ cwd: dir, log: () => {} });
+  const engine = new (class extends FakeEngine {
+    override async close() {
+      throw new Error("late completion error after the engine was freed");
+    }
+  })();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0 });
+  try {
+    await app.start();
+    await assert.rejects(app.stop(), /late completion error/);
+    assert.equal(app.data, undefined, "a terminal engine error must not leave the data layer open");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -1952,6 +1952,50 @@ test("wasm: close() is bounded in real time for a handler that never settles, an
   }
 });
 
+test("wasm: a self-closer that catches a close() timeout and keeps working is awaited by a retried close() (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  let releasePeer = () => {};
+  const peerGate = new Promise<void>((resolve) => {
+    releasePeer = resolve;
+  });
+  let releaseTail = () => {};
+  const tailGate = new Promise<void>((resolve) => {
+    releaseTail = resolve;
+  });
+  let caught: unknown;
+  let peerStarted = false;
+  try {
+    await engine.registerWorker("peer", async () => {
+      peerStarted = true;
+      await peerGate; // ignores cancellation, outlives the settle deadline
+      return {};
+    });
+    await engine.registerWorker("self", async () => {
+      try {
+        await engine.close({ settleTimeoutMs: 20 });
+      } catch (e) {
+        caught = e;
+      }
+      await tailGate; // keeps working after catching the timeout
+      return {};
+    });
+    await engine.deployResources([oneTaskProcess("peer"), oneTaskProcess("self")]);
+    await engine.createInstance({ processDefinitionId: "peer" });
+    while (!peerStarted) await new Promise((resolve) => setTimeout(resolve, 5));
+    await engine.createInstance({ processDefinitionId: "self" });
+    while (caught === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.match(String(caught), /timed out after 20ms/);
+    releasePeer();
+    // Pre-fix the retry skipped the still-live former self-closer and freed the engine under it.
+    await assert.rejects(engine.close({ settleTimeoutMs: 20 }), /timed out after 20ms/);
+    assert.equal(typeof engine.now, "number", "the engine must not be freed under the live handler");
+  } finally {
+    releasePeer();
+    releaseTail();
+    await engine.close();
+  }
+});
+
 test("wasm: a self-closing handler's own suspended createInstance({ awaitCompletion }) settles before free() (issue #449)", async () => {
   const engine = await createWasmEngineClient();
   const realSetTimeout = globalThis.setTimeout;

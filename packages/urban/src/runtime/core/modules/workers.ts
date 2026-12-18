@@ -247,10 +247,14 @@ export const DEFAULT_WORKER_SETTLE_TIMEOUT_MS = 30_000;
  * from `app.stop()` and keeps its teardown state so the caller can retry.
  */
 export class WorkerSettlementError extends Error {
-  constructor(timeoutMs: number, pending: number) {
+  /** `options.message` overrides the default text so every settlement seam (the workers module, an
+   *  engine client's bounded close) reports incomplete settlement through this ONE type — the runtime
+   *  keys its fail-closed teardown on it, so any other error is treated as terminal. */
+  constructor(timeoutMs: number, pending: number, options?: { message?: string }) {
     super(
-      `workers stop() timed out after ${timeoutMs}ms with ${pending} handler(s) still in flight ` +
-        "(a worker handler stalled on work that ignores cancellation?); resources were NOT released",
+      options?.message ??
+        `workers stop() timed out after ${timeoutMs}ms with ${pending} handler(s) still in flight ` +
+          "(a worker handler stalled on work that ignores cancellation?); resources were NOT released",
     );
     this.name = "WorkerSettlementError";
   }
@@ -442,8 +446,13 @@ export async function mountWorkers(
       // handler (a handler-initiated app stop) so this never dead-awaits itself.
       stopping.abort(new Error("workers stopping"));
       const own = ownStore?.current()?.own;
+      // The exclusion THIS call added (if any). On a settlement failure it is retired so a later
+      // external retry awaits this still-live handler (it caught the timeout and kept working)
+      // instead of skipping it; exclusions added by overlapping stop() calls are left untouched.
+      let addedOwn: Promise<unknown> | undefined;
       if (own !== undefined && active.has(own) && !stopAwaiters.has(own)) {
         stopAwaiters.add(own);
+        addedOwn = own;
         for (const wake of [...wakes]) wake();
       }
       const unsettled = () => [...active].filter((p) => !stopAwaiters.has(p));
@@ -459,7 +468,10 @@ export async function mountWorkers(
         for (;;) {
           const pending = unsettled();
           if (pending.length === 0) return;
-          if (expired) throw new WorkerSettlementError(settleTimeoutMs, pending.length);
+          if (expired) {
+            if (addedOwn !== undefined) stopAwaiters.delete(addedOwn);
+            throw new WorkerSettlementError(settleTimeoutMs, pending.length);
+          }
           let wake!: () => void;
           const woken = new Promise<void>((resolve) => {
             wake = resolve;

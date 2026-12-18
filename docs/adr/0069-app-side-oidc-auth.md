@@ -57,7 +57,9 @@ are never logged or echoed (`inspect()` reports only `sessionSecret: "configured
 1. **Bearer** — `Authorization: Bearer <jwt>` is verified against the issuer's JWKS (from OpenID
    discovery): signature (RS/PS/ES 256–512, EdDSA; never `none` or `HS*`), `iss`, `aud`, `exp`,
    `nbf`, 60 s skew. The JWKS is cached (10 min) and an unknown `kid` triggers one refetch,
-   rate-limited (30 s) — key rotation without an issuer round-trip per request. An **invalid**
+   rate-limited (30 s) — key rotation without an issuer round-trip per request. If a refresh
+   fails during an issuer outage, the expired set keeps verifying known keys for at most 1 h past
+   expiry (`jwksMaxStaleMs`), then fails closed; an unknown `kid` always fails closed. An **invalid**
    bearer is a 401, never a silent fallback to anonymous. This covers machine callers (CLI,
    workers, MCP via client-credentials) and requests through the console proxy, which forwards
    `Authorization`/`Cookie` unchanged.
@@ -90,6 +92,10 @@ interface Caller {
 
 A token carrying the username claim is a `user`; one without it (client credentials) is a
 `client` (`client_id` / `azp` / `sub`). `roles` are derived from `groups` via `groupRoles`.
+Claim names may be namespaced (`https://example.com/groups`, an exact key wins) or a dotted
+path into nested objects (`realm_access.groups`). The groups claim may be an array of strings, a
+single space/comma-separated string, or an array of `{ name }` objects; any other shape or an
+unmapped group just yields no roles — never a rejected login.
 Operation delegates get `input.caller`, action handlers get `input.caller`, and MCP tool calls —
 which are reconstructed into the operation's HTTP request with the MCP connection's headers
 forwarded — resolve the same caller through the same dispatcher. **An app never reads identity

@@ -362,11 +362,18 @@ export interface OidcClientOptions {
   jwksRefreshCooldownMs?: number;
   /** Max age in ms of a cached JWKS before it is refetched (default 10 min). */
   jwksMaxAgeMs?: number;
+  /** How long PAST `jwksMaxAgeMs` an expired JWKS may still be served while the issuer's JWKS
+   *  endpoint is failing (default {@link DEFAULT_JWKS_MAX_STALE_MS}). Beyond it verification fails
+   *  closed: a long outage must not keep a possibly revoked key trusted forever. */
+  jwksMaxStaleMs?: number;
   /** Allowed clock skew in seconds for `exp`/`nbf`/`iat` (default 60). */
   clockSkewSec?: number;
   /** Deadline in ms for each issuer fetch (default {@link DEFAULT_ISSUER_FETCH_TIMEOUT_MS}). */
   fetchTimeoutMs?: number;
 }
+
+/** Default bound on serving an expired JWKS during an issuer outage (1 hour past expiry). */
+export const DEFAULT_JWKS_MAX_STALE_MS = 60 * 60_000;
 
 /** The issuer-facing half of the relying party: discovery + a rotating JWKS cache + JWT checks. */
 export class OidcClient {
@@ -376,6 +383,7 @@ export class OidcClient {
   private readonly now: () => number;
   private readonly cooldownMs: number;
   private readonly maxAgeMs: number;
+  private readonly maxStaleMs: number;
   private readonly skew: number;
   private discovery: Promise<Discovery> | undefined;
   private jwks: { keys: Record<string, unknown>[]; fetchedAt: number } | undefined;
@@ -391,6 +399,7 @@ export class OidcClient {
     this.now = opts.now ?? Date.now;
     this.cooldownMs = opts.jwksRefreshCooldownMs ?? 30_000;
     this.maxAgeMs = opts.jwksMaxAgeMs ?? 10 * 60_000;
+    this.maxStaleMs = opts.jwksMaxStaleMs ?? DEFAULT_JWKS_MAX_STALE_MS;
     this.skew = opts.clockSkewSec ?? 60;
   }
 
@@ -448,22 +457,25 @@ export class OidcClient {
 
   private async keyFor(kid: string, kty: string): Promise<Record<string, unknown>> {
     const jwks = this.jwks;
-    const fresh = jwks !== undefined && this.now() - jwks.fetchedAt < this.maxAgeMs;
+    const age = jwks === undefined ? Number.POSITIVE_INFINITY : this.now() - jwks.fetchedAt;
+    const fresh = age < this.maxAgeMs;
+    // An expired cache may still be served during an issuer outage, but only up to the stale bound.
+    const servableStale = jwks !== undefined && age < this.maxAgeMs + this.maxStaleMs ? jwks.keys : undefined;
     // The cooldown runs from the last fetch ATTEMPT (success or failure), so neither a stream of junk
     // kids nor a failing issuer turns every request into an issuer round-trip.
     const mayFetch = () =>
       this.jwksInflight !== undefined || this.jwksAttemptAt === undefined || this.now() - this.jwksAttemptAt >= this.cooldownMs;
     let keys: Record<string, unknown>[];
-    if (fresh) keys = jwks.keys;
+    if (fresh && jwks) keys = jwks.keys;
     else if (mayFetch()) {
       try {
         keys = await this.fetchJwks();
       } catch (e) {
-        // A failed refresh of an expired cache keeps serving the last good set (same as the cooldown).
-        if (!jwks) throw e;
-        keys = jwks.keys;
+        // A failed refresh of an expired cache keeps serving the last good set — within the bound.
+        if (!servableStale) throw e;
+        keys = servableStale;
       }
-    } else if (jwks) keys = jwks.keys; // stale, but a refresh just failed: keep serving the last good set
+    } else if (servableStale) keys = servableStale; // a refresh just failed: keep serving, within the bound
     else throw new Error("JWKS unavailable (a recent fetch failed; retrying after the cooldown)");
     let key = OidcClient.pick(keys, kid, kty);
     // Rotation: an unknown kid triggers ONE refetch, rate-limited as above.
@@ -541,6 +553,46 @@ function jwkForImport(jwk: Record<string, unknown>): JsonWebKey {
     if (typeof v === "string") out[k] = v;
   }
   return out;
+}
+
+// ————————————————————————————————————————————————————————————————— claim shapes
+
+/**
+ * Read a configured claim by name. An exact top-level key wins (namespaced claims such as
+ * `https://example.com/groups` contain dots); otherwise a dotted name walks nested objects
+ * (`realm_access.roles`). Missing or non-object intermediates → undefined.
+ */
+export function claimAt(claims: Readonly<Record<string, unknown>>, name: string): unknown {
+  if (Object.hasOwn(claims, name)) return claims[name];
+  let cur: unknown = claims;
+  for (const seg of name.split(".")) {
+    if (!isRecord(cur) || !Object.hasOwn(cur, seg)) return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+/** The top-level key that holds the claim `name` (what a session cookie must keep to re-read it). */
+function claimRootKey(claims: Readonly<Record<string, unknown>>, name: string): string {
+  return Object.hasOwn(claims, name) ? name : name.split(".")[0];
+}
+
+/**
+ * Normalise a groups claim of any common shape to a de-duplicated list of group names:
+ * a single string (one group, or a space/comma-separated list), an array of strings, or an array
+ * of objects carrying a `name` (or `id`) string. Non-string junk is ignored, never coerced;
+ * anything else yields no groups (the caller is still authenticated, just unmapped).
+ */
+export function groupsFromClaim(v: unknown): string[] {
+  // Only a bare string claim is a list; an array element is one group even if it contains a space.
+  const items = typeof v === "string" ? v.split(/[\s,]+/) : Array.isArray(v) ? v : [];
+  const out = new Set<string>();
+  for (const item of items) {
+    const name = typeof item === "string" ? str(item) : isRecord(item) ? (str(item.name) ?? str(item.id)) : undefined;
+    if (name === undefined) continue;
+    out.add(name);
+  }
+  return [...out];
 }
 
 // ————————————————————————————————————————————————————————————————— signed cookies
@@ -748,6 +800,10 @@ export interface CreateAuthOptions {
   now?: () => number;
   log?: (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
   jwksRefreshCooldownMs?: number;
+  /** See {@link OidcClientOptions.jwksMaxAgeMs}. */
+  jwksMaxAgeMs?: number;
+  /** See {@link OidcClientOptions.jwksMaxStaleMs}. */
+  jwksMaxStaleMs?: number;
   /** Deadline in ms for each issuer fetch (default {@link DEFAULT_ISSUER_FETCH_TIMEOUT_MS}). */
   fetchTimeoutMs?: number;
 }
@@ -764,6 +820,8 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     fetchTimeoutMs: opts.fetchTimeoutMs,
     now,
     jwksRefreshCooldownMs: opts.jwksRefreshCooldownMs,
+    jwksMaxAgeMs: opts.jwksMaxAgeMs,
+    jwksMaxStaleMs: opts.jwksMaxStaleMs,
   });
   const memo = new WeakMap<HttpRequest, Promise<Resolution>>();
 
@@ -775,14 +833,14 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
 
   /** Build a caller from verified claims (bearer or ID token). */
   const callerFromClaims = (claims: Record<string, unknown>): Caller => {
-    const username = str(claims[config.claims.username]);
-    const groups = strList(claims[config.claims.groups]) ?? [];
+    const username = str(claimAt(claims, config.claims.username));
+    const groups = groupsFromClaim(claimAt(claims, config.claims.groups));
     const clientId = str(claims.client_id) ?? str(claims.azp);
     return {
       kind: username ? "user" : "client",
       username,
       clientId: clientId ?? (username ? undefined : str(claims.sub)),
-      login: str(claims[config.claims.login]),
+      login: str(claimAt(claims, config.claims.login)),
       subject: str(claims.sub),
       groups,
       roles: rolesFor(groups),
@@ -961,7 +1019,8 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     }
     // Keep the cookie small and bounded: only the claims the caller model reads.
     const kept: Record<string, unknown> = {};
-    for (const k of new Set(["sub", "iss", "name", "email", config.claims.username, config.claims.groups, config.claims.login])) {
+    const claimKeys = [config.claims.username, config.claims.groups, config.claims.login].map((n) => claimRootKey(claims, n));
+    for (const k of new Set(["sub", "iss", "name", "email", ...claimKeys])) {
       if (claims[k] !== undefined) kept[k] = claims[k];
     }
     const ttl = config.sessionTtlSeconds;

@@ -19,6 +19,8 @@ import {
   verifySignedValue,
   type OidcConfig,
   withFetchDeadline,
+  groupsFromClaim,
+  claimAt,
 } from "./auth.ts";
 import { AUTH_SHELL_JS } from "./pages.ts";
 import { makeRsaKey, signJwt, startMockIssuer, type MockIssuer, type SigningKey } from "../../oidc-mock-issuer.test-utils.ts";
@@ -777,3 +779,101 @@ test("JWT: a published key that WebCrypto cannot import is rejected, never trust
     await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss))), /could not be imported/);
   });
 });
+
+// ——— stale-JWKS bound (issue #675)
+
+test("JWKS: an outage serves the last good set only up to jwksMaxStaleMs past expiry, then fails closed", async () => {
+  const key = await makeRsaKey("k1");
+  let down = false;
+  const s = scriptedIssuer(() => (down ? new Response("down", { status: 503 }) : Response.json({ keys: [key.jwk] })));
+  const start = Date.now();
+  let now = start;
+  const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksMaxStaleMs: 5000, jwksRefreshCooldownMs: 100 });
+  const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(start / 1000) + 600 });
+  await c.verify(token);
+  down = true;
+  now = start + 3000; // expired, within the stale bound, refresh attempted and failed
+  await c.verify(token);
+  now = start + 3050; // inside the refetch cooldown: still served from the bounded stale cache
+  await c.verify(token);
+  now = start + 1000 + 5000 + 1; // past maxAge + maxStale: refresh fails AND the cache is too stale
+  await assert.rejects(c.verify(token), /JWKS fetch failed/);
+  now += 10; // inside the cooldown, too stale: unavailable, never the stale key
+  await assert.rejects(c.verify(token), /JWKS unavailable/);
+  down = false;
+  now += 200; // issuer back: recovers
+  await c.verify(token);
+});
+
+test("JWKS: during an outage an unknown kid still fails closed (stale cache is never a wildcard)", async () => {
+  const key = await makeRsaKey("k1");
+  const other = await makeRsaKey("k2");
+  let down = false;
+  const s = scriptedIssuer(() => (down ? new Response("down", { status: 503 }) : Response.json({ keys: [key.jwk] })));
+  let now = Date.now();
+  const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksRefreshCooldownMs: 100 });
+  await c.verify(await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(now / 1000) + 600 }));
+  down = true;
+  now += 2000;
+  await assert.rejects(c.verify(await signJwt(other, { iss: s.issuer, aud: CLIENT, exp: Math.floor(now / 1000) + 600 })), /no matching signing key/);
+});
+
+test("JWKS: the default stale bound is finite", async () => {
+  const { DEFAULT_JWKS_MAX_STALE_MS } = await import("./auth.ts");
+  assert.ok(Number.isFinite(DEFAULT_JWKS_MAX_STALE_MS) && DEFAULT_JWKS_MAX_STALE_MS > 0);
+});
+
+// ——— group-claim shapes (issue #675)
+
+test("groupsFromClaim: every common claim shape normalises to group names", () => {
+  const cases: [string, unknown, string[]][] = [
+    ["array of strings", ["acme:ops", "acme:dev"], ["acme:ops", "acme:dev"]],
+    ["single string", "acme:ops", ["acme:ops"]],
+    ["space/comma separated string", "acme:ops, acme:dev  x", ["acme:ops", "acme:dev", "x"]],
+    ["array element with a space stays one group", ["Acme Ops"], ["Acme Ops"]],
+    ["array of {name} objects", [{ name: "acme:ops" }, { id: "g2" }], ["acme:ops", "g2"]],
+    ["junk members ignored", ["acme:ops", 7, null, {}, "", "  ", ["nested"]], ["acme:ops"]],
+    ["duplicates removed", ["a", "a", " a "], ["a"]],
+    ["empty array", [], []],
+    ["empty string", "", []],
+    ["number", 42, []],
+    ["object", { "acme:ops": true }, []],
+    ["absent", undefined, []],
+    ["null", null, []],
+  ];
+  for (const [name, input, want] of cases) assert.deepEqual(groupsFromClaim(input), want, name);
+});
+
+test("claimAt: exact (namespaced) key wins, dotted names walk nested objects, missing → undefined", () => {
+  const c = { "https://example.com/groups": ["ns"], realm_access: { roles: ["nested"] }, "a.b": 1, a: { b: 2 }, flat: "x" };
+  assert.deepEqual(claimAt(c, "https://example.com/groups"), ["ns"]);
+  assert.deepEqual(claimAt(c, "realm_access.roles"), ["nested"]);
+  assert.equal(claimAt(c, "a.b"), 1, "exact key preferred over the nested path");
+  assert.equal(claimAt(c, "flat.deeper"), undefined);
+  assert.equal(claimAt(c, "missing.x"), undefined);
+  assert.equal(claimAt(c, "__proto__.x"), undefined);
+});
+
+for (const [shape, groupsClaim, tokenClaims, wantGroups, wantRoles] of [
+  ["array", "groups", { groups: ["acme:ops", "acme:other"] }, ["acme:ops", "acme:other"], ["operator"]],
+  ["string", "groups", { groups: "acme:ops" }, ["acme:ops"], ["operator"]],
+  ["nested", "realm_access.groups", { realm_access: { groups: ["acme:ops"] } }, ["acme:ops"], ["operator"]],
+  ["namespaced", "https://example.com/groups", { "https://example.com/groups": ["acme:ops"] }, ["acme:ops"], ["operator"]],
+  ["objects", "groups", { groups: [{ name: "acme:ops" }] }, ["acme:ops"], ["operator"]],
+  ["unmapped", "groups", { groups: ["acme:unknown"] }, ["acme:unknown"], []],
+  ["absent", "groups", {}, [], []],
+  ["malformed", "groups", { groups: 17 }, [], []],
+] as const) {
+  test(`caller: a ${shape} groups claim authenticates the user and maps roles (bearer + session)`, async () => {
+    await withIssuer(async (iss) => {
+      const cfg = config(iss.url, { claims: { username: "preferred_username", groups: groupsClaim, login: "github_login" } });
+      const auth = createAuth(cfg);
+      const token = await signJwt(iss.signer, claims(iss, tokenClaims));
+      const r = await auth.resolve(req("GET", "/x", { authorization: `Bearer ${token}` }));
+      assert.equal(r.error, undefined, "a valid login is never rejected over its groups claim");
+      assert.equal(r.caller.kind, "user");
+      assert.deepEqual(r.caller.groups, wantGroups);
+      assert.deepEqual(r.caller.roles, wantRoles);
+    });
+  });
+}

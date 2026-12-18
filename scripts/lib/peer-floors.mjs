@@ -1,0 +1,79 @@
+// Intra-repo peerDependencies floors, derived from the sibling's own version (issue #586).
+//
+// release-please's `node-workspace` plugin bumps intra-repo `dependencies` and
+// `devDependencies` ranges when it cuts a release, but NOT `peerDependencies`.
+// A package that peers on a sibling (e.g. @nanobpm/urban-testkit -> @nanobpm/urban)
+// therefore drifts behind the sibling's released version — and for a 0.x sibling a
+// caret range (`^0.100.0` = `<0.101.0`) stops admitting the sibling's current
+// release entirely after its next minor.
+//
+// The single source of truth is the sibling's `version` field. Every intra-repo
+// peer range must be `<operator><sibling version>`; this module computes the
+// mismatches (for the CI guard) and rewrites them (for the release-PR step in
+// .github/workflows/release-please.yml, which runs right after release-please bumps
+// the sibling's version). The operator already written (`^`, `~`, `>=` or none) is
+// preserved; a range that is not a simple `<op>MAJOR.MINOR.PATCH` is reported as
+// unsupported rather than silently skipped.
+
+const SIMPLE_RANGE = /^(\^|~|>=)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
+
+/**
+ * @param {Array<{dir: string, manifest: {name?: string, version?: string, peerDependencies?: Record<string, string>}}>} workspaces
+ * @returns {{ drift: Array<{dir: string, name: string, dep: string, from: string, to: string}>, unsupported: Array<{dir: string, dep: string, range: string}> }}
+ */
+export function planPeerFloors(workspaces) {
+	const versions = new Map();
+	for (const { manifest } of workspaces) {
+		if (manifest.name && manifest.version) versions.set(manifest.name, manifest.version);
+	}
+	const drift = [];
+	const unsupported = [];
+	for (const { dir, manifest } of workspaces) {
+		for (const [dep, range] of Object.entries(manifest.peerDependencies ?? {})) {
+			const version = versions.get(dep);
+			if (version === undefined) continue; // external peer — not ours to derive
+			const m = SIMPLE_RANGE.exec(range);
+			if (!m) {
+				unsupported.push({ dir, dep, range });
+				continue;
+			}
+			const to = `${m[1] ?? ""}${version}`;
+			if (to !== range) drift.push({ dir, name: manifest.name ?? dir, dep, from: range, to });
+		}
+	}
+	return { drift, unsupported };
+}
+
+/**
+ * Apply drift entries to a workspace manifest object (mutates; returns whether it changed).
+ * @param {string} dir
+ * @param {{peerDependencies?: Record<string, string>}} manifest
+ * @param {Array<{dir: string, dep: string, to: string}>} drift
+ */
+export function applyToManifest(dir, manifest, drift) {
+	let changed = false;
+	for (const d of drift) {
+		if (d.dir !== dir || !manifest.peerDependencies || !(d.dep in manifest.peerDependencies)) continue;
+		manifest.peerDependencies[d.dep] = d.to;
+		changed = true;
+	}
+	return changed;
+}
+
+/**
+ * Apply drift entries to the root package-lock.json object, whose `packages["<dir>"]`
+ * entries mirror each workspace's peerDependencies (mutates; returns whether it changed).
+ * @param {{packages?: Record<string, {peerDependencies?: Record<string, string>}>}} lock
+ * @param {Array<{dir: string, dep: string, to: string}>} drift
+ */
+export function applyToLockfile(lock, drift) {
+	let changed = false;
+	for (const d of drift) {
+		const entry = lock.packages?.[d.dir];
+		if (!entry?.peerDependencies || !(d.dep in entry.peerDependencies)) continue;
+		if (entry.peerDependencies[d.dep] === d.to) continue;
+		entry.peerDependencies[d.dep] = d.to;
+		changed = true;
+	}
+	return changed;
+}

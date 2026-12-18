@@ -97,6 +97,21 @@ jobs:
           cache: npm
       - run: node scripts/check-migrations.mjs
 
+  # release-please's node-workspace plugin bumps intra-repo dependencies/devDependencies
+  # but NOT peerDependencies (issue #586), so a sibling peer floor would silently drift
+  # behind the sibling's version (and, for a 0.x caret, stop admitting it). The floor is
+  # derived from the sibling's `version`; release-please.yml rewrites it on the release
+  # PR, and this job fails any branch where it lags. Fix locally: `npm run sync:peer-floors`.
+  peer-floors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/sync-peer-floors.mjs
+
   # The Nano agentic protocol's wire contract is authored once as a shared
   # conformance corpus (S0, #126) that BOTH this repo's codec and the cross-repo
   # c8ctl client are held to — a shared prose spec does not stop divergence, shared

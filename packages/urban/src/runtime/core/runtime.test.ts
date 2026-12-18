@@ -946,3 +946,55 @@ test("stop() finishes teardown and still propagates a terminal (post-release) en
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("stop() retry still awaits a self-stopping handler that caught an engine settlement failure (issue #449)", async () => {
+  const dir = await makeFixture();
+  await writeFile(
+    join(dir, "workers", "handlers.ts"),
+    `export const handlers = {
+      "wf.claim": async (job, app) => {
+        await globalThis.__issue449SelfStop().catch(() => {});
+        await globalThis.__issue449After;
+        app.data.repo("task").insert({ title: job.variables.title, status: "claimed" });
+        return { claimed: true };
+      },
+    };`,
+  );
+  let release!: () => void;
+  Reflect.set(
+    globalThis,
+    "__issue449After",
+    new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+  );
+  const host = createNodeHost({ cwd: dir, log: () => {} });
+  let failClose = true;
+  const engine = new (class extends FakeEngine {
+    override async close() {
+      if (failClose) throw new WorkerSettlementError(20, 1, { message: "close() timed out; the engine was NOT freed" });
+    }
+  })();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0 });
+  let selfStop: Promise<void> | undefined;
+  Reflect.set(globalThis, "__issue449SelfStop", () => {
+    selfStop = app.stop();
+    return selfStop;
+  });
+  try {
+    await app.start();
+    const job = engine.deliver("wf.claim", { jobKey: "j1", jobType: "wf.claim", variables: { title: "self" } });
+    while (selfStop === undefined) await new Promise((resolve) => setTimeout(resolve, 1));
+    await assert.rejects(selfStop, /NOT freed/);
+    failClose = false;
+    const retried = app.stop();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+    await retried;
+    assert.deepEqual(await job, { claimed: true }, "the retry must not close the data layer under the live handler");
+  } finally {
+    Reflect.deleteProperty(globalThis, "__issue449After");
+    Reflect.deleteProperty(globalThis, "__issue449SelfStop");
+    await rm(dir, { recursive: true, force: true });
+  }
+});

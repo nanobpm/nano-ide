@@ -255,7 +255,10 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
     // engine and then surfaced a late handler completion error, memoizing that rejection — so
     // keeping state would wedge every retry on the same rejection: finish the data-layer and
     // lifecycle cleanup, then still propagate the error.
+    // Keep live self-stoppers tracked across an engine settlement failure too: a handler that caught
+    // the failure keeps working, so a retry must re-await its module before closing the data layer.
     mounted.length = 0;
+    mounted.push(...stillMounted);
     let terminalEngineError: { error: unknown } | undefined;
     try {
       await engine.close();

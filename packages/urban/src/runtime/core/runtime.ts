@@ -203,7 +203,23 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
 
   // Release every mounted resource and reset internal state so a subsequent
   // start() begins clean. Used by stop() and by start()'s failure path.
+  // Concurrent teardowns (e.g. two handlers that each call app.stop()) share one retire point: a
+  // module's per-teardown state is retired only when the LAST in-flight teardown ends.
+  let teardownDepth = 0;
+  const toRetire = new Set<Mounted>();
   const teardown = async () => {
+    teardownDepth++;
+    for (const m of mounted) toRetire.add(m);
+    try {
+      await teardownOnce();
+    } finally {
+      if (--teardownDepth === 0) {
+        for (const m of toRetire) m.retire?.();
+        toRetire.clear();
+      }
+    }
+  };
+  const teardownOnce = async () => {
     // Notify lifecycle listeners before we start tearing seams down (issue #262).
     events.lifecycle.emit({ app: manifest.id, phase: "stopping" });
     if (server) {

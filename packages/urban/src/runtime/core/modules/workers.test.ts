@@ -861,6 +861,7 @@ test("a self-stopper that catches a settlement timeout and keeps working is awai
   assert.ok(caught instanceof WorkerSettlementError, `expected a WorkerSettlementError, got ${String(caught)}`);
   releasePeer();
   await peer;
+  handle.retire?.(); // the enclosing (failed) app teardown ended
   // Pre-fix the retry skipped the still-live former self-stopper and resolved at once.
   await assert.rejects(handle.stop(), WorkerSettlementError, "the retry must await the still-live former self-stopper");
   releaseTail();
@@ -1075,7 +1076,7 @@ test("a stop() retry keeps awaiting the original unsubscribe drain, not a fresh 
   await handle.stop();
 });
 
-test("a self-stop exclusion is retired when that stop() returns, so a later external stop() awaits the live handler (issue #449)", async () => {
+test("a self-stop exclusion survives its stop() returning and is retired by retire(), so a later external stop() awaits the live handler (issue #449)", async () => {
   let handle!: Awaited<ReturnType<typeof mountWorkers>>;
   let releaseTail!: () => void;
   const tailGate = new Promise<void>((resolve) => {
@@ -1096,6 +1097,10 @@ test("a self-stop exclusion is retired when that stop() returns, so a later exte
   const job = engine.deliver("self", { jobKey: "s", jobType: "self", processInstanceKey: "pi", variables: {} });
   while (!stopped) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(handle.settled?.(), false, "a live handler leaves the module unsettled");
+  // Until the enclosing teardown retires it, the exclusion stays (a sibling self-stopper's stop()
+  // must not re-await this handler while it goes on into engine close).
+  await handle.stop();
+  handle.retire?.();
   await assert.rejects(handle.stop(), WorkerSettlementError, "an external retry must await the still-live handler");
   releaseTail();
   await job;

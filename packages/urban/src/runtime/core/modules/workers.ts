@@ -317,6 +317,8 @@ export async function mountWorkers(
   let drains: Promise<void>[] | undefined;
   const subDone: boolean[] = [];
   const stopAwaiters = new Set<Promise<unknown>>();
+  // Self-stop exclusions added by stop(), retired together when the enclosing teardown ends.
+  const selfExcluded = new Set<Promise<unknown>>();
   const wakes = new Set<() => void>();
   const ownStore = ctx.host.createAsyncStore?.<{ own?: Promise<unknown> }>();
   // Which subscription (index into `subs`) each active handler was delivered by, so stop() exempts
@@ -338,6 +340,7 @@ export async function mountWorkers(
       active.delete(p);
       activeSub.delete(p);
       stopAwaiters.delete(p);
+      selfExcluded.delete(p);
     };
     p.then(forget, forget);
     return p;
@@ -467,13 +470,14 @@ export async function mountWorkers(
       const ownSlot = ownStore?.current();
       await Promise.resolve();
       const own = ownSlot?.own;
-      // The exclusion THIS call added (if any). On a settlement failure it is retired so a later
-      // external retry awaits this still-live handler (it caught the timeout and kept working)
-      // instead of skipping it; exclusions added by overlapping stop() calls are left untouched.
-      let addedOwn: Promise<unknown> | undefined;
+      // The exclusion lives until the ENCLOSING app teardown ends (`retire()`), not just this call:
+      // after this stop() returns the self-stopper goes on to await the rest of teardown (e.g. an
+      // engine close that awaits OTHER handlers), so re-awaiting it from a sibling self-stopper's
+      // still-running stop() would form a cycle. retire() then drops it on success AND failure, so a
+      // later external retry awaits a still-live handler instead of skipping it.
       if (own !== undefined && active.has(own) && !stopAwaiters.has(own)) {
         stopAwaiters.add(own);
-        addedOwn = own;
+        selfExcluded.add(own);
         for (const wake of [...wakes]) wake();
       }
       // Graceful unsubscribe on exit (defensive against the Falcon dead-subscriber stall), started
@@ -530,11 +534,11 @@ export async function mountWorkers(
         }
       } finally {
         clearTimeout(timer);
-        // The exclusion is scoped to THIS call: whether it settled or timed out, a later stop()
-        // (e.g. an external retry after a sibling module's settlement failure) must await this
-        // still-live handler unless it re-enters stop() itself and re-registers.
-        if (addedOwn !== undefined) stopAwaiters.delete(addedOwn);
       }
+    },
+    retire() {
+      for (const p of selfExcluded) stopAwaiters.delete(p);
+      selfExcluded.clear();
     },
     settled: () => active.size === 0,
     describe: () => ({ jobTypes }),

@@ -23,6 +23,9 @@ export interface Mounted {
    *  (e.g. a handler excluded as a self-stopper). Teardown keeps such a module mounted when the
    *  overall stop fails, so a retry re-awaits it instead of closing resources underneath it. */
   settled?(): boolean;
+  /** Optional: called once the outermost app teardown that called `stop()` ends (success or
+   *  failure), to drop per-teardown state such as self-stop exclusions. */
+  retire?(): void;
   /** Optional human-readable summary for `inspect()`. */
   describe?(): Record<string, unknown>;
 }

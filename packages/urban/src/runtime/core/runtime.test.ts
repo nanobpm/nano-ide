@@ -998,3 +998,54 @@ test("stop() retry still awaits a self-stopping handler that caught an engine se
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("two self-stopping handlers do not deadlock when engine close awaits the other handler (issue #449)", async () => {
+  const dir = await makeFixture();
+  await writeFile(
+    join(dir, "workers", "handlers.ts"),
+    `export const handlers = {
+      "wf.claim": async (job) => {
+        await globalThis.__issue449Turn(job.variables.title);
+        await globalThis.__issue449Who.run(job.variables.title, () => globalThis.__issue449Stop());
+        return { claimed: job.variables.title };
+      },
+    };`,
+  );
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  const who = new AsyncLocalStorage<string>();
+  const jobs = new Map<string, Promise<unknown>>();
+  const inClose = new Set<string>();
+  const turns = new Map<string, () => void>();
+  const host = createNodeHost({ cwd: dir, log: () => {} });
+  // WASM-like close: settles every OTHER in-flight handler that is not itself inside close().
+  const engine = new (class extends FakeEngine {
+    override async close() {
+      const me = who.getStore();
+      if (me === undefined) return;
+      inClose.add(me);
+      for (const [name, p] of jobs) {
+        if (name !== me && !inClose.has(name)) await p.catch(() => {});
+      }
+    }
+  })();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0, workerSettleTimeoutMs: 300 });
+  Reflect.set(globalThis, "__issue449Who", who);
+  Reflect.set(globalThis, "__issue449Stop", () => app.stop());
+  Reflect.set(globalThis, "__issue449Turn", (name: string) => new Promise<void>((resolve) => turns.set(name, resolve)));
+  try {
+    await app.start();
+    for (const name of ["A", "B"]) {
+      jobs.set(name, engine.deliver("wf.claim", { jobKey: name, jobType: "wf.claim", variables: { title: name } }));
+    }
+    while (turns.size < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+    turns.get("A")!();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    turns.get("B")!();
+    assert.deepEqual(await jobs.get("A"), { claimed: "A" });
+    assert.deepEqual(await jobs.get("B"), { claimed: "B" });
+    assert.equal(app.data, undefined, "the shutdown completes without a settlement failure");
+  } finally {
+    for (const k of ["__issue449Who", "__issue449Stop", "__issue449Turn"]) Reflect.deleteProperty(globalThis, k);
+    await rm(dir, { recursive: true, force: true });
+  }
+});

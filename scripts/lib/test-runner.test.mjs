@@ -434,7 +434,7 @@ test("recordedBuild: an interrupted build (killed mid-way, output newer than sou
 		writeFileSync(join(dir, "package.json"), "{}");
 		writeFileSync(join(dir, "src", "index.ts"), "");
 		const old = new Date(Date.now() - 60_000);
-		for (const f of ["package.json", "src/index.ts"]) utimesSync(join(dir, f), old, old);
+		for (const f of ["package.json", "src/index.ts", "src"]) utimesSync(join(dir, f), old, old);
 		const interrupted = new Error("simulated SIGKILL: the process never returns");
 		assert.throws(
 			() =>
@@ -483,5 +483,52 @@ test("isBuildFresh: output with the same mtime as a source is stale (coarse-mtim
 		const later = new Date(t.getTime() + 1_000);
 		utimesSync(join(dir, "dist", "index.js"), later, later);
 		assert.equal(isBuildFresh(w), true);
+	});
+});
+
+test("recordedBuild: concurrent builds across processes are serialised, so a success never clears a running build's marker", async () => {
+	await withTmp(async (dir) => {
+		const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+		mkdirSync(join(dir, "src"));
+		mkdirSync(join(dir, "dist"));
+		writeFileSync(join(dir, "package.json"), "{}");
+		writeFileSync(join(dir, "src", "index.ts"), "");
+		const old = new Date(Date.now() - 60_000);
+		for (const f of ["package.json", "src/index.ts", "src"]) utimesSync(join(dir, f), old, old);
+		const lib = join(repoRoot, "scripts", "lib", "test-runner.mjs");
+		const script = (body) =>
+			`import { recordedBuild } from ${JSON.stringify(lib)};\nimport fs from "node:fs";\nconst w = ${JSON.stringify(w)};\n${body}`;
+		const started = join(dir, "b-started");
+		const go = join(dir, "b-go");
+		// B: slow build that emits output and then fails, once released.
+		const b = execFileAsync(process.execPath, [
+			"--input-type=module",
+			"-e",
+			script(`try { recordedBuild(w, () => {
+				fs.writeFileSync(${JSON.stringify(started)}, "");
+				const s = new Int32Array(new SharedArrayBuffer(4));
+				const until = Date.now() + 10_000;
+				while (!fs.existsSync(${JSON.stringify(go)}) && Date.now() < until) Atomics.wait(s, 0, 0, 20);
+				fs.writeFileSync(${JSON.stringify(join(dir, "dist", "index.js"))}, "broken");
+				fs.appendFileSync(${JSON.stringify(join(dir, "order"))}, "B\\n");
+				throw new Error("B failed");
+			}); } catch {}`),
+		]);
+		while (!existsSync(started)) await new Promise((r) => setTimeout(r, 20));
+		// A: fast successful build started while B is running.
+		const a = execFileAsync(process.execPath, [
+			"--input-type=module",
+			"-e",
+			script(`recordedBuild(w, () => fs.appendFileSync(${JSON.stringify(join(dir, "order"))}, "A\\n"));`),
+		]);
+		// Without a lock A finishes now; with one it blocks until B releases.
+		await Promise.race([a, new Promise((r) => setTimeout(r, 1_000))]);
+		writeFileSync(go, "");
+		await Promise.all([a, b]);
+		// A's build must not overlap B's: it runs only after B's failed build ended,
+		// so its success legitimately supersedes B's output (and clears the marker).
+		assert.equal(readFileSync(join(dir, "order"), "utf8"), "B\nA\n");
+		assert.equal(existsSync(buildFailedMarker(w)), false);
+		assert.equal(existsSync(join(dir, "node_modules", ".cache", "run-tests", "build.lock")), false);
 	});
 });

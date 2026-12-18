@@ -413,16 +413,79 @@ export function buildFailedMarker(ws) {
  *
  * @param {Workspace} ws
  * @param {(ws: Workspace) => void} build
+ * @param {(ws: Workspace) => boolean} [isFresh] re-checked under the lock; skip the build when true
  */
-export function recordedBuild(ws, build) {
+export function recordedBuild(ws, build, isFresh) {
 	const marker = buildFailedMarker(ws);
-	// Pessimistic: the marker is written before the build starts and removed
-	// only after it succeeds, so an interrupted build (SIGKILL, Ctrl-C, CI
-	// cancel) that emitted partial output is never trusted as fresh.
 	mkdirSync(join(marker, ".."), { recursive: true });
-	writeFileSync(marker, `${new Date().toISOString()}\n`);
-	build(ws);
-	rmSync(marker, { force: true });
+	// Serialise builds of one workspace across processes: two concurrent test
+	// commands must not interleave marker writes (A's success clearing B's
+	// pessimistic marker while B is still emitting output that then fails).
+	const release = acquireBuildLock(ws);
+	try {
+		// Another process may have built it while we waited for the lock.
+		if (isFresh?.(ws)) return;
+		// Pessimistic: the marker is written before the build starts and removed
+		// only after it succeeds, so an interrupted build (SIGKILL, Ctrl-C, CI
+		// cancel) that emitted partial output is never trusted as fresh.
+		writeFileSync(marker, `${new Date().toISOString()}\n`);
+		build(ws);
+		rmSync(marker, { force: true });
+	} finally {
+		release();
+	}
+}
+
+/**
+ * Per-workspace build lock directory (atomic `mkdir`), beside the marker.
+ *
+ * @param {Workspace} ws
+ */
+export function buildLockDir(ws) {
+	return join(ws.dir, "node_modules", ".cache", "run-tests", "build.lock");
+}
+
+/** @param {number} pid */
+function pidAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return err instanceof Error && "code" in err && err.code === "EPERM";
+	}
+}
+
+/**
+ * Acquire the workspace build lock, blocking (synchronously) while a live
+ * process holds it. A lock left by a dead process (killed build) is broken.
+ *
+ * @param {Workspace} ws
+ * @returns {() => void} release
+ */
+export function acquireBuildLock(ws) {
+	const dir = buildLockDir(ws);
+	const owner = join(dir, "pid");
+	const sleeper = new Int32Array(new SharedArrayBuffer(4));
+	for (;;) {
+		try {
+			mkdirSync(dir);
+			writeFileSync(owner, String(process.pid));
+			return () => rmSync(dir, { recursive: true, force: true });
+		} catch (err) {
+			if (!(err instanceof Error && "code" in err && err.code === "EEXIST")) throw err;
+		}
+		let pid = Number.NaN;
+		try {
+			pid = Number(readFileSync(owner, "utf8"));
+		} catch {
+			// Owner file not written yet (holder between mkdir and write): wait.
+		}
+		if (Number.isInteger(pid) && pid > 0 && !pidAlive(pid)) {
+			rmSync(dir, { recursive: true, force: true });
+			continue;
+		}
+		Atomics.wait(sleeper, 0, 0, 50);
+	}
 }
 
 /**
@@ -475,7 +538,7 @@ export function ensureBuilds({ self, workspaces, includeSelf, env, build, log = 
 	const built = [];
 	for (const w of stale) {
 		try {
-			recordedBuild(w, build);
+			recordedBuild(w, build, isBuildFresh);
 		} catch {
 			return { ok: false, message: `building ${w.name} failed; fix the build (\`npm run build\`) before testing.` };
 		}

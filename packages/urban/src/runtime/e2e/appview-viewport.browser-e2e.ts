@@ -35,7 +35,10 @@ const HOST_HTML = `<!doctype html>
   window.addEventListener("error", (e) => window.__errors.push(String(e.message)));
   window.__samples = [];
   window.__sampling = false;
-  const tick = () => {
+  // Sample AFTER each frame paints (a task queued from rAF runs after that frame's
+  // layout, ResizeObserver delivery and paint), so a sample is the state the user saw — not
+  // a pre-layout read that the frame's ResizeObserver pass corrects before painting.
+  const sample = () => {
     const f = document.querySelector("iframe");
     if (window.__sampling && f) {
       let overflow = null;
@@ -45,6 +48,9 @@ const HOST_HTML = `<!doctype html>
       } catch (_e) {}
       window.__samples.push({ h: f.clientHeight, overflow, sized: f.getAttribute("scrolling") === "no" });
     }
+  };
+  const tick = () => {
+    setTimeout(sample, 0);
     requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
@@ -117,7 +123,9 @@ type Sample = { h: number; overflow: boolean | null; sized: boolean };
 /** Run `action` in the page, sampling every painted frame until the frame settles at `px`. */
 async function sampled(action: string, px: number): Promise<Sample[]> {
   await page.evaluate("window.__samples = []; window.__sampling = true;");
-  await page.evaluate(action);
+  // Apply the change inside a rAF callback so it lands before that frame's layout: the
+  // post-paint samples then never observe a mutation the next paint has not yet handled.
+  await page.evaluate(`new Promise((r) => requestAnimationFrame(() => { ${action}; r(); }))`);
   await settleAt(px);
   const out = await page.evaluate("(() => { window.__sampling = false; return JSON.stringify(window.__samples); })()");
   const parsed: Sample[] = JSON.parse(String(out));
@@ -130,12 +138,15 @@ async function errors(): Promise<string[]> {
   return [...parsed, ...consoleErrors];
 }
 
-/** Between two sized states, no painted frame may show the floor or an overflowing embed. */
+/**
+ * Between two sized states, no painted frame may show the floor, and no painted sized frame —
+ * at the old height or the new one — may show an overflowing (clipped) embed.
+ */
 function assertNoFlicker(samples: Sample[], from: number, to: number): void {
   assert.ok(samples.length > 0, "frames were sampled");
   for (const s of samples) {
     assert.ok(s.h === from || s.h === to, `painted only the old (${from}px) or new (${to}px) height, saw ${s.h}px`);
-    if (s.sized && s.h === to) assert.equal(s.overflow, false, `sized at ${to}px: the embed must not overflow (clip / scrollbar)`);
+    if (s.sized) assert.equal(s.overflow, false, `sized at ${s.h}px: the embed must not overflow (clip / scrollbar)`);
   }
 }
 

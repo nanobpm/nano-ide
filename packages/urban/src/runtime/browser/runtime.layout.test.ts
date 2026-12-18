@@ -116,6 +116,52 @@ test("#702: the outgoing embed document's pagehide detaches its observer before 
   assert.equal(winListeners.get("pagehide")?.size, 0);
 });
 
+test("#702: a back/forward-cache pagehide re-attaches sizing on the persisted pageshow", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
+  const frame = frameOf(created);
+  const winListeners = new Map<string, Set<(ev: { persisted: boolean }) => void>>();
+  const embedWin = {
+    addEventListener(type: string, fn: (ev: { persisted: boolean }) => void): void {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)?.add(fn);
+    },
+    removeEventListener(type: string, fn: (ev: { persisted: boolean }) => void): void {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  const fire = (type: string, persisted: boolean): void => {
+    for (const fn of [...(winListeners.get(type) ?? [])]) fn({ persisted });
+  };
+  const root = { scrollHeight: 500, ownerDocument: { body: {}, defaultView: embedWin } };
+  frame.contentDocument = { documentElement: root };
+  await frame.fire("load");
+  // Into the bfcache: detached, but waiting for the restore.
+  fire("pagehide", true);
+  assert.equal(FakeRO.live.size, 0, "a cached document is not observed");
+  assert.equal(winListeners.get("pageshow")?.size, 1, "waits for the bfcache restore");
+  // A non-persisted pageshow is a fresh load (handled by the iframe load): ignored.
+  fire("pageshow", false);
+  assert.equal(FakeRO.live.size, 0);
+  // Restored from the bfcache (no iframe load fires): sizing re-attaches, then follows growth.
+  root.scrollHeight = 800;
+  fire("pageshow", true);
+  assert.equal(FakeRO.live.size, 1, "re-attached on restore");
+  assert.equal(frame.style.height, "800px", "re-measured on restore");
+  assert.equal(winListeners.get("pageshow")?.size, 0, "the restore listener is one-shot");
+  assert.equal(winListeners.get("pagehide")?.size, 1);
+  // A plain (non-persisted) pagehide does not wait for a restore; teardown while cached
+  // drops the restore listener too.
+  fire("pagehide", false);
+  assert.equal(winListeners.get("pageshow")?.size, 0);
+  await frame.fire("load");
+  fire("pagehide", true);
+  assert.equal(winListeners.get("pageshow")?.size, 1);
+  teardown();
+  assert.equal(winListeners.get("pageshow")?.size, 0, "teardown removes the restore listener");
+  assert.equal(winListeners.get("pagehide")?.size, 0);
+});
+
 test("#699: a cross-origin embed falls back to the min-height and accepts nano-app-resize from its frame only", async (t) => {
   const created = setup(t);
   renderAppView({ type: "appView", props: { embed: "https://x.test/e.html", height: "content" } });

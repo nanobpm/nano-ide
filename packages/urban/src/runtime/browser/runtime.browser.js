@@ -2978,12 +2978,32 @@ function autoSizeAppView(frame) {
   let mutations = null;
   /** @type {any} */
   let embedWindow = null;
+  /** @type {any} */
+  let restoreWindow = null;
   const detach = () => {
     if (observer) { observer.disconnect(); observer = null; }
     if (mutations) { mutations.disconnect(); mutations = null; }
-    if (embedWindow) { embedWindow.removeEventListener("pagehide", detach); embedWindow = null; }
+    if (embedWindow) { embedWindow.removeEventListener("pagehide", onHide); embedWindow = null; }
+    if (restoreWindow) { restoreWindow.removeEventListener("pageshow", onShow); restoreWindow = null; }
   };
-  const attach = () => {
+  /** @param {any} ev */
+  const onHide = (ev) => {
+    const win = embedWindow;
+    detach();
+    // A persisted pagehide means the document went into the back/forward cache: restoring
+    // it fires `pageshow` (persisted), NOT another iframe `load`, so re-attach from there
+    // or sizing would stay disconnected and later growth would clip (nano-ide#702).
+    if (ev && ev.persisted && win) {
+      restoreWindow = win;
+      win.addEventListener("pageshow", onShow);
+    }
+  };
+  /** @param {any} ev */
+  const onShow = (ev) => {
+    if (ev && ev.persisted) attach();
+  };
+  /** @returns {void} */
+  function attach() {
     detach();
     const messageSized = appViewMessageSized.has(frame);
     appViewMessageSized.delete(frame);
@@ -3021,7 +3041,7 @@ function autoSizeAppView(frame) {
     const win = root.ownerDocument && root.ownerDocument.defaultView;
     if (win && typeof win.addEventListener === "function") {
       embedWindow = win;
-      win.addEventListener("pagehide", detach);
+      win.addEventListener("pagehide", onHide);
     }
     observer.observe(root);
     const body = root.ownerDocument && root.ownerDocument.body;
@@ -3034,7 +3054,7 @@ function autoSizeAppView(frame) {
       mutations.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
     }
     measure();
-  };
+  }
   frame.addEventListener("load", attach);
   return () => {
     frame.removeEventListener("load", attach);

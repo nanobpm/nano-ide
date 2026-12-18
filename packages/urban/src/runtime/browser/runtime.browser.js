@@ -2010,7 +2010,14 @@ function buildEngineForm(cfg, row, onSuccess) {
   const pik = row[pikField] != null ? row[pikField] : row.processInstanceKey;
   const varsP =
     pik != null && pik !== ""
-      ? getJSON("/app/actions/variables?processInstanceKey=" + encodeURIComponent(String(pik))).catch(() => ({}))
+      ? getJSON(
+          "/app/actions/variables?processInstanceKey=" +
+            encodeURIComponent(String(pik)) +
+            // Scope the context to THIS task's own scope chain (#704): a task inside a
+            // sub-process sees the variables seeded on that sub-process instance.
+            "&userTaskKey=" +
+            encodeURIComponent(String(userTaskKey)),
+        ).catch(() => ({}))
       : Promise.resolve({});
   Promise.all([getJSON("/app/actions/form?formKey=" + encodeURIComponent(String(formKey))), varsP])
     .then(([f, context]) => {

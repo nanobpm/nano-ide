@@ -699,3 +699,92 @@ test("EngineClient seam: a failed attempt's transcript is readable with commitSt
     await engine.close();
   }
 });
+
+// #704: a user task inside a (parallel multi-instance) sub-process sees the variables seeded on ITS
+// OWN sub-process instance — `searchVariables({ userTaskKey })` is the task's scope chain (process
+// scope, then each enclosing flow scope, nearer winning), never a sibling instance's scope.
+const SCOPED_TASK_BPMN = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="Definitions_scoped" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="scoped_task" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review_each" />
+    <bpmn:subProcess id="review_each">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping><zeebe:input source="=item" target="label" /></zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f4</bpmn:outgoing>
+      <bpmn:multiInstanceLoopCharacteristics>
+        <bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=items" inputElement="item" /></bpmn:extensionElements>
+      </bpmn:multiInstanceLoopCharacteristics>
+      <bpmn:startEvent id="sub_start"><bpmn:outgoing>f2</bpmn:outgoing></bpmn:startEvent>
+      <bpmn:sequenceFlow id="f2" sourceRef="sub_start" targetRef="review" />
+      <bpmn:userTask id="review">
+        <bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements>
+        <bpmn:incoming>f2</bpmn:incoming>
+        <bpmn:outgoing>f3</bpmn:outgoing>
+      </bpmn:userTask>
+      <bpmn:sequenceFlow id="f3" sourceRef="review" targetRef="sub_end" />
+      <bpmn:endEvent id="sub_end"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
+    </bpmn:subProcess>
+    <bpmn:sequenceFlow id="f4" sourceRef="review_each" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f4</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_scoped">
+    <bpmndi:BPMNPlane id="Plane_scoped" bpmnElement="scoped_task">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="152" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="review_each_di" bpmnElement="review_each" isExpanded="true"><dc:Bounds x="240" y="100" width="420" height="200" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_start_di" bpmnElement="sub_start"><dc:Bounds x="280" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="review_di" bpmnElement="review"><dc:Bounds x="380" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_end_di" bpmnElement="sub_end"><dc:Bounds x="562" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="722" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="188" y="200" /><di:waypoint x="240" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="316" y="200" /><di:waypoint x="380" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f3_di" bpmnElement="f3"><di:waypoint x="480" y="200" /><di:waypoint x="562" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f4_di" bpmnElement="f4"><di:waypoint x="660" y="200" /><di:waypoint x="722" y="200" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>`;
+
+test("EngineClient seam: searchVariables({ userTaskKey }) reads the task's own scope chain (#704)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "scoped_task.bpmn", content: SCOPED_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    // `label` is ALSO a process variable: each task's nearer sub-process scope must win the clash.
+    const { processInstanceKey } = await engine.createInstance({
+      processDefinitionId: "scoped_task",
+      variables: { items: ["A", "B"], label: "process", top: 1 },
+    });
+    const tasks = await engine.searchUserTasks({ processInstanceKey });
+    assert.equal(tasks.length, 2, "one review task per parallel sub-process instance");
+
+    const seen: string[] = [];
+    for (const task of tasks) {
+      const vars = await engine.searchVariables({ processInstanceKey, userTaskKey: task.userTaskKey });
+      const byName = new Map(vars.map((v) => [v.name, v.value]));
+      assert.equal(vars.length, byName.size, "one effective row per name");
+      assert.equal(byName.get("top"), "1", "process-scope variables are visible");
+      const label = byName.get("label");
+      assert.ok(label === '"A"' || label === '"B"', `the sub-process scope wins the name clash, got ${label}`);
+      seen.push(String(label));
+      // scopeKey filters the RESOLVED rows: asking for the process scope must not resurrect
+      // the shadowed process-level `label`.
+      assert.deepEqual(
+        await engine.searchVariables({ processInstanceKey, userTaskKey: task.userTaskKey, scopeKey: processInstanceKey, name: "label" }),
+        [],
+        "a shadowed outer variable is not returned by a scopeKey selector",
+      );
+      const top = await engine.searchVariables({ userTaskKey: task.userTaskKey, scopeKey: processInstanceKey });
+      assert.ok(top.every((v) => v.scopeKey === processInstanceKey), "only process-scope rows");
+      assert.ok(top.some((v) => v.name === "top") && !top.some((v) => v.name === "label"));
+    }
+    assert.deepEqual(seen.sort(), ['"A"', '"B"'], "each parallel instance sees its own value — no sibling leak");
+
+    // Without a task the read stays flat; an unknown task matches nothing.
+    assert.deepEqual(await engine.searchVariables({ processInstanceKey, userTaskKey: "does-not-exist" }), []);
+  } finally {
+    await engine.close();
+  }
+});

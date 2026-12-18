@@ -564,6 +564,42 @@ test("/api/variables round-trips a variable named __proto__ as data", async () =
   }
 });
 
+// ── #704: a task's context is its own scope chain, not process scope only ─────
+
+test("/api/variables with a userTaskKey reads the task's scope chain (sub-process variables included)", async () => {
+  let seenFilter: unknown;
+  const engine: EngineClient = {
+    ...fakeEngine,
+    searchVariables: async (filter) => {
+      seenFilter = filter;
+      return [
+        { variableKey: "a", name: "top", value: JSON.stringify(1), scopeKey: "pi-9", processInstanceKey: "pi-9", isTruncated: false },
+        { variableKey: "b", name: "label", value: JSON.stringify("sub-A"), scopeKey: "ei-sub-a", processInstanceKey: "pi-9", isTruncated: false },
+        { variableKey: "c", name: "big", value: JSON.stringify("clipped…"), scopeKey: "ei-sub-a", processInstanceKey: "pi-9", isTruncated: true },
+        { variableKey: "d", name: "other", value: JSON.stringify("x"), scopeKey: "pi-other", processInstanceKey: "pi-other", isTruncated: false },
+      ];
+    },
+  };
+  const s = mountSurfaces(ctxWith({ taskInbox: { enabled: true, path: "/tasks" } }), appWith(engine));
+  const route = s.routes.find((r) => r.source === "surface:taskInbox" && r.path.endsWith("/api/variables"))!;
+  const res = await call(route, { query: "processInstanceKey=pi-9&userTaskKey=ut-1" });
+  assert.deepEqual(seenFilter, { processInstanceKey: "pi-9", userTaskKey: "ut-1" });
+  assert.deepEqual(
+    JSON.parse(String(res.body)),
+    { top: 1, label: "sub-A" },
+    "the enclosing sub-process scope is visible; truncated previews and other instances' rows are dropped",
+  );
+});
+
+test("inbox client scopes the variables fetch to the task's userTaskKey", async () => {
+  const { page } = inboxRoutes(fakeEngine);
+  const rendered = String((await call(page)).body);
+  assert.ok(
+    rendered.includes("'&userTaskKey='+encodeURIComponent(t.userTaskKey)"),
+    "openForm passes the task's userTaskKey so the context is its own scope chain",
+  );
+});
+
 // ── PR #604 round 4: inbox image URLs rebase onto the APP mount, not the inbox route ──
 
 test("inbox client rebases image URLs onto the app mount (inbox route stripped), direct and proxied", async () => {

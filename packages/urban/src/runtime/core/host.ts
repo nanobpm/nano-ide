@@ -623,6 +623,16 @@ export interface VariableFilter {
   processInstanceKey?: string;
   scopeKey?: string;
   name?: string;
+  /**
+   * Narrow to the variables visible FROM this user task (#704) — its *effective* variables:
+   * the task's own scope chain (the process scope, then each enclosing flow scope such as a
+   * sub-process or multi-instance iteration, down to the task's own element instance), one row
+   * per name with the NEARER scope winning on a clash. Variables of sibling element instances
+   * (e.g. a parallel sub-process instance) are never included. An unknown task matches nothing.
+   * The other selectors still apply on top. Served by the engine's
+   * `/v2/user-tasks/{userTaskKey}/effective-variables/search`.
+   */
+  userTaskKey?: string;
 }
 
 /**

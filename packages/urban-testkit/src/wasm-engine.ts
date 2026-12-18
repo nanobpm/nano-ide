@@ -866,6 +866,10 @@ export class WasmEngineClient implements EngineClient {
     const wantInstanceKey = presentKey(filter?.processInstanceKey);
     const wantScopeKey = presentKey(filter?.scopeKey);
     const wantName = present(filter?.name);
+    // `userTaskKey` (#704): the task's scope chain, nearest scope first. `undefined` = no task
+    // selector; an empty chain = an unknown task, which matches nothing.
+    const wantTaskKey = presentKey(filter?.userTaskKey);
+    const chain = wantTaskKey === undefined ? undefined : this.#userTaskScopeChain(wantTaskKey);
     const out: VariableSummary[] = [];
     // Same untyped-JSON defence as `searchProcessInstances`: `searchRows` guards the body and
     // drops non-object rows so a malformed/changed engine response can't throw while mapping.
@@ -880,7 +884,9 @@ export class WasmEngineClient implements EngineClient {
       // process-instance key when the engine omits `scopeKey`, matching `SdkEngineClient`.
       const scopeKey = presentKey(row.scopeKey) ?? processInstanceKey;
       if (wantInstanceKey !== undefined && processInstanceKey !== wantInstanceKey) continue;
-      if (wantScopeKey !== undefined && scopeKey !== wantScopeKey) continue;
+      // With a task selector, `scopeKey` filters the RESOLVED (nearest-wins) rows below, so a
+      // shadowed outer variable is not resurrected by asking for its scope (SdkEngineClient parity).
+      if (chain === undefined && wantScopeKey !== undefined && scopeKey !== wantScopeKey) continue;
       if (wantName !== undefined && name !== wantName) continue;
       // The engine serializes `value` as a JSON string; keep a string as-is, otherwise JSON-encode
       // so the field is always a string the caller can `JSON.parse` (parity with `SdkEngineClient`).
@@ -894,7 +900,59 @@ export class WasmEngineClient implements EngineClient {
         isTruncated: row.isTruncated === true,
       });
     }
-    return out;
+    if (chain === undefined) return out;
+    // Effective variables: keep only rows on the task's own scope chain, one per name, the
+    // NEARER scope (lower chain depth) winning — parity with the gateway's
+    // `/user-tasks/{key}/effective-variables/search` that `SdkEngineClient` reads.
+    const depth = new Map(chain.map((k, i) => [k, i]));
+    const effective = new Map<string, { row: VariableSummary; depth: number }>();
+    for (const row of out) {
+      const d = depth.get(row.scopeKey);
+      if (d === undefined) continue;
+      const seen = effective.get(row.name);
+      if (seen === undefined || d < seen.depth) effective.set(row.name, { row, depth: d });
+    }
+    return [...effective.values()]
+      .map((e) => e.row)
+      .filter((row) => wantScopeKey === undefined || row.scopeKey === wantScopeKey);
+  }
+
+  /** The scope chain of a user task, NEAREST first: the task's own element instance, each
+   *  enclosing flow scope (sub-process, multi-instance body/iteration), then the process
+   *  instance. The WASM engine has no effective-variables read channel, so the chain is derived
+   *  from its event log — `UserTaskCreated` names the task's element instance and each
+   *  `ElementActivating` its flow `scope` (`0` = the process instance itself). Empty for an
+   *  unknown task. */
+  #userTaskScopeChain(userTaskKey: string): string[] {
+    const events = this.#parseArray(this.#liveEngine.events());
+    const parent = new Map<string, string>();
+    let elementInstanceKey: string | undefined;
+    let processInstanceKey: string | undefined;
+    for (const ev of events) {
+      if (ev.type === "ElementActivating") {
+        const key = presentKey(ev.element_instance_key);
+        const instance = presentKey(ev.instance_key);
+        const scope = presentKey(ev.scope);
+        if (key !== undefined && instance !== undefined) {
+          parent.set(key, scope === undefined || scope === "0" ? instance : scope);
+        }
+      } else if (ev.type === "UserTaskCreated" && presentKey(ev.user_task_key) === userTaskKey) {
+        elementInstanceKey = presentKey(ev.element_instance_key);
+        processInstanceKey = presentKey(ev.instance_key);
+      }
+    }
+    if (elementInstanceKey === undefined || processInstanceKey === undefined) return [];
+    const chain = [elementInstanceKey];
+    let cursor = elementInstanceKey;
+    // Bounded walk (a cycle in a malformed log can never spin forever).
+    while (cursor !== processInstanceKey && chain.length <= parent.size + 1) {
+      const next = parent.get(cursor);
+      if (next === undefined) break;
+      chain.push(next);
+      cursor = next;
+    }
+    if (cursor !== processInstanceKey) chain.push(processInstanceKey);
+    return chain;
   }
 
   /** Search jobs — the "is it actually stuck" read (a `CREATED` job WITH a `worker` set is leased,

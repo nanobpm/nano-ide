@@ -296,6 +296,7 @@ test("buildEngineForm loads the row's task variables and renders {{title}} + an 
   const varsReq = calls.find((c) => c.url.includes("/app/actions/variables"));
   assert.ok(varsReq, "the row's variables are fetched alongside the form");
   assert.match(varsReq!.url, /processInstanceKey=pi-v/, "fetched by the row's process-instance key");
+  assert.match(varsReq!.url, /userTaskKey=ut-v/, "scoped to the row's own user task (#704)");
   const p = created.find((n) => n.tagName === "P" && n.className.includes("njf-text") && n.textContent.includes("Reviewing"));
   assert.ok(p, "the text component rendered");
   assert.equal(p!.textContent, "Reviewing Draft v2", "{{title}} templated from the task's variables");

@@ -217,6 +217,16 @@ interface LogLine {
 /** Deploy, start, let one worker complete the job, wait for the instance to complete, then
  *  shut down. Returns the transport the worker reported. */
 async function roundTrip(client: EngineClient, logs: LogLine[], name: string): Promise<string> {
+  // Close the client on every path: a failed deploy/search/assertion must not leave worker
+  // polling or a Falcon socket alive (client.close() also stops registered workers).
+  try {
+    return await roundTripBody(client, logs, name);
+  } finally {
+    await client.close();
+  }
+}
+
+async function roundTripBody(client: EngineClient, logs: LogLine[], name: string): Promise<string> {
   const processId = `e2e_${name}_${Date.now()}`;
   const jobType = `e2e-${name}-${Date.now()}`;
   const { deployed } = await client.deployResources([
@@ -255,7 +265,6 @@ async function roundTrip(client: EngineClient, logs: LogLine[], name: string): P
   }
 
   await sub.unsubscribe();
-  await client.close();
   return transport ?? "unreported";
 }
 
@@ -366,8 +375,7 @@ test("control: the auth gate rejects a client without credentials", async () => 
     const client = await createOcaEngineClient({ restAddress: `${proxy.base}/v2`, transport: "falcon" });
     await assert.rejects(
       client.deployResources([{ name: "x.bpmn", content: BPMN("e2e_control", "e2e-control"), contentType: "application/xml" }]),
-    );
-    await client.close();
+    ).finally(() => client.close());
     assert.ok(proxy.rejected.length >= 1, "the unauthenticated call must be rejected by the gate");
   } finally {
     await proxy.close();

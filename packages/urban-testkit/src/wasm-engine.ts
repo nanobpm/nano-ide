@@ -440,23 +440,46 @@ export class WasmEngineClient implements EngineClient {
    *  in {@link #ops} so close() awaits it to settlement before `free()` — the lifecycle lock spans
    *  the whole public operation, not just `drain()`'s activation pass. */
   #op<T>(run: () => Promise<T>): Promise<T> {
-    if (this.#closing) {
-      return Promise.reject(
-        new Error(
-          "WasmEngineClient: engine used after close() — the engine is shutting down and accepts no new operations",
-        ),
-      );
+    try {
+      this.#admit();
+    } catch (err) {
+      return Promise.reject(err);
     }
-    const result = run();
-    const settled = result.then(
-      () => undefined,
-      () => undefined,
-    );
+    // Publish the op into `#ops` BEFORE `run()` executes (the same deferred pattern as `#track`):
+    // `run()` can synchronously dispatch a handler (e.g. registerWorker draining an already-waiting
+    // job) that re-enters close() before `run()` returns. Were the op added only afterwards, that
+    // close() would see no pending op and free the engine under the still-running operation.
+    let settleOp!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      settleOp = resolve;
+    });
     this.#ops.add(settled);
-    void settled.then(() => {
+    let result: Promise<T>;
+    try {
+      result = run();
+    } catch (err) {
+      result = Promise.reject(err);
+    }
+    void result.then(
+      () => undefined,
+      () => undefined,
+    ).then(() => {
       this.#ops.delete(settled);
+      settleOp();
     });
     return result;
+  }
+
+  /** Shared shutdown admission for every public MUTATING entry point — the async {@link #op} gate
+   *  and the synchronous testkit drivers ({@link leaseJobs}, {@link createAgentInstance},
+   *  {@link updateAgentInstance}) alike — so none can change engine state once {@link close} has
+   *  begun. Reads and continuations of already-accepted operations are not gated here. */
+  #admit(): void {
+    if (this.#closing) {
+      throw new Error(
+        "WasmEngineClient: engine used after close() — the engine is shutting down and accepts no new operations",
+      );
+    }
   }
 
   /** A shutdown {@link AbortSignal} that aborts when {@link close} begins. The test kit threads it
@@ -1047,6 +1070,7 @@ export class WasmEngineClient implements EngineClient {
    *  `jobLeaseToken`). Use it for an agent job type that has NO registered worker, then settle the
    *  attempt with {@link completeLeasedJob} / {@link failLeasedJob}. */
   leaseJobs(jobType: string, maxJobs = 1): LeasedJob[] {
+    this.#admit();
     return this.#parseArray(
       this.#liveEngine.activateJobs(jobType, maxJobs, JOB_LOCK_MS, "urban-testkit", true),
     ).flatMap((raw) => {
@@ -1081,6 +1105,7 @@ export class WasmEngineClient implements EngineClient {
    *  CONFIGURATION). Returns the engine's parsed creation result (`agentInstanceKey`,
    *  `createdHistory`). Lets a test produce transcripts the agent reads above then observe. */
   createAgentInstance(request: Record<string, unknown>): Record<string, unknown> {
+    this.#admit();
     const out: unknown = JSON.parse(this.#liveEngine.createAgentInstance(JSON.stringify(request)));
     return isRecord(out) ? out : {};
   }
@@ -1092,6 +1117,7 @@ export class WasmEngineClient implements EngineClient {
     agentInstanceKey: string,
     request: Record<string, unknown>,
   ): Record<string, unknown> {
+    this.#admit();
     const out: unknown = JSON.parse(
       this.#liveEngine.updateAgentInstance(requireKey(agentInstanceKey, "agentInstanceKey"), JSON.stringify(request)),
     );

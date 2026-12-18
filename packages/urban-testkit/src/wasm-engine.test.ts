@@ -2032,3 +2032,44 @@ test("wasm: a self-closing handler's own suspended createInstance({ awaitComplet
     await engine.close();
   }
 });
+
+test("wasm: a handler that self-closes synchronously during registerWorker cannot free the engine before registration settles (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  const order: string[] = [];
+  let closing: Promise<void> | undefined;
+  try {
+    await engine.deployResources([oneTaskProcess("reg-reentry")]);
+    // The job is already waiting, so registering its worker dispatches the handler from inside
+    // registerWorker's own drain; the handler re-enters close() before its first await.
+    await engine.createInstance({ processDefinitionId: "reg-reentry" });
+    const registering = engine
+      .registerWorker("reg-reentry", () => {
+        closing ??= engine.close().then(() => {
+          order.push("closed");
+        });
+        return {};
+      })
+      .then(
+        () => order.push("registered"),
+        () => order.push("registration-rejected"),
+      );
+    await registering;
+    await closing;
+    assert.deepEqual(
+      order.slice(0, 1).map((o) => (o === "closed" ? o : "registration-settled")),
+      ["registration-settled"],
+      `close() must await the in-flight registration before free() (order: ${order.join(", ")})`,
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+test("wasm: synchronous testkit mutators are rejected once close() has begun (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  const closing = engine.close();
+  assert.throws(() => engine.leaseJobs("any"), /used after close\(\)/);
+  assert.throws(() => engine.createAgentInstance({}), /used after close\(\)/);
+  assert.throws(() => engine.updateAgentInstance("1", {}), /used after close\(\)/);
+  await closing;
+});

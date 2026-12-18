@@ -1785,8 +1785,13 @@ export class SdkEngineClient implements EngineClient {
     return {
       jobType,
       unsubscribe: async () => {
-        await this.stopWorker(worker);
+        // Hand the worker's drain to this caller BEFORE awaiting it (issue #449): a handler that
+        // awaits `app.stop()` keeps `stopGracefully` pending until it settles, and the workers
+        // module bounds THIS wait by its settlement deadline. Leaving the worker in `workers`
+        // would make `close()` await the very same draining handler a second time — unbounded —
+        // deadlocking a self-stopping handler's teardown.
         this.workers.delete(worker);
+        await this.stopWorker(worker);
       },
     };
   }
@@ -1871,8 +1876,12 @@ export class SdkEngineClient implements EngineClient {
   }
 
   async close(): Promise<void> {
-    for (const w of this.workers) await this.stopWorker(w);
-    this.workers.clear();
+    // Only workers nobody is already draining: an unsubscribed worker's (bounded) drain is owned by
+    // its unsubscribe caller, see `registerWorker`.
+    for (const w of [...this.workers]) {
+      this.workers.delete(w);
+      await this.stopWorker(w);
+    }
     try {
       // Also drain any REST-fallback worker the SDK started internally (its handle is
       // not the one we hold), which `stopWorker` above cannot reach.

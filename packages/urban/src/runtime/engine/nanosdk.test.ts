@@ -2289,3 +2289,37 @@ test("splitUserTaskVariableFilter keeps userTaskKey off the generated filter and
   assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "11", name: { $like: "a*" } }), /plain-string `name`/);
   assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "11", value: "1" }), /cannot be combined with value/);
 });
+
+test("close() does not re-await a worker whose unsubscribe is already draining (issue #449 self-stop)", async () => {
+  // A handler that awaits app.stop() keeps its worker's graceful stop pending; the module's bounded
+  // unsubscribe owns that wait. close() must not await the same draining worker a second time, or
+  // the self-stopping handler deadlocks teardown outside the settlement deadline.
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let gracefulStops = 0;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          gracefulStops++;
+          return draining;
+        },
+      };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  const sub = await engine.registerWorker("svc", () => ({}));
+  const unsubscribing = sub.unsubscribe();
+  const closed = await Promise.race([
+    engine.close().then(() => "closed"),
+    new Promise((resolve) => setTimeout(() => resolve("hung"), 200)),
+  ]);
+  assert.equal(closed, "closed");
+  assert.equal(gracefulStops, 1);
+  release();
+  await unsubscribing;
+});

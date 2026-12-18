@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.107.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.106.0...@nanobpm/urban-0.107.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** carry the viewer's IANA timezone to page datasources ([#724](https://github.com/nanobpm/nano-ide/issues/724)) ([2c3d1c5](https://github.com/nanobpm/nano-ide/commit/2c3d1c5e04db24bb008b0dd0adad1b0f60a858bc))
+
 ## [0.106.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.105.0...@nanobpm/urban-0.106.0) (2026-12-18)
 
 

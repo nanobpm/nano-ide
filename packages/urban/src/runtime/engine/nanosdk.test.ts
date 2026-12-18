@@ -19,6 +19,7 @@ import {
 } from "./nanosdk.ts";
 import { BpmnError } from "../core/host.ts";
 import { requireVar } from "../core/required-vars.ts";
+import { WorkerSettlementError } from "../core/modules/workers.ts";
 import { RETRY_LATER_UNTIL_VARIABLE, RetryLaterError } from "../core/retry-later.ts";
 import {
   assertDeployedWaitStateType,
@@ -2478,5 +2479,50 @@ for (const phase of ["stopAllWorkers", "close"] as const) {
     assert.equal(created, 0, "no SDK worker may be created once shutdown is sealed");
     release();
     await closing;
+  });
+}
+
+// A handler awaiting its own shutdown (app.stop() → engine.close()) keeps the drain that close()
+// awaits pending — through a per-worker stopGracefully() (external close draining the worker) or the
+// SDK's bulk stopAllWorkers() (worker already unsubscribed). Both must fail closed within the
+// settlement deadline instead of deadlocking, leave the transport open, and let a retry finish.
+for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
+  test(`close() bounds a ${via}() drain that waits on a handler awaiting close() (issue #449)`, async () => {
+    let engine!: SdkEngineClient;
+    let handlerJoin: Promise<unknown> | undefined;
+    let drainCalls = 0;
+    // The "handler": joins close() and only lets the drain finish once its close() call settled.
+    const drain = () => {
+      drainCalls++;
+      if (drainCalls > 1) return Promise.resolve(); // the handler is gone on retry
+      handlerJoin ??= engine.close().then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+      return handlerJoin.then(() => undefined);
+    };
+    let transportClosed = false;
+    const client = fakeSdkClient({
+      createJobWorker() {
+        return via === "stopGracefully"
+          ? { start() {}, stop() {}, stopGracefully: drain }
+          : { start() {}, stop() {} };
+      },
+      ...(via === "stopAllWorkers" ? { stopAllWorkers: drain } : {}),
+      close() {
+        transportClosed = true;
+      },
+    });
+    engine = new SdkEngineClient(client, () => {}, { settleTimeoutMs: 30 });
+    await engine.registerWorker("svc", () => ({}));
+    const outcome = await Promise.race([
+      engine.close().then(() => "closed", (e: unknown) => e),
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 500)),
+    ]);
+    assert.ok(outcome instanceof WorkerSettlementError, `expected a settlement error, got ${String(outcome)}`);
+    assert.ok((await handlerJoin) instanceof WorkerSettlementError, "the self-stopping handler is released too");
+    assert.equal(transportClosed, false, "the transport stays open while the handler may still use it");
+    await engine.close(); // retry: the drain has settled, so shutdown completes
+    assert.equal(transportClosed, true);
   });
 }

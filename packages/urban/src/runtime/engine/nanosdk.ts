@@ -72,6 +72,7 @@ import {
 } from "../core/form-contract.ts";
 import type { EngineSdkClient } from "./sdk.ts";
 import { isRecord } from "../core/guards.ts";
+import { DEFAULT_WORKER_SETTLE_TIMEOUT_MS, WorkerSettlementError } from "../core/modules/workers.ts";
 import { applyAmbientLineage } from "../core/lineage.ts";
 import { isNonRetryableError } from "../core/required-vars.ts";
 import { isRetryLaterError, planRetryLater, RETRY_LATER_UNTIL_VARIABLE, retryLaterHandlerVariables } from "../core/retry-later.ts";
@@ -1145,6 +1146,12 @@ export interface SdkEngineClientOptions {
    *  a preserved-retries failure would re-activate the job immediately in a hot loop, so
    *  retry-later fails closed to a normal, retry-consuming failure instead. */
   retryBackOff?: boolean;
+  /** Real-time bound on close()'s worker drain (issue #449). Defaults to
+   *  {@link DEFAULT_WORKER_SETTLE_TIMEOUT_MS}. A handler that awaits `app.stop()`/`engine.close()`
+   *  keeps its own drain (and the SDK's bulk `stopAllWorkers()`) pending, so an unbounded close
+   *  would deadlock; on expiry close() rejects with {@link WorkerSettlementError}, leaves the
+   *  transport open, and a later close() retries. */
+  settleTimeoutMs?: number;
 }
 
 /** Page size / page cap for the paged effective-variables read (#704). */
@@ -1173,7 +1180,11 @@ export class SdkEngineClient implements EngineClient {
     this.client = toOcaClient(client);
     this.log = log;
     this.retryBackOff = options.retryBackOff === true;
+    this.settleTimeoutMs = options.settleTimeoutMs ?? DEFAULT_WORKER_SETTLE_TIMEOUT_MS;
   }
+
+  /** Real-time bound on close()'s drain (see {@link SdkEngineClientOptions.settleTimeoutMs}). */
+  private readonly settleTimeoutMs: number;
 
   /**
    * The underlying oca-js client — the full Camunda orchestration-cluster
@@ -1895,7 +1906,8 @@ export class SdkEngineClient implements EngineClient {
     return this.closing;
   }
 
-  private async runClose(): Promise<void> {
+  /** Drain every live worker, seal admission, then the SDK's own (REST-fallback) workers. */
+  private async drainWorkers(): Promise<void> {
     // Only workers nobody is already draining: an unsubscribed worker's (bounded) drain is owned by
     // its unsubscribe caller, see `registerWorker`. Read the live set each step (no snapshot): a
     // worker unsubscribed while an earlier one drained has left it (its unsubscribe owns the drain),
@@ -1914,6 +1926,31 @@ export class SdkEngineClient implements EngineClient {
       await this.client.stopAllWorkers?.();
     } catch {
       /* no workers running / already stopped */
+    }
+  }
+
+  private async runClose(): Promise<void> {
+    // Every drain await below — per-worker stopGracefully() AND the SDK's bulk stopAllWorkers() —
+    // can wait on a handler that is itself awaiting this close (directly, or via app.stop()), so the
+    // whole drain is bounded fail-closed (issue #449): on expiry reject with a settlement error,
+    // keep the transport open (handlers are still alive), and drop the memoised promise so a later
+    // close() retries the remaining drain and the transport close.
+    const drain = this.drainWorkers();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), this.settleTimeoutMs);
+    });
+    try {
+      const outcome = await Promise.race([drain.then(() => "drained" as const), deadline]);
+      if (outcome === "timeout") {
+        this.closing = undefined;
+        throw new WorkerSettlementError(this.settleTimeoutMs, 1, {
+          message: `engine close() timed out after ${this.settleTimeoutMs}ms draining job workers ` +
+            "(a handler awaiting its own shutdown?); the transport was NOT closed",
+        });
+      }
+    } finally {
+      clearTimeout(timer);
     }
     try {
       await this.client.close?.();
@@ -1978,6 +2015,8 @@ export interface OcaEngineOptions {
    *  OAuth settings), merged under the address/token/transport keys this function derives.
    *  oca-js also reads `CAMUNDA_*` from the process environment itself. */
   config?: Record<string, string | undefined>;
+  /** Real-time bound on close()'s worker drain (see {@link SdkEngineClientOptions.settleTimeoutMs}). */
+  settleTimeoutMs?: number;
   /** Test seam: provide the SDK client factory instead of importing oca-js. */
   createClient?: (opts: { restAddress: string; token?: string; transport?: string }) => OcaClient | EngineSdkClient;
 }
@@ -2040,7 +2079,10 @@ export async function createOcaEngineClient(
     const createCamundaClient = await importOca();
     client = createCamundaClient({ config });
   }
-  return new SdkEngineClient(client, log, { retryBackOff: opts.retryBackOff ?? normalizeTransport(opts.transport) === "rest" });
+  return new SdkEngineClient(client, log, {
+    retryBackOff: opts.retryBackOff ?? normalizeTransport(opts.transport) === "rest",
+    ...(opts.settleTimeoutMs !== undefined ? { settleTimeoutMs: opts.settleTimeoutMs } : {}),
+  });
 }
 
 // ── Deprecated nano-sdk names (kept for one minor release so injecting apps don't break) ──

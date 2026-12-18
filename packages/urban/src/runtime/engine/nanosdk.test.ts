@@ -7,6 +7,8 @@ import {
   normalizeWaitStateType,
   requireProcessInstanceKey,
   SdkEngineClient,
+  userTaskSearchRequest,
+  variableSearchRequest,
   type OcaActivatedJob,
   type OcaClient,
   type OcaJobWorker,
@@ -2241,4 +2243,14 @@ test("effective-variables errors other than 501/404 propagate (#704)", async () 
     },
   });
   await assert.rejects(new SdkEngineClient(client).searchVariables({ processInstanceKey: "3", userTaskKey: "11" }), /boom/);
+});
+
+test("userTaskSearchRequest forwards the exact-match `name` filter verbatim (blank and padded)", () => {
+  assert.deepEqual(userTaskSearchRequest({ filter: { name: "" } }).filter, { name: "" });
+  assert.deepEqual(userTaskSearchRequest({ filter: { name: "  Review  " } }).filter, { name: "  Review  " });
+});
+
+test("variableSearchRequest keeps the legacy trim-and-drop-blank rule for `name`", () => {
+  assert.deepEqual(variableSearchRequest({ filter: { name: "  " } }).filter, {});
+  assert.deepEqual(variableSearchRequest({ filter: { name: "  total " } }).filter, { name: "total" });
 });

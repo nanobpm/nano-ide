@@ -509,10 +509,18 @@ const LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
   "elementInstanceKey",
   "scopeKey",
   "processDefinitionId",
-  "name",
   "status",
   "elementId",
   "role",
+]);
+
+/** A variable search additionally keeps the pre-#630 trimming of its bare-string `name` selector.
+ *  Scoped to that one operation on purpose: a user task's `name` is an exact string filter
+ *  upstream, so `name: ""` or a padded name must reach the engine verbatim, never widen into "no
+ *  filter" or match a different task. */
+const LEGACY_TRIMMED_VARIABLE_SELECTORS: ReadonlySet<string> = new Set([
+  ...LEGACY_TRIMMED_SELECTORS,
+  "name",
 ]);
 
 /** Normalize a generated search filter for the wire, generically over EVERY property (so no
@@ -520,12 +528,15 @@ const LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
  *  `undefined`/`null` value is dropped; a legacy selector ({@link LEGACY_TRIMMED_SELECTORS}) that
  *  is a bare string is trimmed and dropped when blank; every other value (strings included,
  *  numbers, booleans and advanced-operator objects `{ $gte, $in, … }`) passes through unchanged. */
-export function normalizeSearchFilter(filter: object | undefined): Record<string, unknown> {
+export function normalizeSearchFilter(
+  filter: object | undefined,
+  trimmedSelectors: ReadonlySet<string> = LEGACY_TRIMMED_SELECTORS,
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!filter) return out;
   for (const [name, value] of Object.entries(filter)) {
     if (value === undefined || value === null) continue;
-    if (typeof value === "string" && LEGACY_TRIMMED_SELECTORS.has(name)) {
+    if (typeof value === "string" && trimmedSelectors.has(name)) {
       const trimmed = value.trim();
       if (trimmed !== "") out[name] = trimmed;
       continue;
@@ -693,7 +704,7 @@ export function userTaskSearchRequest(
 export function variableSearchRequest(
   query: VariableSearchQuery | undefined,
 ): ReturnType<typeof searchRequest> {
-  return searchRequest(query, normalizeSearchFilter(query?.filter));
+  return searchRequest(query, normalizeSearchFilter(query?.filter, LEGACY_TRIMMED_VARIABLE_SELECTORS));
 }
 
 /** A variable search split on the urban-only `userTaskKey` selector (#704). `taskKey` is the

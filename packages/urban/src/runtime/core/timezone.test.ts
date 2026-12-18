@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { VIEWER_TIMEZONE_HEADER, canonicalTimeZone, hostTimeZone, isIanaTimeZone, localDay, viewerTimeZone } from "./timezone.ts";
 
@@ -11,7 +12,7 @@ const withHeader = (value?: string): { headers: Headers } => ({
 });
 
 test("#705: isIanaTimeZone accepts IANA names and rejects everything else", () => {
-  for (const ok of ["UTC", "Europe/Berlin", "America/Argentina/Buenos_Aires", "Asia/Kolkata", "Australia/Sydney"]) {
+  for (const ok of ["UTC", "Etc/GMT+10", "Etc/GMT-14", "Europe/Berlin", "America/Argentina/Buenos_Aires", "Asia/Kolkata", "Australia/Sydney"]) {
     assert.equal(isIanaTimeZone(ok), true, ok);
   }
   for (const bad of [
@@ -22,7 +23,8 @@ test("#705: isIanaTimeZone accepts IANA names and rejects everything else", () =
     "CET",
     "GMT",
     "PST8PDT",
-    "Etc/GMT+10",
+    "Etc/GMT+13",
+    "Etc/GMT+1x",
     "Europe/Berlin'; DROP TABLE x; --",
     "../../etc/passwd",
     "Europe/Berlin ",
@@ -88,4 +90,20 @@ test("#705: validation and formatting share one cached Intl.DateTimeFormat per z
   assert.equal(isIanaTimeZone(zone), true);
   assert.equal(localDay(Date.UTC(2026, 0, 2, 12), zone), "2026-01-02");
   assert.equal(constructed, 1);
+});
+
+test("#705: Etc/GMT±N zones (omitted by Intl.supportedValuesOf) are accepted for viewer and host", () => {
+  assert.equal(canonicalTimeZone("Etc/GMT+10"), "Etc/GMT+10");
+  assert.equal(canonicalTimeZone("Etc/UTC"), "UTC");
+  assert.equal(viewerTimeZone(withHeader("Etc/GMT+10")), "Etc/GMT+10");
+  // 2024-01-01T05:00Z is still 2023-12-31 at UTC-10.
+  assert.equal(localDay("2024-01-01T05:00:00Z", viewerTimeZone(withHeader("Etc/GMT+10"))), "2023-12-31");
+  // Host fallback under TZ=Etc/GMT+10 must bucket, not throw.
+  const script = `import { localDay, viewerTimeZone } from ${JSON.stringify(new URL("./timezone.ts", import.meta.url).href)};
+process.stdout.write(viewerTimeZone({ headers: new Headers() }) + " " + localDay("2024-01-01T05:00:00Z", viewerTimeZone({ headers: new Headers() })));`;
+  const out = execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+    env: { ...process.env, TZ: "Etc/GMT+10" },
+    encoding: "utf8",
+  });
+  assert.equal(out, "Etc/GMT+10 2023-12-31");
 });

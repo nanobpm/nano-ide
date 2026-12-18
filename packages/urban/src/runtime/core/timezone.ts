@@ -33,15 +33,21 @@ function canonicalZoneSet(): ReadonlySet<string> {
  *  Requires an `Area/Location` name (or exactly `UTC`), so ICU-only abbreviations and POSIX-style
  *  aliases (`EST`, `CET`, `PST8PDT`) and UTC offsets (`+05:00`) are rejected even though Intl
  *  accepts them. Links (`Asia/Kolkata`, `US/Eastern`) are canonicalised to the id Intl resolves
- *  them to, which must be in `Intl.supportedValuesOf('timeZone')`. */
+ *  them to, which must be in `Intl.supportedValuesOf('timeZone')` or an `Etc/GMT±N` fixed-offset zone. */
 export function canonicalTimeZone(value: unknown): string | null {
   if (typeof value !== "string" || value.length === 0 || value.length > 64) return null;
   if (value !== "UTC" && !(IANA_NAME.test(value) && value.includes("/"))) return null;
   const fmt = dayFormatter(value);
   if (fmt === null) return null;
   const canonical = fmt.resolvedOptions().timeZone;
-  return canonicalZoneSet().has(canonical) ? canonical : null;
+  return canonicalZoneSet().has(canonical) || ETC_OFFSET_ZONE.test(canonical) ? canonical : null;
 }
+
+// The IANA `Etc/GMT±N` fixed-offset zones are canonical tzdb ids (and valid PostgreSQL zone names)
+// but `Intl.supportedValuesOf('timeZone')` omits them, so they are admitted by shape after Intl has
+// resolved them. Intl itself rejects out-of-range offsets (`Etc/GMT+13`), so this never widens past
+// real zones.
+const ETC_OFFSET_ZONE = /^Etc\/GMT[+-]\d{1,2}$/;
 
 /** True when `value` is an IANA timezone name accepted by `canonicalTimeZone`. */
 export function isIanaTimeZone(value: unknown): value is string {

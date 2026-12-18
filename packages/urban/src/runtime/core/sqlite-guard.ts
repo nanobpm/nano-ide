@@ -112,6 +112,11 @@ function isDeniedStatement(stmt: SqlToken[]): boolean {
   return false;
 }
 
+/** Keywords after which a name followed by `(` is a TABLE/VIEW name (`INSERT INTO t(cols)`,
+ * `CREATE TABLE t (…)`, `REFERENCES t(id)`), never a function call. A `.` qualifier likewise marks
+ * a schema-qualified table: SQLite has no schema-qualified function calls. */
+const TABLE_NAME_CONTEXT: ReadonlySet<string> = new Set(["into", "table", "exists", "references", "view"]);
+
 /** Token-based policy check: true when `sql` contains a statement that attaches/detaches a
  * database, a `VACUUM … INTO` (any target), or
  * a CALL of `load_extension` (bare or quoted-identifier name followed by `(`). Identifiers and
@@ -120,7 +125,13 @@ export function isDeniedSql(sql: string): boolean {
   const toks = tokenizeSql(sql);
   for (let i = 0; i + 1 < toks.length; i += 1) {
     const t = toks[i];
+    const prev = toks[i - 1];
+    const tableName =
+      prev !== undefined &&
+      ((prev.kind === "punct" && prev.text === ".") ||
+        (prev.kind === "word" && TABLE_NAME_CONTEXT.has(prev.text.toLowerCase())));
     if (
+      !tableName &&
       (t.kind === "word" || t.kind === "ident") &&
       DENIED_FUNCTIONS.has(t.text.toLowerCase()) &&
       toks[i + 1].kind === "punct" &&

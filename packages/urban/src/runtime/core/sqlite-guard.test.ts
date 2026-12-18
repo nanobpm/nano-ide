@@ -72,6 +72,14 @@ test("isDeniedSql flags ATTACH/DETACH/load_extension but ignores literals and co
     "ALTER TABLE attach_x RENAME TO detach_x",
     "ALTER TABLE t ADD COLUMN attach_col TEXT",
     "SELECT 'x; ATTACH y' AS s",
+    // A TABLE named load_extension (table-name position before `(`) is not a function call.
+    "CREATE TABLE load_extension (id INTEGER)",
+    "CREATE TABLE IF NOT EXISTS load_extension (id INTEGER)",
+    'INSERT INTO "load_extension" (id) VALUES (1)',
+    "INSERT INTO main.load_extension(id) VALUES (1)",
+    "REPLACE INTO load_extension(id) VALUES (1)",
+    "CREATE TABLE r (x INT REFERENCES load_extension(id))",
+    "CREATE VIEW load_extension(a) AS SELECT 1",
   ]) {
     assert.equal(isDeniedSql(sql), false, sql);
   }
@@ -213,6 +221,8 @@ for (const forceLexical of [false, true]) {
       db.exec("ALTER TABLE attach_x RENAME TO detach_x");
       db.exec("ALTER TABLE detach_x ADD COLUMN load_extension_z INT");
       db.exec("VACUUM");
+      db.exec("CREATE TABLE load_extension (id INTEGER)");
+      db.exec('INSERT INTO "load_extension" (id) VALUES (1)');
       for (const sql of [
         `VACUUM INTO '${join(dir, "copy.db")}'`,
         `VACUUM INTO '${join(dir, "export", "copy.db")}'`,

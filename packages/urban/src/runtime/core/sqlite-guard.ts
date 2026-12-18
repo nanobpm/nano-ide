@@ -74,12 +74,19 @@ export function stripSqlLiteralsAndComments(sql: string): string {
   return out;
 }
 
-const DENIED_SQL = /\b(?:attach|detach)\b|\bload_extension\b/i;
+/** A statement (after an optional `EXPLAIN [QUERY PLAN]` prefix) that attaches/detaches a database,
+ * or `VACUUM … INTO` (which SQLite implements via SQLITE_ATTACH and which writes a new file). Only
+ * STATEMENT position counts, so `attach`/`detach` as column or table names stay valid. */
+const DENIED_STATEMENT = /^(?:explain\s+(?:query\s+plan\s+)?)?(?:(?:attach|detach)\b|vacuum\b[\s\S]*\binto\b)/i;
+/** A CALL of `load_extension` (an identifier of that name is not a call). */
+const DENIED_CALL = /\bload_extension\s*\(/i;
 
-/** Lexical fallback: true when `sql` (outside literals and comments) attaches/detaches a database
- * or references `load_extension`. */
+/** Lexical fallback: true when `sql` (outside literals and comments) attaches/detaches a database,
+ * runs `VACUUM … INTO`, or calls `load_extension(...)`. */
 export function isDeniedSql(sql: string): boolean {
-  return DENIED_SQL.test(stripSqlLiteralsAndComments(sql));
+  const stripped = stripSqlLiteralsAndComments(sql);
+  if (DENIED_CALL.test(stripped)) return true;
+  return stripped.split(";").some((stmt) => DENIED_STATEMENT.test(stmt.trim()));
 }
 
 /**
@@ -96,7 +103,7 @@ export function guardSqlite(native: object, inner: SqliteDb, forceLexical = fals
   }
   const check = (sql: string): void => {
     if (isDeniedSql(sql)) {
-      throw new Error("not authorized: ATTACH, DETACH and load_extension are denied on datasource connections");
+      throw new Error("not authorized: ATTACH, DETACH, VACUUM INTO and load_extension are denied on datasource connections");
     }
   };
   return {

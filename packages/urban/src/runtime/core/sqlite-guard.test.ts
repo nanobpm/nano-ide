@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync, constants } from "node:sqlite";
+import * as nodeSqlite from "node:sqlite";
 import {
   guardSqlite,
   isDeniedSql,
@@ -17,9 +17,10 @@ import { createNodeHost } from "../adapters/node.ts";
 import { openSqliteSource } from "./modules/datasource.ts";
 import type { SqliteDb } from "./host.ts";
 
-test("hardcoded SQLite action codes match node:sqlite constants", () => {
-  // Read structurally: the `@types/node` floor does not declare the authorizer constants yet.
-  const native: Record<string, unknown> = { ...constants };
+// Read through the namespace: older Node releases have no `constants` export (a named import would
+// stop this whole file loading) or lack the authorizer codes; only the parity check needs them.
+const native: Record<string, unknown> = { ...("constants" in nodeSqlite ? nodeSqlite.constants : {}) };
+test("hardcoded SQLite action codes match node:sqlite constants", { skip: native.SQLITE_ATTACH === undefined }, () => {
   assert.equal(SQLITE_OK, native.SQLITE_OK);
   assert.equal(SQLITE_DENY, native.SQLITE_DENY);
   assert.equal(SQLITE_ATTACH, native.SQLITE_ATTACH);
@@ -35,6 +36,10 @@ test("isDeniedSql flags ATTACH/DETACH/load_extension but ignores literals and co
     "SELECT load_extension('evil')",
     "SELECT LOAD_EXTENSION ('evil')",
     "SELECT 1; ATTACH 'x' AS y",
+    "EXPLAIN ATTACH 'x' AS y",
+    "VACUUM INTO '/outside/copy.db'",
+    "vacuum main into '/outside/copy.db'",
+    "SELECT 1; VACUUM INTO 'x.db'",
   ]) {
     assert.equal(isDeniedSql(sql), true, sql);
   }
@@ -47,6 +52,11 @@ test("isDeniedSql flags ATTACH/DETACH/load_extension but ignores literals and co
     "SELECT 'it''s attach' AS s",
     "SELECT attachment, detached FROM t",
     "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+    "CREATE TABLE events (attach TEXT, detach INTEGER)",
+    "SELECT attach, detach FROM events",
+    "INSERT INTO events (attach, detach) VALUES ('a', 1)",
+    "SELECT load_extension FROM t",
+    "VACUUM",
   ]) {
     assert.equal(isDeniedSql(sql), false, sql);
   }
@@ -56,10 +66,11 @@ const DENIED = [
   "ATTACH DATABASE ':memory:' AS other",
   "DETACH DATABASE main",
   "SELECT load_extension('nope')",
+  "VACUUM INTO 'copy.db'",
 ];
 
 function opened(forceLexical: boolean): SqliteDb {
-  const native = new DatabaseSync(":memory:");
+  const native = new nodeSqlite.DatabaseSync(":memory:");
   const inner: SqliteDb = {
     exec: (sql) => native.exec(sql),
     run: (sql, params = []) => {
@@ -79,10 +90,12 @@ for (const forceLexical of [false, true]) {
   test(`guardSqlite (${forceLexical ? "lexical fallback" : "native authorizer"}) denies ATTACH/DETACH/load_extension`, () => {
     const db = opened(forceLexical);
     for (const sql of DENIED) {
-      assert.throws(() => db.exec(sql), /not authorized/i, sql);
-      assert.throws(() => db.all(sql), /not authorized/i, sql);
+      assert.throws(() => db.exec(sql), /not authorized|authorization denied/i, sql);
+      assert.throws(() => db.all(sql), /not authorized|authorization denied/i, sql);
     }
     db.exec("CREATE TABLE t (v TEXT)");
+    db.exec("CREATE TABLE events (attach TEXT, detach INTEGER)");
+    assert.deepEqual(db.all("SELECT attach, detach FROM events"), []);
     db.run("INSERT INTO t (v) VALUES ('attach')");
     assert.deepEqual(db.all<{ v: string }>("SELECT v FROM t").map((r) => r.v), ["attach"]);
     db.close();
@@ -114,6 +127,18 @@ test("openSqliteSource refuses a path that escapes the project root through a sy
     await assert.rejects(openSqliteSource(host, root, "file:data/sub/app.db"), /outside the project root/);
     await assert.rejects(openSqliteSource(host, root, "file:link.db"), /outside the project root/);
     await assert.rejects(openSqliteSource(host, root, "file:/etc/app.db"), /not absolute/);
+    // `..` after a symlinked dir steps up from the link's TARGET, not lexically.
+    await mkdir(join(outside, "nested"));
+    await symlink(join(outside, "nested"), join(root, "dir"), "dir");
+    await symlink("dir/../escaped.db", join(root, "dotdot.db"), "file");
+    await assert.rejects(openSqliteSource(host, root, "file:dotdot.db"), /outside the project root/);
+    // On POSIX a backslash is a filename character: `project\\x` is a sibling, not a child.
+    if (process.platform !== "win32") {
+      const sibling = `${root}\\outside`;
+      await mkdir(sibling);
+      await symlink(join(sibling, "x.db"), join(root, "bs.db"), "file");
+      await assert.rejects(openSqliteSource(host, root, "file:bs.db"), /outside the project root/);
+    }
     // A normal in-root path still opens.
     const db = await openSqliteSource(host, root, "file:./app.db");
     db.close();

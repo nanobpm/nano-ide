@@ -159,8 +159,11 @@ export function resolveSqlitePath(root: string, url: string): string {
 /** True when canonical `child` is `parent` or lies beneath it. */
 function isWithin(parent: string, child: string): boolean {
   if (child === parent) return true;
-  const base = parent.replace(/[/\\]+$/, "");
-  return child.startsWith(`${base}/`) || child.startsWith(`${base}\\`);
+  // Compare with the canonical path's OWN separator: on POSIX a backslash is an ordinary filename
+  // character, so `/srv/app\\x` is a sibling of `/srv/app`, not inside it.
+  const sep = /^(?:[A-Za-z]:\\|\\\\)/.test(parent) ? "\\" : "/";
+  const base = parent.endsWith(sep) ? parent.slice(0, -1) : parent;
+  return child.startsWith(`${base}${sep}`);
 }
 
 /**

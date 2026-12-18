@@ -40,6 +40,11 @@ test("isDeniedSql flags ATTACH/DETACH/load_extension but ignores literals and co
     "VACUUM INTO '/outside/copy.db'",
     "vacuum main into '/outside/copy.db'",
     "SELECT 1; VACUUM INTO 'x.db'",
+    `SELECT "load_extension"('evil')`,
+    "SELECT `load_extension`('evil')",
+    "SELECT [load_extension]('evil')",
+    `SELECT "LOAD_EXTENSION" ('evil')`,
+    "SELECT load_extension/* c */('evil')",
   ]) {
     assert.equal(isDeniedSql(sql), true, sql);
   }
@@ -56,6 +61,9 @@ test("isDeniedSql flags ATTACH/DETACH/load_extension but ignores literals and co
     "SELECT attach, detach FROM events",
     "INSERT INTO events (attach, detach) VALUES ('a', 1)",
     "SELECT load_extension FROM t",
+    `SELECT "load_extension" FROM t`,
+    "SELECT 'load_extension'",
+    `SELECT "load_extension(" FROM t`,
     "VACUUM",
   ]) {
     assert.equal(isDeniedSql(sql), false, sql);
@@ -66,6 +74,8 @@ const DENIED = [
   "ATTACH DATABASE ':memory:' AS other",
   "DETACH DATABASE main",
   "SELECT load_extension('nope')",
+  `SELECT "load_extension"('nope')`,
+  "SELECT [load_extension]('nope')",
   "VACUUM INTO 'copy.db'",
 ];
 

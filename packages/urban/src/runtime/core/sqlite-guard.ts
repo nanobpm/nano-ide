@@ -28,11 +28,14 @@ export function sqliteAuthorizer(
   arg2: string | null,
 ): number {
   if (action === SQLITE_ATTACH || action === SQLITE_DETACH) return SQLITE_DENY;
-  if (action === SQLITE_FUNCTION && arg2 != null && arg2.toLowerCase() === "load_extension") {
+  if (action === SQLITE_FUNCTION && arg2 != null && DENIED_FUNCTIONS.has(arg2.toLowerCase())) {
     return SQLITE_DENY;
   }
   return SQLITE_OK;
 }
+
+/** Function names the policy denies (matched case-insensitively, quoted or not). */
+const DENIED_FUNCTIONS: ReadonlySet<string> = new Set(["load_extension"]);
 
 /** Strip string literals, quoted identifiers and comments from `sql`, replacing each with a space,
  * so the lexical check only sees SQL keywords/identifiers the parser would act on. */
@@ -53,19 +56,25 @@ export function stripSqlLiteralsAndComments(sql: string): string {
     } else if (c === "'" || c === '"' || c === "`" || c === "[") {
       const close = c === "[" ? "]" : c;
       i += 1;
+      let body = "";
       while (i < n) {
         if (sql[i] === close) {
           // A doubled quote is an escaped quote inside the literal (not for `[...]`).
           if (close !== "]" && sql[i + 1] === close) {
+            body += close;
             i += 2;
             continue;
           }
           i += 1;
           break;
         }
+        body += sql[i];
         i += 1;
       }
-      out += " ";
+      // A quoted IDENTIFIER (`"x"`, `` `x` ``, `[x]`) naming a denied function is kept unquoted, so
+      // `SELECT "load_extension"('x')` — which SQLite executes as a call — is still seen as one.
+      // Everything else quoted (string literals, other identifiers) is opaque to the check.
+      out += c !== "'" && DENIED_FUNCTIONS.has(body.toLowerCase()) ? ` ${body} ` : " ";
     } else {
       out += c;
       i += 1;

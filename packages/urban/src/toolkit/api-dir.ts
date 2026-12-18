@@ -8,8 +8,11 @@
 // rewrite would let `urban gen` scaffold into one directory while the runtime resolves delegates
 // from another (drift), and a `..` segment could escape the app root when later joined.
 
-/** The default directory operation delegates live in (mirrors the runtime's `api.dir` default). */
-export const DEFAULT_OPERATIONS_DIR = "operations";
+import { DEFAULT_API_DIR } from "../openapi/binding.ts";
+
+/** The default directory operation delegates live in — the runtime's `api.dir` default, derived
+ *  from the single binding module rather than restated here. */
+export const DEFAULT_OPERATIONS_DIR = DEFAULT_API_DIR;
 
 /**
  * Normalize an `api.dir` to a clean, app-relative directory segment (no leading/trailing slashes,

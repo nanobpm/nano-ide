@@ -14,6 +14,7 @@ import { resolveShapes, scanModelShapes } from "./derivers/shapes.ts";
 import { deriveApi } from "./derivers/api.ts";
 import { deriveSystemBrief } from "./derivers/system-brief.ts";
 import { parseSpec, sharedRequestBodySchemas } from "../openapi/spec.ts";
+import { readApiBinding } from "../openapi/binding.ts";
 import { deriveModels, type DerivedModels, type ModelError, MODEL_PROVENANCE } from "./models.ts";
 
 /** Minimal filesystem port. Node/Deno impls live in `fsio.ts`. */
@@ -194,7 +195,6 @@ async function collectAll(opts: GenOptions): Promise<{ artifacts: DerivedArtifac
   const manifestPath = join(root, opts.manifestFile ?? "nano.app.json");
   const manifest: ToolkitManifest & {
     models?: { processes?: string[]; workflows?: string[] };
-    api?: { spec?: string; dir?: string; eject?: boolean };
   } = JSON.parse(await io.readText(manifestPath));
 
   const artifacts: DerivedArtifact[] = [];
@@ -265,16 +265,14 @@ async function collectAll(opts: GenOptions): Promise<{ artifacts: DerivedArtifac
   }
 
   // 4. OpenAPI `api` binding → typed endpoint contracts (ADR 0058). Fail-closed: a declared spec
-  //    that is missing or malformed throws here so `urban gen`/`urban check` surfaces it. Trim the
-  //    spec path so benign whitespace matches the runtime's readApiBinding (no gen/runtime drift).
-  const specRef = typeof manifest.api?.spec === "string" ? manifest.api.spec.trim() : "";
-  if (!opts.modelsOnly && specRef.length > 0) {
-    const specText = await io.readText(join(root, specRef));
-    const opsDir = typeof manifest.api?.dir === "string" && manifest.api.dir.trim().length > 0
-      ? manifest.api.dir.trim()
-      : undefined;
+  //    that is missing or malformed throws here so `urban gen`/`urban check` surfaces it. The binding
+  //    is read through the runtime's own readApiBinding (defaults included) — no gen/runtime drift.
+  const apiBinding = readApiBinding(manifest);
+  if (!opts.modelsOnly && apiBinding) {
+    const specText = await io.readText(join(root, apiBinding.spec));
+    const opsDir = apiBinding.dir;
     const doc = parseSpec(specText);
-    artifacts.push(...deriveApi(doc, opsDir, manifest.api?.eject === true));
+    artifacts.push(...deriveApi(doc, opsDir, apiBinding.eject === true));
     // Non-fatal spec-hygiene: a requestBody schema reused by >1 operation can't be tightened into
     // per-operation discriminated variants — flag it so the author can split it (never fail gen).
     for (const { ref, operationIds } of sharedRequestBodySchemas(doc)) {

@@ -19,6 +19,7 @@ import { ANONYMOUS_CALLER, CSRF_FETCH_JS, CSRF_HEADER, type Caller } from "./aut
 import { MODULE_EXTENSION_CANDIDATES } from "../module-path.ts";
 import { html, json, normalizeRoutePath, type Route } from "../router.ts";
 import { resolveAppPath } from "./datasource.ts";
+import { type ApiBinding, DEFAULT_API_DIR, readApiBinding } from "../../../openapi/binding.ts";
 import {
   collectOperations,
   isSafeOperationId,
@@ -40,18 +41,8 @@ import {
   type ValidationIssue,
 } from "../../../openapi/spec.ts";
 
-/** The manifest `api` binding (ADR 0058). Mirrored locally until `@nanobpm/nano-app-schema`
- *  republishes with the `api` field folded into `AppManifest` (the schema PR lands first). */
-export interface ApiBinding {
-  spec: string;
-  dir?: string;
-  validateResponses?: "dev" | "always" | "never";
-  eject?: boolean;
-  /** Human API docs (Swagger UI). `true`/omitted → on at `/app/api-docs` (ADR 0058); `false` →
-   *  off; a string → a custom absolute route to mount the UI under. Spec-first apps get docs
-   *  for free — the UI reads the SAME OpenAPI document the runtime routes + validates from. */
-  docs?: boolean | string;
-}
+export type { ApiBinding } from "../../../openapi/binding.ts";
+export { readApiBinding } from "../../../openapi/binding.ts";
 
 /** The canonical, non-configurable mount prefix for an app's OpenAPI operations. Operations always
  *  live under `/app/api` so page actions, links, and any `callRoute` can name an operation path as a
@@ -263,30 +254,6 @@ export function resolveOperationHandler(mod: Record<string, unknown>): Operation
   return undefined;
 }
 
-export function readApiBinding(manifest: unknown): ApiBinding | undefined {
-  const raw = manifest && typeof manifest === "object" ? Reflect.get(manifest, "api") : undefined;
-  if (!raw || typeof raw !== "object") return undefined;
-  const spec = Reflect.get(raw, "spec");
-  if (typeof spec !== "string" || spec.trim().length === 0) return undefined;
-  const dir = Reflect.get(raw, "dir");
-  const validateResponses = Reflect.get(raw, "validateResponses");
-  const eject = Reflect.get(raw, "eject");
-  const docs = Reflect.get(raw, "docs");
-  // Trim benign manifest whitespace so it can't produce hard-to-diagnose path/import failures.
-  return {
-    spec: spec.trim(),
-    dir: typeof dir === "string" && dir.trim().length > 0 ? dir.trim() : undefined,
-    validateResponses:
-      validateResponses === "dev" || validateResponses === "always" || validateResponses === "never"
-        ? validateResponses
-        : undefined,
-    eject: eject === true,
-    // Docs default ON (spec-first apps get Swagger for free); `false` disables; a non-empty
-    // string overrides the route. Anything else (including whitespace) falls back to the default.
-    docs: docs === false ? false : typeof docs === "string" && docs.trim().length > 0 ? docs.trim() : true,
-  };
-}
-
 /** Resolve the api `base` + docs routing, in ONE place, so `mountApi` (which serves the docs) and
  *  `apiDocsPath` (which the pages surface links to) can never drift. The operation base is the fixed
  *  `/app/api` constant; only the docs route remains manifest-configurable. */
@@ -381,7 +348,7 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
   // logic here. The spec JSON is served under the docs path so the operations namespace stays
   // purely operations.
   const { base, docsEnabled, docsBase } = resolveApiRoutes(binding);
-  const dir = binding.dir ?? "operations";
+  const dir = binding.dir ?? DEFAULT_API_DIR;
   const surfaceEject = binding.eject === true;
   const specRoutePath = `${docsBase}/openapi.json`;
   // Fallback values for the RAW served spec + docs page. The interactive Swagger UI computes

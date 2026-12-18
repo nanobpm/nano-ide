@@ -4,6 +4,9 @@ import {
   collectOperations,
   collectMcpToolProjection,
   diffMcpToolProjection,
+  duplicateOperationIds,
+  operationsWithoutResponse,
+  specCoherenceIssues,
   evaluateSecurity,
   findAllToolSchemaViolations,
   findSchemaRefLeaks,
@@ -1025,4 +1028,66 @@ test("x-urban-required-role: absent → no gate; valid → roles; malformed → 
   for (const bad of [{ role: "operator" }, [123], [], "", "  ", ["ok", ""], null, true, 7]) {
     assert.throws(() => collectOperations(docWith(bad)), /x-urban-required-role/, JSON.stringify(bad));
   }
+});
+
+test("duplicateOperationIds lists each operationId declared by more than one operation", () => {
+  const d: OpenApiDoc = JSON.parse(JSON.stringify({
+    openapi: "3.1.0",
+    paths: {
+      "/a": { get: { operationId: "dup", responses: { "200": { description: "ok" } } } },
+      "/b": { post: { operationId: "dup", responses: { "200": { description: "ok" } } }, get: { operationId: "solo", responses: { "200": { description: "ok" } } } },
+    },
+  }));
+  assert.deepEqual(duplicateOperationIds(d), ["dup"]);
+});
+
+test("operationsWithoutResponse flags operations with missing or empty responses", () => {
+  const d: OpenApiDoc = JSON.parse(JSON.stringify({
+    openapi: "3.1.0",
+    paths: {
+      "/a": { get: { operationId: "a" }, post: { operationId: "b", responses: {} } },
+      "/c": { get: { operationId: "c", responses: { "204": { description: "none" } } } },
+    },
+  }));
+  assert.deepEqual(operationsWithoutResponse(d), ["GET /a", "POST /a"]);
+});
+
+test("specCoherenceIssues aggregates every coherence lint and is empty for a coherent spec", () => {
+  const coherent: OpenApiDoc = JSON.parse(JSON.stringify({
+    openapi: "3.1.0",
+    paths: { "/a": { get: { operationId: "a", responses: { "200": { description: "ok" } } } } },
+  }));
+  assert.deepEqual(specCoherenceIssues(coherent), []);
+  const bad: OpenApiDoc = JSON.parse(JSON.stringify({
+    openapi: "3.1.0",
+    paths: {
+      "/a/{id}": { get: { operationId: "x" } },
+      "/b": { get: { operationId: "x", responses: { "200": { description: "ok" } } }, post: { responses: { "200": { description: "ok" } } } },
+    },
+  }));
+  const rules = specCoherenceIssues(bad).map((i) => i.rule).sort();
+  assert.deepEqual(rules, ["duplicate-operation-id", "operation-without-id", "operation-without-response", "undeclared-path-param"]);
+});
+
+test("operationsWithoutResponse flags a responses map holding only extension keys", () => {
+  const d: OpenApiDoc = JSON.parse(JSON.stringify({
+    openapi: "3.1.0",
+    paths: { "/a": { get: { operationId: "a", responses: { "x-note": "metadata only" } } } },
+  }));
+  assert.deepEqual(operationsWithoutResponse(d), ["GET /a"]);
+});
+
+test("specCoherenceIssues keeps accumulated findings when an operation-collecting lint throws", () => {
+  const d: OpenApiDoc = JSON.parse(JSON.stringify({
+    openapi: "3.1.0",
+    paths: {
+      "/a": { get: { operationId: "a", "x-cli": false } },
+      "/b": { get: { operationId: "a", responses: { "200": { description: "ok" } } } },
+    },
+  }));
+  const rules = specCoherenceIssues(d).map((i) => i.rule);
+  assert.ok(rules.includes("duplicate-operation-id"), rules.join(","));
+  assert.ok(rules.includes("operation-without-response"), rules.join(","));
+  assert.ok(rules.includes("invalid-spec"), rules.join(","));
+  assert.equal(rules.filter((r) => r === "invalid-spec").length, 1, "one throw reported once, not per lint");
 });

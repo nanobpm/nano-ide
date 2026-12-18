@@ -14,6 +14,7 @@ import {
 } from "./scaffold/workers.ts";
 import { planOperationScaffold } from "./scaffold/operations.ts";
 import { parseSpec } from "../openapi/spec.ts";
+import { readApiBinding } from "../openapi/binding.ts";
 
 /**
  * Detect the indentation of a JSON document from its first indented line, so a rewrite can
@@ -187,14 +188,11 @@ export async function scaffoldOperations(opts: ScaffoldOptions): Promise<Operati
   const manifestPath = joinPath(root, manifestFile);
 
   const manifest: ScaffoldManifest = JSON.parse(await io.readText(manifestPath));
-  const specRef = typeof manifest.api?.spec === "string" ? manifest.api.spec.trim() : "";
-  if (specRef.length === 0) return { outcomes: [], write };
+  const binding = readApiBinding(manifest);
+  if (!binding) return { outcomes: [], write };
 
-  const specText = await io.readText(joinPath(root, specRef));
-  const dir =
-    typeof manifest.api?.dir === "string" && manifest.api.dir.trim().length > 0
-      ? manifest.api.dir.trim()
-      : undefined;
+  const specText = await io.readText(joinPath(root, binding.spec));
+  const dir = binding.dir;
   const plans = planOperationScaffold(parseSpec(specText), dir);
 
   const outcomes: OperationStubOutcome[] = [];

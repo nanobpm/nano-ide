@@ -844,19 +844,91 @@ export function sharedSecretSchemeName(doc: OpenApiDoc): string | undefined {
  * fails loudly on an incoherent spec instead of shipping a mis-dispatching registry.
  */
 export function assertUniqueOperationIds(doc: OpenApiDoc): void {
-  const seen = new Set<string>();
-  const duplicates = new Set<string>();
-  for (const op of collectOperations(doc)) {
-    if (seen.has(op.operationId)) duplicates.add(op.operationId);
-    seen.add(op.operationId);
-  }
-  if (duplicates.size > 0) {
-    const list = [...duplicates].sort().join(", ");
+  const duplicates = duplicateOperationIds(doc);
+  if (duplicates.length > 0) {
     throw new Error(
-      `OpenAPI spec declares duplicate operationId(s): ${list}. Each operationId must be unique — ` +
+      `OpenAPI spec declares duplicate operationId(s): ${duplicates.join(", ")}. Each operationId must be unique — ` +
         "it names the delegate module and the generated controller registry key.",
     );
   }
+}
+
+/** The operationIds declared by more than one operation (sorted, each listed once) — the coherence
+ *  lint behind {@link assertUniqueOperationIds}, distinct from the api deriver's duplicate
+ *  TypeScript-type guard. Walks the raw document so a duplicate is caught regardless of safety. */
+export function duplicateOperationIds(doc: OpenApiDoc): string[] {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  const paths = doc.paths ?? {};
+  for (const path of Object.keys(paths)) {
+    const item = paths[path];
+    if (!isRecord(item)) continue;
+    for (const method of HTTP_METHODS) {
+      const opRaw = item[method];
+      if (!isRecord(opRaw) || typeof opRaw.operationId !== "string" || opRaw.operationId.length === 0) continue;
+      if (seen.has(opRaw.operationId)) duplicates.add(opRaw.operationId);
+      seen.add(opRaw.operationId);
+    }
+  }
+  return [...duplicates].sort();
+}
+
+/** "METHOD path" pointers for every operation that declares no response (a missing, non-object or
+ *  empty `responses` map). OpenAPI requires at least one response per operation; without one the
+ *  deriver can't type a result and the runtime can't validate one. */
+export function operationsWithoutResponse(doc: OpenApiDoc): string[] {
+  const out: string[] = [];
+  const paths = doc.paths ?? {};
+  for (const path of Object.keys(paths).sort()) {
+    const item = paths[path];
+    if (!isRecord(item)) continue;
+    for (const method of HTTP_METHODS) {
+      const opRaw = item[method];
+      if (!isRecord(opRaw)) continue;
+      // Count responses via the canonical enumeration so an extension-only map (`x-*` keys) is
+      // reported too — it documents no response.
+      if (!isRecord(opRaw.responses) || collectResponseSchemas(opRaw.responses).length === 0) {
+        out.push(`${method.toUpperCase()} ${path}`);
+      }
+    }
+  }
+  return out;
+}
+
+/** One coherence-lint finding: the lint `rule` that fired and a human-readable `message`. */
+export interface SpecCoherenceIssue {
+  rule: string;
+  message: string;
+}
+
+/**
+ * Layer 2b of the ADR 0059 validation gate: every coherence lint over a parsed spec, as one flat
+ * list. The single aggregation `urban check` (and any editor-side validator) runs — pure and
+ * browser-safe, so on-save diagnostics can match the CLI exactly. Empty when the spec is coherent.
+ */
+export function specCoherenceIssues(doc: OpenApiDoc): SpecCoherenceIssue[] {
+  const issues: SpecCoherenceIssue[] = [];
+  // Each lint runs isolated: a lint that throws (e.g. one built on `collectOperations`, which rejects
+  // invalid operation metadata) becomes an `invalid-spec` finding instead of discarding the others.
+  const run = (lint: () => SpecCoherenceIssue[]): void => {
+    try {
+      issues.push(...lint());
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (!issues.some((i) => i.rule === "invalid-spec" && i.message === message)) issues.push({ rule: "invalid-spec", message });
+    }
+  };
+  run(() => duplicateOperationIds(doc).map((id) => ({ rule: "duplicate-operation-id", message: `operationId "${id}" is declared by more than one operation` })));
+  run(() => operationsWithoutResponse(doc).map((op) => ({ rule: "operation-without-response", message: `${op} declares no responses` })));
+  run(() => operationsWithoutId(doc).map((op) => ({ rule: "operation-without-id", message: `${op} declares no operationId` })));
+  run(() => operationsWithUnsafeId(doc).map((op) => ({ rule: "unsafe-operation-id", message: `${op} has an operationId that is not a safe path segment` })));
+  run(() =>
+    undeclaredPathParams(doc).map((p) => ({ rule: "undeclared-path-param", message: `${p} is a path-template parameter with no declared \`in: path\` parameter` })),
+  );
+  run(() =>
+    undeclaredSecuritySchemes(doc).map((s) => ({ rule: "undeclared-security-scheme", message: `security scheme ${s} is not declared in components.securitySchemes` })),
+  );
+  return issues;
 }
 
 /** Groups of operationIds that name the SAME requestBody schema `$ref` as their JSON body,

@@ -341,12 +341,16 @@ function newestSourceMtime(dir) {
  */
 export function isBuildFresh(ws) {
 	if (!ws.hasBuild || !ws.output) return true;
-	// A build that failed may still have emitted output (tsc without
-	// noEmitOnError): its timestamp proves nothing until a build succeeds.
-	if (existsSync(buildFailedMarker(ws))) return false;
 	const out = join(ws.dir, ws.output);
 	if (!existsSync(out)) return false;
-	return statSync(out).mtimeMs >= newestSourceMtime(ws.dir);
+	const outMtime = statSync(out).mtimeMs;
+	// A runner build that failed may still have emitted output (tsc without
+	// noEmitOnError). The marker is written after that build, so output not
+	// rewritten since is untrusted; output written later (e.g. an explicit
+	// `npm run build` that succeeded) supersedes the marker.
+	const marker = buildFailedMarker(ws);
+	if (existsSync(marker) && outMtime <= statSync(marker).mtimeMs) return false;
+	return outMtime >= newestSourceMtime(ws.dir);
 }
 
 /**

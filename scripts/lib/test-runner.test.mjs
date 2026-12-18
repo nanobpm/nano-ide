@@ -367,3 +367,24 @@ test("ensureBuilds: a failed build that emitted output is not trusted as fresh n
 		assert.deepEqual(run(), { ok: true, built: [] });
 	});
 });
+
+test("ensureBuilds: a successful explicit build after a failed runner build clears the failure (TEST_BUILD=0)", async () => {
+	await withTmp((dir) => {
+		const { run } = fakeRepo(dir);
+		const pkgA = join(dir, "packages", "a");
+		const src = join(pkgA, "src", "index.js");
+		writeFileSync(src, "BROKEN");
+		const past = new Date(Date.now() - 30_000);
+		utimesSync(src, past, past);
+		assert.equal(run().ok, false);
+		// The user fixes the source and runs `npm run build` themselves (not via the runner).
+		writeFileSync(src, "fixed");
+		utimesSync(src, past, past);
+		const later = new Date(Date.now() + 5_000);
+		for (const p of ["a", "b"]) {
+			execFileSync(process.execPath, ["build.cjs"], { cwd: join(dir, "packages", p), stdio: "ignore" });
+			utimesSync(join(dir, "packages", p, "dist", "index.js"), later, later);
+		}
+		assert.deepEqual(run({ TEST_BUILD: "0" }), { ok: true, built: [] });
+	});
+});

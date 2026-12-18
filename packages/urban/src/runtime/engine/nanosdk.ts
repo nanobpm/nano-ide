@@ -1896,6 +1896,11 @@ export class SdkEngineClient implements EngineClient {
    *  close() never closes the transport while an earlier call's close-owned drain is pending. */
   private closing: Promise<void> | undefined;
 
+  /** The single drain of the live worker set, kept across a timed-out close() so a retry awaits
+   *  the SAME outstanding drain (its workers already left `workers`) instead of starting a fresh,
+   *  empty one that would close the transport under a still-running handler (issue #449). */
+  private draining: Promise<void> | undefined;
+
   /** Set once close() has drained the live worker set; registerWorker() rejects from then on. */
   private sealed = false;
 
@@ -1935,7 +1940,8 @@ export class SdkEngineClient implements EngineClient {
     // whole drain is bounded fail-closed (issue #449): on expiry reject with a settlement error,
     // keep the transport open (handlers are still alive), and drop the memoised promise so a later
     // close() retries the remaining drain and the transport close.
-    const drain = this.drainWorkers();
+    this.draining ??= this.drainWorkers();
+    const drain = this.draining;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), this.settleTimeoutMs);

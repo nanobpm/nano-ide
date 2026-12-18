@@ -2526,3 +2526,43 @@ for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
     assert.equal(transportClosed, true);
   });
 }
+
+// A close() retry after a timed-out first close must not forget the outstanding drain: the worker
+// left the live set when the first close started draining it, so a fresh drain would find nothing
+// and close the transport/data layer under a still-running handler (issue #449).
+for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
+  test(`a close() retry awaits the timed-out ${via}() drain before closing the transport (issue #449)`, async () => {
+    let finishHandler!: () => void;
+    const handlerRunning = new Promise<void>((resolve) => {
+      finishHandler = resolve;
+    });
+    let handlerDone = false;
+    void handlerRunning.then(() => {
+      handlerDone = true;
+    });
+    const drain = () => handlerRunning;
+    let closedWhileHandlerRunning: boolean | undefined;
+    const client = fakeSdkClient({
+      createJobWorker() {
+        return via === "stopGracefully"
+          ? { start() {}, stop() {}, stopGracefully: drain }
+          : { start() {}, stop() {} };
+      },
+      ...(via === "stopAllWorkers" ? { stopAllWorkers: drain } : {}),
+      close() {
+        closedWhileHandlerRunning = !handlerDone;
+      },
+    });
+    const engine = new SdkEngineClient(client, () => {}, { settleTimeoutMs: 20 });
+    await engine.registerWorker("svc", () => ({}));
+    await assert.rejects(engine.close(), WorkerSettlementError);
+    const retry = engine.close().then(() => "closed", (e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(closedWhileHandlerRunning, undefined, "the retry must not close while the handler runs");
+    finishHandler();
+    // The retry may itself time out first; keep retrying until the drain is observed settled.
+    let outcome = await retry;
+    while (outcome !== "closed") outcome = await engine.close().then(() => "closed", (e: unknown) => e);
+    assert.equal(closedWhileHandlerRunning, false, "the transport closes only after the handler finished");
+  });
+}

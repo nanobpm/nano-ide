@@ -48,7 +48,6 @@ import {
   type ElementInstanceWaitStateFilter,
   type EngineJob,
   isBpmnError,
-  isNonRetryableError,
   isRetryLaterError,
   planRetryLater,
   RETRY_LATER_UNTIL_VARIABLE,
@@ -64,6 +63,7 @@ import {
   type VariableSummary,
   type WorkerSubscription,
 } from "@nanobpm/urban/runtime";
+import * as urbanRuntime from "@nanobpm/urban/runtime";
 import { applyOutcome, MockWorkerBuilder } from "./worker-mock.ts";
 
 // `ProcessInstanceState` and the wasm→state projection
@@ -1707,7 +1707,7 @@ export class WasmEngineClient implements EngineClient {
       jobKey,
       // A non-retryable error (e.g. a missing required variable, issue #154) re-fails identically
       // on redelivery — park it as an incident now, exactly as the live SDK adapter does.
-      isNonRetryableError(err) ? 0 : Math.max(0, retries - 1),
+      isNonRetryable(err) ? 0 : Math.max(0, retries - 1),
       err instanceof Error ? err.message : String(err),
     );
   }
@@ -2056,4 +2056,14 @@ export function parseForm(
     ...(typeof body.version === "number" ? { version: body.version } : {}),
     schema,
   };
+}
+
+/**
+ * `isNonRetryableError` is resolved through the namespace (not a named import) so the testkit still
+ * loads against an `@nanobpm/urban` inside its peer range that predates the helper (issue #154).
+ * Such an Urban never throws a non-retryable error, so treating every error as retryable is exact.
+ */
+function isNonRetryable(err: unknown): boolean {
+  const guard: unknown = Reflect.get(urbanRuntime, "isNonRetryableError");
+  return typeof guard === "function" && guard(err) === true;
 }

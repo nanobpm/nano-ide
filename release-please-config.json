@@ -45,6 +45,9 @@
     "packages/app-workflow": {
       "component": "@nanobpm/nano-ide-app-workflow"
     },
+    "packages/components-agents": {
+      "component": "@nanobpm/nano-ide-components-agents"
+    },
     "packages/connector-slack": {
       "component": "@nanobpm/nano-ide-connector-slack"
     },

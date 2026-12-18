@@ -36,6 +36,7 @@ scoped `@nanobpm/*`; the `create-urban-app` scaffolder is unscoped):
 | `@nanobpm/nano-ide-theme-synthwave` | theme | Synthwave '84 neon console theme |
 | `@nanobpm/nano-ide-trigger-mqtt` | trigger | MQTT event trigger — start processes from broker messages |
 | `@nanobpm/nano-ide-connector-slack` | trigger | Slack connector pack — outbound "Send Slack Message" worker + inbound Slack events/slash-command trigger source (ADR 0033/0050) |
+| `@nanobpm/nano-ide-components-agents` | app (components) | Agent components — palette element templates for c8ctl-plugin-nano agent job workers (ADR 0033) |
 
 ## Libraries
 Published libraries + tooling — no `nano-ide.ext.json`, not installed as packs.

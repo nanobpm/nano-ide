@@ -1,0 +1,16 @@
+{
+  "id": "nano-ide-components-agents",
+  "kind": "app",
+  "displayName": "Agent Components",
+  "icon": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='11' fill='#2563eb'/><text x='12' y='16' font-family='sans-serif' font-size='9' font-weight='700' text-anchor='middle' fill='#ffffff'>AG</text></svg>",
+  "components": [
+    "components/senior-code-review.json",
+    "components/principal-architect.json",
+    "components/junior-implement.json",
+    "components/decider-approve.json",
+    "components/rust-coding-agent.json",
+    "components/python-coding-agent.json",
+    "components/agent-task.json",
+    "components/agent-task-custom.json"
+  ]
+}

@@ -341,7 +341,7 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
           describe.workers = w.describe?.();
           // Connector-pack workers share the `workers` flag: same lifecycle, same
           // engine, distinguished only by a `connector` field on the declaration.
-          const c = await mountConnectors(ctx, api);
+          const c = await mountConnectors(ctx, api, { settleTimeoutMs: opts.workerSettleTimeoutMs });
           mounted.push(c);
           if (c.jobTypes.length > 0) describe.connectors = c.describe?.();
         }

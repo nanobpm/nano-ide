@@ -78,9 +78,11 @@ function dayFormatter(zone: string): Intl.DateTimeFormat | null {
   return fmt;
 }
 
-/** The host process zone — the fallback when the viewer's zone is absent or invalid. */
+/** The host process zone — the fallback when the viewer's zone is absent or invalid. Validated
+ *  like a viewer zone: a host configured with a non-IANA zone (POSIX `PST8PDT`, `EST5EDT`) would
+ *  otherwise leak an id `localDay` rejects, so it degrades to `UTC`. */
 export function hostTimeZone(): string {
-  return new Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return canonicalTimeZone(new Intl.DateTimeFormat().resolvedOptions().timeZone) ?? "UTC";
 }
 
 /** The validated viewer timezone carried by `req` (its `x-nano-timezone` header), else the host

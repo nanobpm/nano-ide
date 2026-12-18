@@ -108,3 +108,18 @@ process.stdout.write(viewerTimeZone({ headers: new Headers() }) + " " + localDay
   });
   assert.equal(out, "Etc/GMT+10 2023-12-31");
 });
+
+test("#705: a non-IANA host zone (POSIX PST8PDT/EST5EDT) falls back to UTC so localDay never throws", () => {
+  assert.equal(isIanaTimeZone(hostTimeZone()), true, "in-process host zone is always IANA-acceptable");
+  const script = `import { hostTimeZone, localDay, viewerTimeZone } from ${JSON.stringify(new URL("./timezone.ts", import.meta.url).href)};
+const z = viewerTimeZone({ headers: new Headers() });
+process.stdout.write(hostTimeZone() + " " + z + " " + localDay("2024-01-01T05:00:00Z", z));`;
+  for (const tz of ["PST8PDT", "EST5EDT"]) {
+    // Spawn `node` explicitly: under `deno test`, `process.execPath` is Deno, which rejects these Node-only flags.
+    const out = execFileSync("node", ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+      env: { ...process.env, TZ: tz },
+      encoding: "utf8",
+    });
+    assert.equal(out, "UTC UTC 2024-01-01", `TZ=${tz}`);
+  }
+});

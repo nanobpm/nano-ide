@@ -2020,9 +2020,59 @@ test("searchVariables with a userTaskKey reads the task's effective variables (#
   });
   const engine = new SdkEngineClient(client);
   const rows = await engine.searchVariables({ processInstanceKey: "3", userTaskKey: "11" });
-  assert.deepEqual(seen, [{ userTaskKey: "11" }, { consistency: { waitUpToMs: 0 } }]);
+  assert.deepEqual(seen, [{ userTaskKey: "11", page: { from: 0, limit: 100 } }, { consistency: { waitUpToMs: 0 } }]);
   assert.deepEqual(rows.map((r) => [r.name, r.scopeKey]), [["top", "3"], ["label", "6"]]);
   seen.length = 0;
   await engine.searchVariables({ userTaskKey: "11", name: "label" });
-  assert.deepEqual(seen[0], { userTaskKey: "11", filter: { name: "label" } });
+  assert.deepEqual(seen[0], { userTaskKey: "11", filter: { name: "label" }, page: { from: 0, limit: 100 } });
+});
+
+test("effective-variables read walks every offset page (#704)", async () => {
+  const pages: unknown[] = [];
+  const rows = Array.from({ length: 205 }, (_, i) => ({
+    variableKey: String(i + 1), name: `v${i}`, value: "1", scopeKey: "3", processInstanceKey: "3", isTruncated: false,
+  }));
+  const client = fakeSdkClient({
+    async searchUserTaskEffectiveVariables(input) {
+      const from = typeof input.page?.from === "number" ? input.page.from : 0;
+      const limit = typeof input.page?.limit === "number" ? input.page.limit : 0;
+      const page = { from, limit };
+      pages.push(page);
+      return { items: rows.slice(page.from, page.from + page.limit), page: { totalItems: rows.length } };
+    },
+  });
+  const out = await new SdkEngineClient(client).searchVariables({ userTaskKey: "11" });
+  assert.equal(out.length, 205);
+  assert.deepEqual(pages, [{ from: 0, limit: 100 }, { from: 100, limit: 100 }, { from: 200, limit: 100 }]);
+});
+
+for (const status of [501, 404]) {
+  test(`effective-variables ${status} falls back to the flat process-instance search (#704)`, async () => {
+    const flat: unknown[] = [];
+    const client = fakeSdkClient({
+      async searchUserTaskEffectiveVariables() {
+        throw Object.assign(new Error("not implemented"), { status });
+      },
+      async searchVariables(input) {
+        flat.push(input);
+        return { items: [{ variableKey: "1", name: "top", value: "1", scopeKey: "3", processInstanceKey: "3", isTruncated: false }] };
+      },
+    });
+    const engine = new SdkEngineClient(client);
+    const rows = await engine.searchVariables({ processInstanceKey: "3", userTaskKey: "11" });
+    assert.deepEqual(rows.map((r) => r.name), ["top"]);
+    assert.deepEqual(flat, [{ filter: { processInstanceKey: "3", scopeKey: "3" } }]);
+    // No instance to bound the fallback: fail closed rather than list every instance's variables.
+    assert.deepEqual(await engine.searchVariables({ userTaskKey: "11" }), []);
+    assert.equal(flat.length, 1);
+  });
+}
+
+test("effective-variables errors other than 501/404 propagate (#704)", async () => {
+  const client = fakeSdkClient({
+    async searchUserTaskEffectiveVariables() {
+      throw Object.assign(new Error("boom"), { status: 500 });
+    },
+  });
+  await assert.rejects(new SdkEngineClient(client).searchVariables({ processInstanceKey: "3", userTaskKey: "11" }), /boom/);
 });

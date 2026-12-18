@@ -769,6 +769,16 @@ test("EngineClient seam: searchVariables({ userTaskKey }) reads the task's own s
       const label = byName.get("label");
       assert.ok(label === '"A"' || label === '"B"', `the sub-process scope wins the name clash, got ${label}`);
       seen.push(String(label));
+      // scopeKey filters the RESOLVED rows: asking for the process scope must not resurrect
+      // the shadowed process-level `label`.
+      assert.deepEqual(
+        await engine.searchVariables({ processInstanceKey, userTaskKey: task.userTaskKey, scopeKey: processInstanceKey, name: "label" }),
+        [],
+        "a shadowed outer variable is not returned by a scopeKey selector",
+      );
+      const top = await engine.searchVariables({ userTaskKey: task.userTaskKey, scopeKey: processInstanceKey });
+      assert.ok(top.every((v) => v.scopeKey === processInstanceKey), "only process-scope rows");
+      assert.ok(top.some((v) => v.name === "top") && !top.some((v) => v.name === "label"));
     }
     assert.deepEqual(seen.sort(), ['"A"', '"B"'], "each parallel instance sees its own value — no sibling leak");
 

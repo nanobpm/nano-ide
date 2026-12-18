@@ -926,7 +926,9 @@ export class WasmEngineClient implements EngineClient {
       // process-instance key when the engine omits `scopeKey`, matching `SdkEngineClient`.
       const scopeKey = presentKey(row.scopeKey) ?? processInstanceKey;
       if (wantInstanceKey !== undefined && processInstanceKey !== wantInstanceKey) continue;
-      if (wantScopeKey !== undefined && scopeKey !== wantScopeKey) continue;
+      // With a task selector, `scopeKey` filters the RESOLVED (nearest-wins) rows below, so a
+      // shadowed outer variable is not resurrected by asking for its scope (SdkEngineClient parity).
+      if (chain === undefined && wantScopeKey !== undefined && scopeKey !== wantScopeKey) continue;
       if (wantName !== undefined && name !== wantName) continue;
       // The engine serializes `value` as a JSON string; keep a string as-is, otherwise JSON-encode
       // so the field is always a string the caller can `JSON.parse` (parity with `SdkEngineClient`).
@@ -952,7 +954,9 @@ export class WasmEngineClient implements EngineClient {
       const seen = effective.get(row.name);
       if (seen === undefined || d < seen.depth) effective.set(row.name, { row, depth: d });
     }
-    return [...effective.values()].map((e) => e.row);
+    return [...effective.values()]
+      .map((e) => e.row)
+      .filter((row) => wantScopeKey === undefined || row.scopeKey === wantScopeKey);
   }
 
   /** The scope chain of a user task, NEAREST first: the task's own element instance, each

@@ -974,6 +974,21 @@ export interface SdkEngineClientOptions {
   retryBackOff?: boolean;
 }
 
+/** Page size / page cap for the paged effective-variables read (#704). */
+const EFFECTIVE_VARIABLES_PAGE_LIMIT = 100;
+const EFFECTIVE_VARIABLES_MAX_PAGES = 100;
+
+/** The HTTP status carried by an SDK/fetch error, if any (`status`, `statusCode`, or
+ *  `response.status`). */
+function httpStatusOf(err: unknown): number | undefined {
+  if (!isRecord(err)) return undefined;
+  const e = err;
+  for (const v of [e.status, e.statusCode, isRecord(e.response) ? e.response.status : undefined]) {
+    if (typeof v === "number" && Number.isInteger(v)) return v;
+  }
+  return undefined;
+}
+
 export class SdkEngineClient implements EngineClient {
   private readonly workers = new Set<NanoSdkJobWorker>();
   private readonly client: NanoSdkClient;
@@ -1320,6 +1335,44 @@ export class SdkEngineClient implements EngineClient {
     });
   }
 
+  /** Walk every offset page of a user task's effective variables. `undefined` means the server
+   *  does not implement the endpoint (HTTP 501, or 404 for an unknown route) so the caller can
+   *  fall back; any other failure propagates. Bounded by a page cap so a server that never
+   *  returns a short page cannot loop forever. */
+  async #readEffectiveVariables(
+    userTaskKey: string,
+    name: string | undefined,
+  ): Promise<Record<string, unknown>[] | undefined> {
+    const limit = EFFECTIVE_VARIABLES_PAGE_LIMIT;
+    const out: Record<string, unknown>[] = [];
+    for (let pageNo = 0; pageNo < EFFECTIVE_VARIABLES_MAX_PAGES; pageNo++) {
+      const page = { from: pageNo * limit, limit };
+      let body: Record<string, unknown>;
+      try {
+        body = await this.client.searchUserTaskEffectiveVariables(
+          name ? { userTaskKey, filter: { name }, page } : { userTaskKey, page },
+          { consistency: { waitUpToMs: 0 } },
+        );
+      } catch (err) {
+        const status = httpStatusOf(err);
+        if (pageNo === 0 && (status === 501 || status === 404)) {
+          this.log("warn", "searchVariables: effective-variables endpoint unavailable; falling back", {
+            userTaskKey,
+            status,
+          });
+          return undefined;
+        }
+        throw err;
+      }
+      const raw = Array.isArray(body.items) ? body.items : [];
+      out.push(...raw.filter(isRecord));
+      const total = isRecord(body.page) && typeof body.page.totalItems === "number" ? body.page.totalItems : undefined;
+      if (raw.length < limit || (total !== undefined && page.from + raw.length >= total)) return out;
+    }
+    this.log("warn", "searchVariables: effective-variables page cap reached; result truncated", { userTaskKey });
+    return out;
+  }
+
   async searchVariables(filter?: VariableFilter): Promise<VariableSummary[]> {
     // Same shape as `searchIncidents`: build the engine filter from the transport-agnostic
     // selectors, read at zero-wait consistency (a variable search is eventually consistent), and
@@ -1335,19 +1388,25 @@ export class SdkEngineClient implements EngineClient {
     if (userTaskKey) {
       // The task's effective variables (#704): the engine resolves the task's own scope chain
       // (nearer scope wins, siblings excluded). That endpoint filters by `name` only, so the
-      // instance/scope selectors are applied to the mapped rows here — same effective result.
-      const body = await this.client.searchUserTaskEffectiveVariables(
-        name ? { userTaskKey, filter: { name } } : { userTaskKey },
-        { consistency: { waitUpToMs: 0 } },
-      );
-      const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-      return items.flatMap((it) => {
-        const mapped = mapVariableRow(it, this.log);
-        if (!mapped) return [];
-        if (processInstanceKey && mapped.processInstanceKey !== processInstanceKey) return [];
-        if (scopeKey && mapped.scopeKey !== scopeKey) return [];
-        return [mapped];
-      });
+      // instance/scope selectors are applied to the RESOLVED rows here — same effective result.
+      const items = await this.#readEffectiveVariables(userTaskKey, name);
+      if (items !== undefined) {
+        return items.flatMap((it) => {
+          const mapped = mapVariableRow(it, this.log);
+          if (!mapped) return [];
+          if (processInstanceKey && mapped.processInstanceKey !== processInstanceKey) return [];
+          if (scopeKey && mapped.scopeKey !== scopeKey) return [];
+          return [mapped];
+        });
+      }
+      // The server has no effective-variables endpoint (501/404): fall back to the flat
+      // process-instance search so task forms keep their process-scope prefill. Without a
+      // process instance to bound it, a flat search would leak every instance's variables —
+      // return nothing instead (fail closed).
+      if (!processInstanceKey) return [];
+      // Pin the fallback to the process scope unless a scope was asked for: a whole-instance read
+      // would also return sibling sub-process rows — the leak the task selector exists to prevent.
+      if (!scopeKey) f.scopeKey = processInstanceKey;
     }
     const body = await this.client.searchVariables(
       { filter: f },

@@ -19,6 +19,10 @@ export interface RuntimeContext {
 export interface Mounted {
   readonly name: string;
   stop(): Promise<void>;
+  /** Optional: false while work this module dispatched is still in flight after `stop()` returned
+   *  (e.g. a handler excluded as a self-stopper). Teardown keeps such a module mounted when the
+   *  overall stop fails, so a retry re-awaits it instead of closing resources underneath it. */
+  settled?(): boolean;
   /** Optional human-readable summary for `inspect()`. */
   describe?(): Record<string, unknown>;
 }

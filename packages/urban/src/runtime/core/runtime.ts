@@ -228,10 +228,13 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
         if (e instanceof WorkerSettlementError) {
           settlementFailure ??= e;
           stillMounted.push(m);
-        } else {
-          host.log("warn", "error stopping module", { error: String(e) });
+          continue;
         }
+        host.log("warn", "error stopping module", { error: String(e) });
       }
+      // A module whose stop() returned while its handlers are still live (a self-stopper that may
+      // catch the failure below and keep working) stays tracked for the retry too.
+      if (m.settled?.() === false) stillMounted.push(m);
     }
     if (settlementFailure !== undefined) {
       mounted.length = 0;

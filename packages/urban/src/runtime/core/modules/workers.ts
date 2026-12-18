@@ -313,6 +313,9 @@ export async function mountWorkers(
   // rejects with {@link WorkerSettlementError} (fail closed — the runtime keeps the data layer and the
   // engine open) instead of hanging.
   const active = new Set<Promise<unknown>>();
+  // Unsubscribe drains, started once by the first stop() and shared by every retry.
+  let drains: Promise<void>[] | undefined;
+  const subDone: boolean[] = [];
   const stopAwaiters = new Set<Promise<unknown>>();
   const wakes = new Set<() => void>();
   const ownStore = ctx.host.createAsyncStore?.<{ own?: Promise<unknown> }>();
@@ -477,14 +480,17 @@ export async function mountWorkers(
       // now and awaited inside the bounded wait below. Its drain is complete once every handler it
       // could be awaiting has settled; while a self-stopping handler is still running, the drain
       // necessarily awaits it, so it is not re-awaited here.
-      const subDone = subs.map(() => false);
-      const unsubscribes = subs.map((sub, i) => {
+      // Memoised per subscription across stop() calls: a retry after a settlement timeout must keep
+      // awaiting the ORIGINAL drain (a repeated `unsubscribe()` may return at once while the first
+      // drain is still awaiting its handlers), never a fresh one that settles early.
+      drains ??= subs.map((sub, i) => {
         const done = () => {
           subDone[i] = true;
         };
         // Started synchronously (as before); a sync throw becomes a settled drain, not a crash.
         return (async () => sub.unsubscribe())().then(done, done);
       });
+      const unsubscribes = drains;
       // A subscription's drain may be skipped only while it awaits one of its OWN self-stopping
       // handlers; every other subscription's unsubscribe stays inside the settlement deadline.
       const exempt = (i: number) =>
@@ -505,7 +511,6 @@ export async function mountWorkers(
           const draining = outstanding();
           if (pending.length === 0 && draining.length === 0) return;
           if (expired) {
-            if (addedOwn !== undefined) stopAwaiters.delete(addedOwn);
             throw new WorkerSettlementError(settleTimeoutMs, Math.max(pending.length, 1));
           }
           let wake!: () => void;
@@ -525,8 +530,13 @@ export async function mountWorkers(
         }
       } finally {
         clearTimeout(timer);
+        // The exclusion is scoped to THIS call: whether it settled or timed out, a later stop()
+        // (e.g. an external retry after a sibling module's settlement failure) must await this
+        // still-live handler unless it re-enters stop() itself and re-registers.
+        if (addedOwn !== undefined) stopAwaiters.delete(addedOwn);
       }
     },
+    settled: () => active.size === 0,
     describe: () => ({ jobTypes }),
   };
 }

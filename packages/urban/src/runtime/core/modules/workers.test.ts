@@ -1041,3 +1041,64 @@ test("a delivery arriving after stop() began is rejected, not run against torn-d
   await assert.rejects(Promise.resolve(late));
   assert.equal(lateRan, false, "a late delivery must not run its handler after stop() began");
 });
+
+test("a stop() retry keeps awaiting the original unsubscribe drain, not a fresh early-settling one (issue #449)", async () => {
+  let releaseDrain!: () => void;
+  const drainGate = new Promise<void>((resolve) => {
+    releaseDrain = resolve;
+  });
+  let calls = 0;
+  const engine = new (class extends MiniEngine {
+    override async registerWorker(
+      jobType: string,
+      handler: JobHandler,
+      options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
+    ): Promise<WorkerSubscription> {
+      await super.registerWorker(jobType, handler, options);
+      return {
+        jobType,
+        // The first call drains (awaits the gate); a repeated call returns at once.
+        unsubscribe: async () => {
+          calls++;
+          if (calls === 1) await drainGate;
+        },
+      };
+    }
+  })();
+  const { ctx } = makeCtx({ workers: [{ taskType: "idle", handler: "workers/idle.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: async () => ({}) });
+  const handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 20 });
+  await assert.rejects(handle.stop(), WorkerSettlementError);
+  await assert.rejects(handle.stop(), WorkerSettlementError, "the retry must await the original, still-pending drain");
+  assert.equal(calls, 1, "unsubscribe is started once and shared across retries");
+  releaseDrain();
+  await handle.stop();
+});
+
+test("a self-stop exclusion is retired when that stop() returns, so a later external stop() awaits the live handler (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  let releaseTail!: () => void;
+  const tailGate = new Promise<void>((resolve) => {
+    releaseTail = resolve;
+  });
+  let stopped = false;
+  const self: AppJobHandler = async () => {
+    await handle.stop(); // succeeds: only this (excluded) handler is live
+    stopped = true;
+    await tailGate; // keeps working, e.g. after a sibling module's teardown failed
+    return {};
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "self", handler: "workers/self.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: self });
+  ctx.host.createAsyncStore = await alsStoreFactory();
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 20 });
+  const job = engine.deliver("self", { jobKey: "s", jobType: "self", processInstanceKey: "pi", variables: {} });
+  while (!stopped) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(handle.settled?.(), false, "a live handler leaves the module unsettled");
+  await assert.rejects(handle.stop(), WorkerSettlementError, "an external retry must await the still-live handler");
+  releaseTail();
+  await job;
+  assert.equal(handle.settled?.(), true);
+  await handle.stop();
+});

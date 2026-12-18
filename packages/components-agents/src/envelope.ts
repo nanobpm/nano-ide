@@ -32,13 +32,6 @@ export const HEADER = {
   branchCreate: `${AGENT_TASK_NS}.branch.create`,
   allowPr: `${AGENT_TASK_NS}.task.allowPr`,
   prBase: `${AGENT_TASK_NS}.task.prBase`,
-  /** Toolchain selection (c8ctl-plugin-nano#8 design: the sandbox image is the
-   * toolchain, chosen per job by logical name, resolved against the worker's
-   * digest-pinned allowlist). */
-  toolchain: `${AGENT_TASK_NS}.runtime.toolchain`,
-  /** Explicit image ref; the worker ignores it unless started with
-   * `--allow-any-image` (deny-by-default trust boundary). */
-  image: `${AGENT_TASK_NS}.runtime.image`,
 } as const;
 
 /** `zeebe:property` (extension property) names the worker scans in the
@@ -56,7 +49,14 @@ export const PROPERTY = {
 export const INPUT = {
   prompt: "prompt",
   appendPrompt: "appendPrompt",
+  /** Decide protocol only: the decision's `state` (decide.mjs). Decide tasks
+   * never bind `appendPrompt` — the worker parses the prompt as JSON. */
+  decisionState: "decisionState",
 } as const;
+
+/** The variable a decide job completes with (`DECIDE_DEFAULT_VARIABLE` in
+ * decide.mjs): `{ answers, model, attempts }`. */
+export const DECISION_RESULT = "decision";
 
 /** Flat completion variables the worker sets alongside the result envelope
  * (work/work-command.mjs): the agent's own result vars (`status`, `summary`,
@@ -72,10 +72,3 @@ export const RESULT_FIELDS = [
   "agent",
   "exitCode",
 ] as const;
-
-/** Logical toolchain names offered by the Toolchain dropdown. They MUST match
- * the worker allowlist names (`work --toolchain rust=…@sha256:…`); the template
- * offers the menu, the worker owns the digest pin. */
-export const TOOLCHAINS = ["generalist", "rust", "python", "node", "go"] as const;
-export type Toolchain = (typeof TOOLCHAINS)[number];
-export const DEFAULT_TOOLCHAIN: Toolchain = "generalist";

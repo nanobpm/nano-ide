@@ -30,9 +30,7 @@ the project's own components in the palette and template chooser. The pack is
 | Senior · Code Review | `senior:code-review` | |
 | Principal · Architect | `principal:architecture` | |
 | Junior · Implement | `junior:implement` | |
-| Decider · Approve | `decider:approve` | Stamps `io.nanobpm.agentTask.protocol = decide`, so a decide worker serves it |
-| Rust coding agent | `senior:implement` | Toolchain preset to `rust` |
-| Python coding agent | `senior:implement` | Toolchain preset to `python` |
+| Decider · Approve | `decider:approve` | Stamps `io.nanobpm.agentTask.protocol = decide`, so a decide worker serves it (see below) |
 | Agent Task | dropdown: `principal` / `senior` / `junior` / `decider` | Generic, pick a rank |
 | Agent Task · Custom job type | any `rank`, `rank:cap`, `rank:cap1+cap2` | Escape hatch for job types the named set does not cover |
 
@@ -53,8 +51,6 @@ templates do not add the `zeebe:agentDefinition` external-agent marker that
 | Branch to create | `…branch.create` | static default |
 | Allow the agent to open a PR | `…task.allowPr` (`"true"`/`"false"`) | static default |
 | PR base branch | `…task.prBase` | static default |
-| Toolchain | `…runtime.toolchain` (`generalist`, `rust`, `python`, `node`, `go`) | static default |
-| Container image (advanced) | `…runtime.image` | ignored unless the worker runs with `--allow-any-image` |
 | Result variable | `zeebe:output` | `{ status, summary, pr, branch, commits, pushed, pullRequest, agent, exitCode }` |
 
 The worker merges headers (defaults) with variables (overrides). Two limits of
@@ -69,9 +65,19 @@ BPMN decide the binding choices:
   single top-level variable that FEEL reads as member access, so the output
   mapping collects the flat completion variables the worker also sets.
 
-Toolchain names must match the worker's toolchain allowlist
-(`work --toolchain rust=…@sha256:…`). The template offers the names and the
-worker owns the digest pin.
+Runtime selection (toolchain / container image) is not offered yet: the
+worker's envelope normalizer does not read `runtime.*`, so a template control
+for it would be silently ignored. It will be added with worker support.
+
+### Decide tasks (Decider · Approve)
+
+A decide worker runs one decision instead of an agent loop and parses the prompt
+as the **decision JSON document** (e.g. `{"question": "Approve?", "options":
+["approve", "reject"], "criteria": "…"}`). So this template has no
+**Additional context** field (appended text would break the JSON); per-instance
+evidence goes in **Decision state** (`decisionState`). The job completes with
+`decision: { answers, model, attempts }`, which the output maps into the result
+variable (`= decision`).
 
 ## Worked example: a review process
 
@@ -96,7 +102,6 @@ The stamped task looks like this:
       <zeebe:header key="io.nanobpm.agentTask.repository.url" value="https://github.com/owner/repo.git" />
       <zeebe:header key="io.nanobpm.agentTask.repository.baseRef" value="main" />
       <zeebe:header key="io.nanobpm.agentTask.task.allowPr" value="false" />
-      <zeebe:header key="io.nanobpm.agentTask.runtime.toolchain" value="generalist" />
     </zeebe:taskHeaders>
   </bpmn:extensionElements>
 </bpmn:serviceTask>

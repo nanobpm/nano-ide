@@ -27,15 +27,6 @@
       "label": "Repository & PR"
     },
     {
-      "id": "runtime",
-      "label": "Runtime"
-    },
-    {
-      "id": "advanced",
-      "label": "Advanced",
-      "openByDefault": false
-    },
-    {
       "id": "output",
       "label": "Output"
     }
@@ -168,50 +159,6 @@
       "binding": {
         "type": "zeebe:taskHeader",
         "key": "io.nanobpm.agentTask.task.prBase"
-      }
-    },
-    {
-      "label": "Toolchain",
-      "description": "The sandbox image to run in, by logical name. Names resolve against the worker's digest-pinned toolchain allowlist.",
-      "group": "runtime",
-      "type": "Dropdown",
-      "value": "generalist",
-      "choices": [
-        {
-          "name": "Generalist",
-          "value": "generalist"
-        },
-        {
-          "name": "Rust",
-          "value": "rust"
-        },
-        {
-          "name": "Python",
-          "value": "python"
-        },
-        {
-          "name": "Node.js",
-          "value": "node"
-        },
-        {
-          "name": "Go",
-          "value": "go"
-        }
-      ],
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.runtime.toolchain"
-      }
-    },
-    {
-      "label": "Container image (advanced)",
-      "description": "An explicit image ref. The worker ignores it unless it was started with --allow-any-image.",
-      "group": "advanced",
-      "type": "String",
-      "optional": true,
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.runtime.image"
       }
     },
     {

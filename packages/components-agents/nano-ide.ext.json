@@ -8,8 +8,6 @@
     "components/principal-architect.json",
     "components/junior-implement.json",
     "components/decider-approve.json",
-    "components/rust-coding-agent.json",
-    "components/python-coding-agent.json",
     "components/agent-task.json",
     "components/agent-task-custom.json"
   ]

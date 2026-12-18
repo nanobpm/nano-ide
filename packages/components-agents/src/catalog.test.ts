@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { Ajv } from "ajv";
 import { CATALOG, JOB_TYPE_PATTERN, SCHEMA_URL, SCHEMA_VERSION, buildTemplate, componentPath, serialize } from "./catalog.ts";
-import { AGENT_RESULT_KEY, AGENT_TASK_NS, HEADER, PROPERTY, RESULT_FIELDS, TOOLCHAINS } from "./envelope.ts";
+import { AGENT_RESULT_KEY, AGENT_TASK_NS, DECISION_RESULT, HEADER, INPUT, PROPERTY, RESULT_FIELDS } from "./envelope.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel: string): string => readFileSync(join(root, rel), "utf8");
@@ -104,23 +104,57 @@ test("envelope bindings use the worker's reserved names", () => {
       }
       if (b.type === "zeebe:output") {
         assert.ok(!b.source.includes(AGENT_RESULT_KEY), `${def.slug}: FEEL cannot address ${AGENT_RESULT_KEY}`);
-        for (const f of RESULT_FIELDS) assert.ok(b.source.includes(`${f}: ${f}`), `${def.slug}: result field ${f}`);
+        if (!def.decide) {
+          for (const f of RESULT_FIELDS) assert.ok(b.source.includes(`${f}: ${f}`), `${def.slug}: result field ${f}`);
+        }
       }
     }
-    const tc = props(tmpl).find((p) => p.binding.key === HEADER.toolchain);
-    assert.deepEqual(tc.choices.map((c: any) => c.value), [...TOOLCHAINS]);
-    const img = props(tmpl).find((p) => p.binding.key === HEADER.image);
-    assert.equal(img.group, "advanced");
-    assert.equal(img.optional, true);
   }
 });
 
-test("only the decider component is a decide-protocol task; curated stacks preselect their toolchain", () => {
+test("no template binds a header the worker does not read (runtime.* is dropped by the worker's normalizer)", () => {
+  for (const { def, tmpl } of templates) {
+    for (const p of props(tmpl)) {
+      if (p.binding.type === "zeebe:taskHeader") {
+        assert.ok(!p.binding.key.startsWith(`${AGENT_TASK_NS}.runtime.`), `${def.slug}: ${p.binding.key}`);
+      }
+    }
+  }
+});
+
+test("only the decider component is a decide-protocol task", () => {
   for (const { def, tmpl } of templates) {
     const proto = props(tmpl).find((p) => p.binding.type === "zeebe:property" && p.binding.name === PROPERTY.protocol);
     assert.equal(proto?.value === "decide", def.decide === true, def.slug);
-    const tc = props(tmpl).find((p) => p.binding.key === HEADER.toolchain);
-    assert.equal(tc.value, def.toolchain ?? "generalist", def.slug);
+  }
+});
+
+// A decide worker parses the prompt as the decision JSON document and
+// completes with `decision: { answers, model, attempts }` (decide.mjs).
+// Simulate the Zeebe output mapping over a representative decide completion.
+const evalOutputMapping = (source: string, completion: Record<string, unknown>): unknown => {
+  const m = /^= ([A-Za-z_][A-Za-z0-9_]*)$/.exec(source);
+  assert.ok(m, `decide output must map a single completion variable, got ${source}`);
+  return completion[m[1]];
+};
+
+test("decide templates never append to the JSON decision prompt; context goes via decisionState", () => {
+  const decide = templates.filter(({ def }) => def.decide);
+  assert.ok(decide.length > 0);
+  for (const { def, tmpl } of decide) {
+    const inputs = props(tmpl).filter((p) => p.binding.type === "zeebe:input").map((p) => p.binding.name);
+    assert.ok(!inputs.includes(INPUT.appendPrompt), `${def.slug}: appendPrompt would corrupt the decision JSON`);
+    assert.ok(inputs.includes(INPUT.decisionState), `${def.slug}: no decisionState input`);
+    assert.ok(inputs.includes(INPUT.prompt), `${def.slug}: no prompt input`);
+  }
+});
+
+test("decide templates map the decision completion into the result variable", () => {
+  const completion = { decision: { answers: { approve: "approve" }, model: "m", attempts: 1 } };
+  for (const { def, tmpl } of templates.filter(({ def }) => def.decide)) {
+    const out = props(tmpl).find((p) => p.binding.type === "zeebe:output");
+    assert.equal(out.binding.source, `= ${DECISION_RESULT}`, def.slug);
+    assert.deepEqual(evalOutputMapping(out.binding.source, completion), completion.decision, def.slug);
   }
 });
 

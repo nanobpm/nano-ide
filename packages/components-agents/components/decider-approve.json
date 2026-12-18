@@ -27,15 +27,6 @@
       "label": "Repository & PR"
     },
     {
-      "id": "runtime",
-      "label": "Runtime"
-    },
-    {
-      "id": "advanced",
-      "label": "Advanced",
-      "openByDefault": false
-    },
-    {
       "id": "output",
       "label": "Output"
     }
@@ -57,8 +48,8 @@
       }
     },
     {
-      "label": "Prompt / task",
-      "description": "What the agent should do. Supports FEEL (= \"Review \" + prTitle).",
+      "label": "Decision document (JSON)",
+      "description": "The decision as a JSON object, e.g. {\"question\": \"Approve this change?\", \"options\": [\"approve\", \"reject\"], \"criteria\": \"...\"} or {\"questions\": {...}}. Must parse as JSON.",
       "group": "agent",
       "type": "Text",
       "feel": "optional",
@@ -71,15 +62,15 @@
       }
     },
     {
-      "label": "Additional context",
-      "description": "Appended verbatim to the prompt (e.g. reviewer feedback). Leave empty for none.",
+      "label": "Decision state",
+      "description": "Evidence the decider weighs (FEEL, e.g. = { pr: prUrl, feedback: reviewerFeedback }). Empty = the job's non-plumbing variables.",
       "group": "agent",
       "type": "Text",
-      "feel": "optional",
+      "feel": "required",
       "optional": true,
       "binding": {
         "type": "zeebe:input",
-        "name": "appendPrompt"
+        "name": "decisionState"
       }
     },
     {
@@ -158,58 +149,14 @@
       }
     },
     {
-      "label": "Toolchain",
-      "description": "The sandbox image to run in, by logical name. Names resolve against the worker's digest-pinned toolchain allowlist.",
-      "group": "runtime",
-      "type": "Dropdown",
-      "value": "generalist",
-      "choices": [
-        {
-          "name": "Generalist",
-          "value": "generalist"
-        },
-        {
-          "name": "Rust",
-          "value": "rust"
-        },
-        {
-          "name": "Python",
-          "value": "python"
-        },
-        {
-          "name": "Node.js",
-          "value": "node"
-        },
-        {
-          "name": "Go",
-          "value": "go"
-        }
-      ],
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.runtime.toolchain"
-      }
-    },
-    {
-      "label": "Container image (advanced)",
-      "description": "An explicit image ref. The worker ignores it unless it was started with --allow-any-image.",
-      "group": "advanced",
-      "type": "String",
-      "optional": true,
-      "binding": {
-        "type": "zeebe:taskHeader",
-        "key": "io.nanobpm.agentTask.runtime.image"
-      }
-    },
-    {
       "label": "Result variable",
-      "description": "Process variable that receives the agent's result: { status, summary, pr, branch, commits, pushed, pullRequest, agent, exitCode }.",
+      "description": "Process variable that receives the decision: { answers, model, attempts }.",
       "group": "output",
       "type": "String",
       "value": "agentResult",
       "binding": {
         "type": "zeebe:output",
-        "source": "= { status: status, summary: summary, pr: pr, branch: branch, commits: commits, pushed: pushed, pullRequest: pullRequest, agent: agent, exitCode: exitCode }"
+        "source": "= decision"
       }
     }
   ]

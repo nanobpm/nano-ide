@@ -2,17 +2,7 @@
 // single builder that turns each into a Camunda element template. The JSON under
 // `components/` is GENERATED from this module (`npm run gen`); the drift test in
 // catalog.test.ts fails if the committed files disagree with it.
-import {
-  DEFAULT_TOOLCHAIN,
-  HEADER,
-  INPUT,
-  PROPERTY,
-  RANKS,
-  RESULT_FIELDS,
-  TOOLCHAINS,
-  type Rank,
-  type Toolchain,
-} from "./envelope.ts";
+import { DECISION_RESULT, HEADER, INPUT, PROPERTY, RANKS, RESULT_FIELDS, type Rank } from "./envelope.ts";
 
 /** The element-template schema version the console's modeler pins
  * (`@camunda/zeebe-element-templates-json-schema` in the console). */
@@ -39,8 +29,6 @@ export interface ComponentDef {
   jobType: JobTypeSpec;
   /** Serve as a decision task (`protocol: decide`). */
   decide?: boolean;
-  /** Preselected toolchain (curated per-stack components). */
-  toolchain?: Toolchain;
   /** Badge colour of the generated icon. */
   color: string;
   /** One/two-letter badge of the generated icon. */
@@ -91,24 +79,6 @@ export const CATALOG: readonly ComponentDef[] = [
     glyph: "D",
   },
   {
-    slug: "rust-coding-agent",
-    name: "Rust coding agent",
-    description: "A senior CLI agent implements a task in a Rust toolchain sandbox.",
-    jobType: { kind: "fixed", type: "senior:implement" },
-    toolchain: "rust",
-    color: "#b7410e",
-    glyph: "Rs",
-  },
-  {
-    slug: "python-coding-agent",
-    name: "Python coding agent",
-    description: "A senior CLI agent implements a task in a Python toolchain sandbox.",
-    jobType: { kind: "fixed", type: "senior:implement" },
-    toolchain: "python",
-    color: "#3572a5",
-    glyph: "Py",
-  },
-  {
     slug: "agent-task",
     name: "Agent Task",
     description: "A generic agent task: pick the worker rank that serves it.",
@@ -128,14 +98,6 @@ export const CATALOG: readonly ComponentDef[] = [
 
 /** `rank`, `rank:cap`, `rank:cap1+cap2` — the worker job-type matrix. */
 export const JOB_TYPE_PATTERN = `^(${RANKS.join("|")})(:[a-z0-9][a-z0-9-]*(\\+[a-z0-9][a-z0-9-]*)*)?$`;
-
-const TOOLCHAIN_LABELS: Record<Toolchain, string> = {
-  generalist: "Generalist",
-  rust: "Rust",
-  python: "Python",
-  node: "Node.js",
-  go: "Go",
-};
 
 const titleCase = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -185,17 +147,9 @@ function jobTypeProperty(spec: JobTypeSpec): Prop {
 
 const header = (key: string): Json => ({ type: "zeebe:taskHeader", key });
 
-/** Build the element template for one catalog entry. */
-export function buildTemplate(def: ComponentDef): Prop {
-  const properties: Prop[] = [jobTypeProperty(def.jobType)];
-  if (def.decide) {
-    properties.push({
-      type: "Hidden",
-      value: "decide",
-      binding: { type: "zeebe:property", name: PROPERTY.protocol },
-    });
-  }
-  properties.push(
+/** Agent-loop inputs: a free-text prompt plus verbatim appended context. */
+function agentInputs(): Prop[] {
+  return [
     {
       label: "Prompt / task",
       description: "What the agent should do. Supports FEEL (= \"Review \" + prTitle).",
@@ -214,6 +168,38 @@ export function buildTemplate(def: ComponentDef): Prop {
       optional: true,
       binding: { type: "zeebe:input", name: INPUT.appendPrompt },
     },
+  ];
+}
+
+/** Decide-protocol inputs. The worker parses the prompt as the decision JSON
+ * document, so nothing may be appended to it: per-instance context travels as
+ * `decisionState` (the decision's `state`), never as `appendPrompt`. */
+function decideInputs(): Prop[] {
+  return [
+    {
+      label: "Decision document (JSON)",
+      description:
+        'The decision as a JSON object, e.g. {"question": "Approve this change?", "options": ["approve", "reject"], "criteria": "..."} or {"questions": {...}}. Must parse as JSON.',
+      group: "agent",
+      type: "Text",
+      feel: "optional",
+      binding: { type: "zeebe:input", name: INPUT.prompt },
+      constraints: { notEmpty: true },
+    },
+    {
+      label: "Decision state",
+      description: "Evidence the decider weighs (FEEL, e.g. = { pr: prUrl, feedback: reviewerFeedback }). Empty = the job's non-plumbing variables.",
+      group: "agent",
+      type: "Text",
+      feel: "required",
+      optional: true,
+      binding: { type: "zeebe:input", name: INPUT.decisionState },
+    },
+  ];
+}
+
+function repositoryProperties(): Prop[] {
+  return [
     {
       label: "Repository",
       description: "Git clone URL the agent works in (e.g. https://github.com/owner/repo.git). Leave empty for a repository-less task.",
@@ -265,35 +251,48 @@ export function buildTemplate(def: ComponentDef): Prop {
       optional: true,
       binding: header(HEADER.prBase),
     },
-    {
-      label: "Toolchain",
-      description: "The sandbox image to run in, by logical name. Names resolve against the worker's digest-pinned toolchain allowlist.",
-      group: "runtime",
-      type: "Dropdown",
-      value: def.toolchain ?? DEFAULT_TOOLCHAIN,
-      choices: TOOLCHAINS.map((t) => ({ name: TOOLCHAIN_LABELS[t], value: t })),
-      binding: header(HEADER.toolchain),
+  ];
+}
+
+function agentOutput(): Prop {
+  return {
+    label: "Result variable",
+    description: "Process variable that receives the agent's result: { status, summary, pr, branch, commits, pushed, pullRequest, agent, exitCode }.",
+    group: "output",
+    type: "String",
+    value: "agentResult",
+    binding: {
+      type: "zeebe:output",
+      source: `= { ${RESULT_FIELDS.map((f) => `${f}: ${f}`).join(", ")} }`,
     },
-    {
-      label: "Container image (advanced)",
-      description: "An explicit image ref. The worker ignores it unless it was started with --allow-any-image.",
-      group: "advanced",
-      type: "String",
-      optional: true,
-      binding: header(HEADER.image),
-    },
-    {
-      label: "Result variable",
-      description: "Process variable that receives the agent's result: { status, summary, pr, branch, commits, pushed, pullRequest, agent, exitCode }.",
-      group: "output",
-      type: "String",
-      value: "agentResult",
-      binding: {
-        type: "zeebe:output",
-        source: `= { ${RESULT_FIELDS.map((f) => `${f}: ${f}`).join(", ")} }`,
-      },
-    },
-  );
+  };
+}
+
+/** A decide job completes with `decision: { answers, model, attempts }`,
+ * not the agent-loop result fields. */
+function decideOutput(): Prop {
+  return {
+    label: "Result variable",
+    description: "Process variable that receives the decision: { answers, model, attempts }.",
+    group: "output",
+    type: "String",
+    value: "agentResult",
+    binding: { type: "zeebe:output", source: `= ${DECISION_RESULT}` },
+  };
+}
+
+/** Build the element template for one catalog entry. */
+export function buildTemplate(def: ComponentDef): Prop {
+  const properties: Prop[] = [jobTypeProperty(def.jobType)];
+  if (def.decide) {
+    properties.push({
+      type: "Hidden",
+      value: "decide",
+      binding: { type: "zeebe:property", name: PROPERTY.protocol },
+    });
+  }
+  properties.push(...(def.decide ? decideInputs() : agentInputs()), ...repositoryProperties());
+  properties.push(def.decide ? decideOutput() : agentOutput());
   return {
     $schema: SCHEMA_URL,
     id: `io.nanobpm.agents.${def.slug}`,
@@ -307,8 +306,6 @@ export function buildTemplate(def: ComponentDef): Prop {
     groups: [
       { id: "agent", label: "Agent" },
       { id: "repository", label: "Repository & PR" },
-      { id: "runtime", label: "Runtime" },
-      { id: "advanced", label: "Advanced", openByDefault: false },
       { id: "output", label: "Output" },
     ],
     properties,

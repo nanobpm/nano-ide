@@ -1880,16 +1880,20 @@ export class SdkEngineClient implements EngineClient {
   private closing: Promise<void> | undefined;
 
   close(): Promise<void> {
-    this.closing ??= this.runClose();
+    // Publish the shared promise BEFORE any drain runs: deferring runClose() to a microtask means a
+    // worker whose stopGracefully() synchronously re-enters close() gets this same promise.
+    this.closing ??= Promise.resolve().then(() => this.runClose());
     return this.closing;
   }
 
   private async runClose(): Promise<void> {
     // Only workers nobody is already draining: an unsubscribed worker's (bounded) drain is owned by
-    // its unsubscribe caller, see `registerWorker`.
-    for (const w of [...this.workers]) {
-      // A worker unsubscribed while an earlier one drained is now owned by that unsubscribe.
-      if (!this.workers.delete(w)) continue;
+    // its unsubscribe caller, see `registerWorker`. Read the live set each step (no snapshot): a
+    // worker unsubscribed while an earlier one drained has left it (its unsubscribe owns the drain),
+    // and one registered meanwhile is in it and is drained before the transport closes.
+    for (let next = this.workers.values().next(); !next.done; next = this.workers.values().next()) {
+      const w = next.value;
+      this.workers.delete(w);
       await this.stopWorker(w);
     }
     try {

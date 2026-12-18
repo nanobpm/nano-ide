@@ -2381,3 +2381,70 @@ test("a concurrent close() shares the in-flight shutdown instead of closing the 
   await Promise.all([first, second]);
   assert.equal(transportClosed, true);
 });
+
+test("a close() re-entered synchronously from a worker drain shares the shutdown (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let transportClosed = false;
+  let engine!: SdkEngineClient;
+  let reentered: Promise<void> | undefined;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return {
+        start() {},
+        stop() {},
+        stopGracefully: () => {
+          reentered = engine.close(); // synchronous re-entry before the outer close() returned
+          return draining;
+        },
+      };
+    },
+    close() {
+      transportClosed = true;
+    },
+  });
+  engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", () => ({}));
+  const first = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(transportClosed, false, "a re-entered close() must not close the transport under the drain");
+  release();
+  await Promise.all([first, reentered]);
+  assert.equal(transportClosed, true);
+});
+
+test("close() also drains a worker registered while an earlier drain was pending (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const stops: number[] = [];
+  let n = 0;
+  let stoppedBeforeTransportClose: number[] = [];
+  const client = fakeSdkClient({
+    createJobWorker() {
+      const id = n++;
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          stops.push(id);
+          return id === 0 ? draining : Promise.resolve();
+        },
+      };
+    },
+    close() {
+      stoppedBeforeTransportClose = [...stops];
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("a", () => ({}));
+  const closing = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await engine.registerWorker("late", () => ({}));
+  release();
+  await closing;
+  assert.deepEqual(stoppedBeforeTransportClose, [0, 1]);
+});

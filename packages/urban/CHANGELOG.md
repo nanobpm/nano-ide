@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.106.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.105.0...@nanobpm/urban-0.106.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** process-instance/user-task/variable searches take generated filters + paging ([#721](https://github.com/nanobpm/nano-ide/issues/721)) ([4d42d0d](https://github.com/nanobpm/nano-ide/commit/4d42d0d248b983d4678ab07010f06d4b9e33c33e))
+
 ## [0.105.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.104.0...@nanobpm/urban-0.105.0) (2026-12-18)
 
 

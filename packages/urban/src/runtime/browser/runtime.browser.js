@@ -2976,9 +2976,12 @@ function autoSizeAppView(frame) {
   let observer = null;
   /** @type {any} */
   let mutations = null;
+  /** @type {any} */
+  let embedWindow = null;
   const detach = () => {
     if (observer) { observer.disconnect(); observer = null; }
     if (mutations) { mutations.disconnect(); mutations = null; }
+    if (embedWindow) { embedWindow.removeEventListener("pagehide", detach); embedWindow = null; }
   };
   const attach = () => {
     detach();
@@ -3011,6 +3014,15 @@ function autoSizeAppView(frame) {
       if (root.scrollHeight > (Number.parseInt(frame.style.height, 10) || 0)) frame.setAttribute("scrolling", "auto");
     };
     observer = new RO(measure);
+    // Detach as the embed document unloads (in-frame navigation), not only on the next
+    // `load`: an observer still watching the outgoing document sees it torn down and a real
+    // browser reports a "ResizeObserver loop completed with undelivered notifications"
+    // error for it (nano-ide#702). The next `load` re-attaches to the incoming document.
+    const win = root.ownerDocument && root.ownerDocument.defaultView;
+    if (win && typeof win.addEventListener === "function") {
+      embedWindow = win;
+      win.addEventListener("pagehide", detach);
+    }
     observer.observe(root);
     const body = root.ownerDocument && root.ownerDocument.body;
     if (body) observer.observe(body);

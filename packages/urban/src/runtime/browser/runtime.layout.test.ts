@@ -87,6 +87,35 @@ test("#699: teardown leaves no observers or listeners behind", async (t) => {
   assert.deepEqual(frame.listeners.load?.length, 1, "only the (inert) override-seeding listener remains");
 });
 
+test("#702: the outgoing embed document's pagehide detaches its observer before the next load", async (t) => {
+  const created = setup(t);
+  renderAppView({ type: "appView", props: { embed: "./e.html", height: "content" } });
+  const frame = frameOf(created);
+  const winListeners = new Map<string, Set<() => void>>();
+  const embedWin = {
+    addEventListener(type: string, fn: () => void): void {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)?.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void): void {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  frame.contentDocument = { documentElement: { scrollHeight: 500, ownerDocument: { body: {}, defaultView: embedWin } } };
+  await frame.fire("load");
+  assert.equal(FakeRO.live.size, 1);
+  assert.equal(winListeners.get("pagehide")?.size, 1, "watches the embed window's pagehide");
+  // In-frame navigation: the old document unloads before the new one loads.
+  for (const fn of [...(winListeners.get("pagehide") ?? [])]) fn();
+  assert.equal(FakeRO.live.size, 0, "the outgoing document is no longer observed");
+  assert.equal(winListeners.get("pagehide")?.size, 0, "the pagehide listener is removed with it");
+  // Teardown on a live document also drops the pagehide listener.
+  await frame.fire("load");
+  assert.equal(winListeners.get("pagehide")?.size, 1);
+  teardown();
+  assert.equal(winListeners.get("pagehide")?.size, 0);
+});
+
 test("#699: a cross-origin embed falls back to the min-height and accepts nano-app-resize from its frame only", async (t) => {
   const created = setup(t);
   renderAppView({ type: "appView", props: { embed: "https://x.test/e.html", height: "content" } });

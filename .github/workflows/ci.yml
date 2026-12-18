@@ -197,6 +197,24 @@ jobs:
       - name: Deno test — @nanobpm/urban
         run: npm run test:deno -w packages/urban
 
+  # Real-browser checks of runtime behaviour a fake DOM cannot show (nano-ide#702): the
+  # content-sized appView collapses its iframe inside ResizeObserver callbacks, so loop errors
+  # and scrollbar/height flicker only surface under a real layout engine (headless Chromium).
+  urban-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install Chromium (version pinned by playwright-core in the lockfile)
+        run: npx -w packages/urban playwright-core install --with-deps chromium
+      - name: Browser tests — @nanobpm/urban
+        run: npm run test:browser -w packages/urban
+
   # The `intellisense` block in each language pack's nano-ide.ext.json is a
   # committed, generated artifact — derived from the pack's SDK's own strongly
   # typed metadata (C# XML docs, Python introspection, Rust rustdoc JSON). This

@@ -122,6 +122,9 @@ export function nodeTestArgs(file, testTimeoutMs) {
 		"--test",
 		`--test-timeout=${testTimeoutMs}`,
 		"--test-force-exit",
+		// Pin the reporter: with stdout piped Node 22 defaults to TAP, whose
+		// summary lines the runner's aggregate counts would not parse.
+		"--test-reporter=spec",
 		...(ts ? ["--experimental-strip-types"] : []),
 		file,
 	];
@@ -134,14 +137,15 @@ export function nodeTestArgs(file, testTimeoutMs) {
  * @param {T[]} tasks
  * @param {number} limit
  * @param {(task: T) => Promise<R>} run
+ * @param {() => boolean} [shouldStop] checked before dispatching each task
  * @returns {Promise<R[]>}
  */
-export async function runPool(tasks, limit, run) {
+export async function runPool(tasks, limit, run, shouldStop = () => false) {
 	/** @type {R[]} */
 	const results = new Array(tasks.length);
 	let next = 0;
 	const worker = async () => {
-		while (next < tasks.length) {
+		while (next < tasks.length && !shouldStop()) {
 			const i = next++;
 			results[i] = await run(tasks[i]);
 		}
@@ -153,6 +157,35 @@ export async function runPool(tasks, limit, run) {
 /**
  * @typedef {{ file: string, code: number | null, timedOut: boolean, ms: number, output: string }} FileResult
  */
+
+/** Process-group leaders of the test files currently running. */
+const activeGroups = new Set();
+
+/**
+ * Kill a child's whole process group (it was spawned detached), falling back
+ * to the child alone.
+ *
+ * @param {import("node:child_process").ChildProcess} child
+ * @param {NodeJS.Signals} signal
+ */
+function killGroup(child, signal) {
+	try {
+		if (child.pid !== undefined) process.kill(-child.pid, signal);
+	} catch {
+		child.kill(signal);
+	}
+}
+
+/**
+ * Kill every active test file's process group. Test files run detached (so a
+ * timeout can kill their whole tree), which also means a terminal Ctrl-C does
+ * not reach them: the runner must forward cancellation itself.
+ *
+ * @param {NodeJS.Signals} [signal]
+ */
+export function killActiveTestGroups(signal = "SIGKILL") {
+	for (const child of activeGroups) killGroup(child, signal);
+}
 
 /**
  * Run one test file in its own process group, killing the whole group if it
@@ -173,6 +206,7 @@ export function runTestFile({ cwd, file, testTimeoutMs, fileTimeoutMs, env }) {
 			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+		activeGroups.add(child);
 		let output = "";
 		child.stdout.on("data", (d) => {
 			output += d;
@@ -183,14 +217,11 @@ export function runTestFile({ cwd, file, testTimeoutMs, fileTimeoutMs, env }) {
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
-			try {
-				if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
-			} catch {
-				child.kill("SIGKILL");
-			}
+			killGroup(child, "SIGKILL");
 		}, fileTimeoutMs);
 		child.on("close", (code) => {
 			clearTimeout(timer);
+			activeGroups.delete(child);
 			resolve({ file, code, timedOut, ms: performance.now() - started, output });
 		});
 	});
@@ -272,8 +303,10 @@ export function buildClosure(name, workspaces) {
 }
 
 /**
- * Newest mtime of the non-test sources a build reads (`src/`, package.json,
- * tsconfig*.json).
+ * Newest mtime of the non-test inputs a build reads (`src/`, `scripts/` —
+ * e.g. code generators a build script runs — package.json, tsconfig*.json).
+ * Directory mtimes count too: deleting or renaming a file updates its parent
+ * directory's mtime, so a removed source invalidates the build.
  *
  * @param {string} dir
  */
@@ -288,13 +321,16 @@ function newestSourceMtime(dir) {
 	}
 	/** @param {string} d */
 	const walk = (d) => {
+		note(d);
 		for (const entry of readdirSync(d, { withFileTypes: true })) {
 			const p = join(d, entry.name);
 			if (entry.isDirectory()) walk(p);
 			else if (entry.isFile() && !/\.test\.[mc]?[jt]s$/.test(entry.name)) note(p);
 		}
 	};
-	if (existsSync(join(dir, "src"))) walk(join(dir, "src"));
+	for (const sub of ["src", "scripts"]) {
+		if (existsSync(join(dir, sub))) walk(join(dir, sub));
+	}
 	return newest;
 }
 

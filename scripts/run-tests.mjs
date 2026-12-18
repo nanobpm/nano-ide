@@ -21,6 +21,7 @@ import {
 	DEFAULT_TEST_TIMEOUT_MS,
 	findTestFiles,
 	isBuildFresh,
+	killActiveTestGroups,
 	positiveIntEnv,
 	readWorkspaces,
 	requiredBuilds,
@@ -83,6 +84,17 @@ if (self) {
 console.log(`run-tests: ${files.length} file(s), concurrency ${concurrency}`);
 const started = performance.now();
 const totals = { tests: 0, pass: 0, fail: 0 };
+// Test files run in detached process groups, so a terminal Ctrl-C (or a CI
+// cancel's SIGTERM) does not reach them: stop dispatching and kill them here.
+let cancelled = false;
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+	process.on(sig, () => {
+		cancelled = true;
+		killActiveTestGroups("SIGKILL");
+		console.error(`\nrun-tests: ${sig} — killed running test files, not starting more`);
+		process.exit(sig === "SIGINT" ? 130 : 143);
+	});
+}
 const results = await runPool(files, concurrency, async (file) => {
 	const r = await runTestFile({ cwd, file, testTimeoutMs, fileTimeoutMs });
 	for (const key of Object.keys(totals)) {
@@ -103,7 +115,7 @@ const results = await runPool(files, concurrency, async (file) => {
 		console.log(`✔ ${file} (${secs}s)`);
 	}
 	return r;
-});
+}, () => cancelled);
 
 const failed = results.filter((r) => r.timedOut || r.code !== 0);
 const wall = ((performance.now() - started) / 1000).toFixed(1);

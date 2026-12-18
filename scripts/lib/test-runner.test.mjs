@@ -2,7 +2,7 @@
 // scripts/lib/test-runner.mjs) — nano-ide#730.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -71,6 +71,7 @@ test("nodeTestArgs keeps --test-force-exit and strips types only for TS", () => 
 		"--test",
 		"--test-timeout=60000",
 		"--test-force-exit",
+		"--test-reporter=spec",
 		"--experimental-strip-types",
 		"a.test.ts",
 	]);
@@ -210,4 +211,85 @@ test("every workspace test script goes through the shared runner", () => {
 		.map((w) => [w.name, JSON.parse(readFileSync(join(w.dir, "package.json"), "utf8")).scripts?.test])
 		.filter(([, script]) => typeof script === "string" && !script.includes("scripts/run-tests.mjs"));
 	assert.deepEqual(offenders, []);
+});
+
+test("isBuildFresh: a changed build script (e.g. a generator under scripts/) is stale", async () => {
+	await withTmp((dir) => {
+		const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+		mkdirSync(join(dir, "src"));
+		mkdirSync(join(dir, "scripts"));
+		writeFileSync(join(dir, "package.json"), "{}");
+		writeFileSync(join(dir, "src", "index.ts"), "");
+		writeFileSync(join(dir, "scripts", "gen.mjs"), "");
+		mkdirSync(join(dir, "dist"));
+		writeFileSync(join(dir, "dist", "index.js"), "");
+		const later = new Date(Date.now() + 5_000);
+		utimesSync(join(dir, "dist", "index.js"), later, later);
+		assert.equal(isBuildFresh(w), true);
+		const latest = new Date(Date.now() + 10_000);
+		utimesSync(join(dir, "scripts", "gen.mjs"), latest, latest);
+		assert.equal(isBuildFresh(w), false);
+	});
+});
+
+test("isBuildFresh: deleting a source file after a build is stale", async () => {
+	await withTmp((dir) => {
+		const w = { name: "p", dir, deps: [], hasBuild: true, output: "./dist/index.js" };
+		mkdirSync(join(dir, "src", "nodes"), { recursive: true });
+		writeFileSync(join(dir, "package.json"), "{}");
+		writeFileSync(join(dir, "src", "index.ts"), "");
+		writeFileSync(join(dir, "src", "nodes", "a.ts"), "");
+		const old = new Date(Date.now() - 60_000);
+		for (const f of ["package.json", "src/index.ts", "src/nodes/a.ts", "src/nodes", "src"]) {
+			utimesSync(join(dir, f), old, old);
+		}
+		mkdirSync(join(dir, "dist"));
+		writeFileSync(join(dir, "dist", "index.js"), "");
+		assert.equal(isBuildFresh(w), true);
+		rmSync(join(dir, "src", "nodes", "a.ts"));
+		assert.equal(isBuildFresh(w), false);
+	});
+});
+
+test("nodeTestArgs selects the spec reporter so summaries parse even when stdout is piped", () => {
+	assert.ok(nodeTestArgs("a.test.mjs", 1).includes("--test-reporter=spec"));
+});
+
+test("the runner's aggregate counts are non-zero for piped output", async () => {
+	await withTmp(async (dir) => {
+		writeFileSync(join(dir, "a.test.mjs"), `import { test } from "node:test";\ntest("a", () => {});\ntest("b", () => {});\n`);
+		const { stdout } = await execFileAsync(process.execPath, [runner], { cwd: dir });
+		assert.match(stdout, /tests 2, pass 2, fail 0/);
+	});
+});
+
+test("cancelling the runner (SIGTERM) kills active test process groups and stops dispatch", async () => {
+	if (process.platform === "win32") return;
+	await withTmp(async (dir) => {
+		const pidFile = join(dir, "pid");
+		writeFileSync(
+			join(dir, "a.test.mjs"),
+			`import { writeFileSync } from "node:fs";\nimport { test } from "node:test";\ntest("hang", () => { writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); return new Promise(() => { setInterval(() => {}, 1000); }); });\n`,
+		);
+		writeFileSync(join(dir, "b.test.mjs"), `import { test } from "node:test";\ntest("b", () => {});\n`);
+		const { spawn } = await import("node:child_process");
+		const child = spawn(process.execPath, [runner], { cwd: dir, env: { ...process.env, TEST_CONCURRENCY: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+		let out = "";
+		child.stdout.on("data", (d) => {
+			out += d;
+		});
+		const deadline = Date.now() + 20_000;
+		while (!existsSync(pidFile) || readFileSync(pidFile, "utf8") === "") {
+			if (Date.now() > deadline) assert.fail("test never started");
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		const testPid = Number(readFileSync(pidFile, "utf8"));
+		const exited = new Promise((r) => child.on("close", (code, signal) => r({ code, signal })));
+		child.kill("SIGTERM");
+		const { code } = await exited;
+		assert.notEqual(code, 0);
+		await new Promise((r) => setTimeout(r, 300));
+		assert.throws(() => process.kill(testPid, 0), /ESRCH/);
+		assert.doesNotMatch(out, /b\.test\.mjs/);
+	});
 });

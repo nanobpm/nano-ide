@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.11.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.10.0...@nanobpm/urban-testkit-1.11.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** build user-task form context from the task's scope chain ([#716](https://github.com/nanobpm/nano-ide/issues/716)) ([97b1bfd](https://github.com/nanobpm/nano-ide/commit/97b1bfd5a1583618e2d86f2d3cecd125d14cf812))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.104.0 to ^0.105.0
+
 ## [1.10.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.9.0...@nanobpm/urban-testkit-1.10.0) (2026-12-18)
 
 

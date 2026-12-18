@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.105.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.104.0...@nanobpm/urban-0.105.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** build user-task form context from the task's scope chain ([#716](https://github.com/nanobpm/nano-ide/issues/716)) ([97b1bfd](https://github.com/nanobpm/nano-ide/commit/97b1bfd5a1583618e2d86f2d3cecd125d14cf812))
+
 ## [0.104.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.103.0...@nanobpm/urban-0.104.0) (2026-12-18)
 
 

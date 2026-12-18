@@ -14,6 +14,7 @@
 
 import type { SqliteDb } from "../host.ts";
 import { RESERVED_OBJECT_PREFIXES } from "../read-model.ts";
+import { MissingVariableError } from "../required-vars.ts";
 
 export type Row = Record<string, unknown>;
 
@@ -88,10 +89,25 @@ export function quoteIdent(name: string): string {
 }
 
 /** Build a parameterised ` WHERE a = ? AND b = ?` clause from an equality map; an empty map
- * yields an empty clause (matches all rows). Takes `object` (not `Row`) so a `Partial<T>` for a
+ * yields an empty clause (matches all rows). An `undefined` value throws a {@link MissingVariableError}
+ * naming the column. Takes `object` (not `Row`) so a `Partial<T>` for a
  * generated `interface` row type (which lacks a string index signature) is accepted. */
-function whereClause(where: object): { clause: string; params: unknown[] } {
+function whereClause(
+  table: string,
+  op: string,
+  where: object,
+): { clause: string; params: unknown[] } {
   const entries = Object.entries(where);
+  // An `undefined` filter value is never a meaningful match (SQLite cannot bind it, and silently
+  // dropping the key would widen the filter to more rows). It almost always means a required
+  // variable was not seeded — fail with an error naming the column (issue #154).
+  const missing = entries.find(([, v]) => v === undefined);
+  if (missing) {
+    throw new MissingVariableError(
+      missing[0],
+      `Table(${table}).${op}: filter value for column \`${missing[0]}\` is undefined (required variable not set?)`,
+    );
+  }
   if (entries.length === 0) return { clause: "", params: [] };
   const clause = " WHERE " + entries.map(([k]) => `${quoteIdent(k)} = ?`).join(" AND ");
   return { clause, params: entries.map(([, v]) => v) };
@@ -153,8 +169,19 @@ export class Table<T extends object = Row> {
     return r.lastInsertId;
   }
 
+  /** A primary-key argument of `undefined` cannot be bound; fail naming the pk column. */
+  #requireId(op: string, id: unknown): void {
+    if (id === undefined) {
+      throw new MissingVariableError(
+        this.pk,
+        `Table(${this.name}).${op}: primary key \`${this.pk}\` is undefined (required variable not set?)`,
+      );
+    }
+  }
+
   /** Fetch the row with the given primary key, or `undefined`. */
   async get(id: unknown): Promise<T | undefined> {
+    this.#requireId("get", id);
     const rows = await this.#src.query<T>(
       `SELECT * FROM ${quoteIdent(this.name)} WHERE ${quoteIdent(this.pk)} = ? LIMIT 1`,
       [id],
@@ -173,7 +200,7 @@ export class Table<T extends object = Row> {
 
   /** Rows matching an equality filter (keys ANDed). An empty filter matches all rows. */
   async find(where: Partial<T> = {}): Promise<T[]> {
-    const { clause, params } = whereClause(where);
+    const { clause, params } = whereClause(this.name, "find", where);
     return this.#src.query<T>(
       `SELECT * FROM ${quoteIdent(this.name)}${clause}`,
       params,
@@ -182,7 +209,7 @@ export class Table<T extends object = Row> {
 
   /** The first row matching an equality filter, or `undefined`. */
   async findOne(where: Partial<T> = {}): Promise<T | undefined> {
-    const { clause, params } = whereClause(where);
+    const { clause, params } = whereClause(this.name, "findOne", where);
     const rows = await this.#src.query<T>(
       `SELECT * FROM ${quoteIdent(this.name)}${clause} LIMIT 1`,
       params,
@@ -194,6 +221,7 @@ export class Table<T extends object = Row> {
    * `undefined` are skipped (that column is left unchanged); an explicit `null` clears the
    * column to `NULL`. A patch with no defined keys is a no-op. */
   async update(id: unknown, patch: Partial<T>): Promise<number> {
+    this.#requireId("update", id);
     const entries = Object.entries(patch).filter(([, v]) => v !== undefined);
     if (entries.length === 0) return 0;
     const set = entries.map(([k]) => `${quoteIdent(k)} = ?`).join(", ");
@@ -206,6 +234,7 @@ export class Table<T extends object = Row> {
 
   /** Delete the row with the given primary key; returns rows changed. */
   async delete(id: unknown): Promise<number> {
+    this.#requireId("delete", id);
     const r = await this.#src.exec(
       `DELETE FROM ${quoteIdent(this.name)} WHERE ${quoteIdent(this.pk)} = ?`,
       [id],
@@ -215,7 +244,7 @@ export class Table<T extends object = Row> {
 
   /** Count rows matching an equality filter (all rows when omitted). */
   async count(where: Partial<T> = {}): Promise<number> {
-    const { clause, params } = whereClause(where);
+    const { clause, params } = whereClause(this.name, "count", where);
     const rows = await this.#src.query<{ n?: unknown }>(
       `SELECT COUNT(*) AS n FROM ${quoteIdent(this.name)}${clause}`,
       params,

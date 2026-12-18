@@ -69,6 +69,7 @@ import {
 import type { EngineSdkClient } from "./sdk.ts";
 import { isRecord } from "../core/guards.ts";
 import { applyAmbientLineage } from "../core/lineage.ts";
+import { isNonRetryableError } from "../core/required-vars.ts";
 import { isRetryLaterError, planRetryLater, RETRY_LATER_UNTIL_VARIABLE, retryLaterHandlerVariables } from "../core/retry-later.ts";
 import type { RetryLaterLike } from "../core/retry-later.ts";
 
@@ -1575,7 +1576,9 @@ export class SdkEngineClient implements EngineClient {
             const body: { errorMessage: string; retries?: number } = {
               errorMessage: message.slice(0, 500),
             };
-            if (isBpmnError(err)) body.retries = 0;
+            // Same for a non-retryable error (e.g. a `MissingVariableError`, issue #154): a missing
+            // required variable re-fails identically on redelivery, so park it as an incident now.
+            if (isBpmnError(err) || isNonRetryableError(err)) body.retries = 0;
             return await job.fail(body);
           } catch {
             return undefined;

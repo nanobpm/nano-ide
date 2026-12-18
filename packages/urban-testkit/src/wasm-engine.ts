@@ -48,6 +48,7 @@ import {
   type ElementInstanceWaitStateFilter,
   type EngineJob,
   isBpmnError,
+  isNonRetryableError,
   isRetryLaterError,
   planRetryLater,
   RETRY_LATER_UNTIL_VARIABLE,
@@ -1704,7 +1705,9 @@ export class WasmEngineClient implements EngineClient {
     }
     this.#engine.failJob(
       jobKey,
-      Math.max(0, retries - 1),
+      // A non-retryable error (e.g. a missing required variable, issue #154) re-fails identically
+      // on redelivery — park it as an incident now, exactly as the live SDK adapter does.
+      isNonRetryableError(err) ? 0 : Math.max(0, retries - 1),
       err instanceof Error ? err.message : String(err),
     );
   }

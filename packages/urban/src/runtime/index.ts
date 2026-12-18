@@ -180,6 +180,9 @@ export {
   RETRY_LATER_DEFAULT_MAX_TOTAL_MS,
 } from "./core/retry-later.ts";
 export type { RetryLaterOptions, RetryLaterLike, RetryLaterPlan } from "./core/retry-later.ts";
+// Required-variable contract (issue #154): `requireVar(job.variables, "planKey")` throws a typed,
+// non-retryable `MissingVariableError` ("required variable `planKey` is not set") → clean incident.
+export { MissingVariableError, isNonRetryableError, requireVar } from "./core/required-vars.ts";
 // The runtime source of truth for the `EngineClient` method surface (issue #341): a test
 // double / adapter iterates it to prove at runtime that it implements the full interface,
 // catching the "fake lags the SDK" seam-lag class categorically.

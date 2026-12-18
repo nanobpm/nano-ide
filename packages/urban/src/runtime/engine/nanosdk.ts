@@ -1670,6 +1670,12 @@ export class SdkEngineClient implements EngineClient {
     handler: JobHandler,
     options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
   ): Promise<WorkerSubscription> {
+    // Fail closed once shutdown has passed its last drain of the live set: a worker admitted
+    // during the final stopAllWorkers()/close() awaits would outlive the transport, and the
+    // memoised close() promise would never drain it.
+    if (this.sealed) {
+      throw new Error(`cannot register worker ${jobType}: engine client is closing or closed`);
+    }
     const worker = this.client.createJobWorker({
       jobType,
       workerName: options?.workerName ?? `urban:${jobType}`,
@@ -1879,6 +1885,9 @@ export class SdkEngineClient implements EngineClient {
    *  close() never closes the transport while an earlier call's close-owned drain is pending. */
   private closing: Promise<void> | undefined;
 
+  /** Set once close() has drained the live worker set; registerWorker() rejects from then on. */
+  private sealed = false;
+
   close(): Promise<void> {
     // Publish the shared promise BEFORE any drain runs: deferring runClose() to a microtask means a
     // worker whose stopGracefully() synchronously re-enters close() gets this same promise.
@@ -1896,6 +1905,9 @@ export class SdkEngineClient implements EngineClient {
       this.workers.delete(w);
       await this.stopWorker(w);
     }
+    // Seal admission synchronously after the last drain (no await in between), so no worker can
+    // slip in while the final SDK shutdown awaits are pending.
+    this.sealed = true;
     try {
       // Also drain any REST-fallback worker the SDK started internally (its handle is
       // not the one we hold), which `stopWorker` above cannot reach.

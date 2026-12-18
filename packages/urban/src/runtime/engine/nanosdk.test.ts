@@ -2448,3 +2448,35 @@ test("close() also drains a worker registered while an earlier drain was pending
   await closing;
   assert.deepEqual(stoppedBeforeTransportClose, [0, 1]);
 });
+
+for (const phase of ["stopAllWorkers", "close"] as const) {
+  test(`registerWorker() is rejected once close() reaches the final ${phase}() await (issue #449)`, async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached!: () => void;
+    const atPhase = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let created = 0;
+    const block = () => {
+      reached();
+      return blocked;
+    };
+    const client = fakeSdkClient({
+      createJobWorker() {
+        created++;
+        return { start() {}, stop() {} };
+      },
+      ...(phase === "stopAllWorkers" ? { stopAllWorkers: block } : { close: block }),
+    });
+    const engine = new SdkEngineClient(client);
+    const closing = engine.close();
+    await atPhase;
+    await assert.rejects(engine.registerWorker("late", () => ({})), /closing|closed/);
+    assert.equal(created, 0, "no SDK worker may be created once shutdown is sealed");
+    release();
+    await closing;
+  });
+}

@@ -101,7 +101,8 @@ test("#705: Etc/GMT±N zones (omitted by Intl.supportedValuesOf) are accepted fo
   // Host fallback under TZ=Etc/GMT+10 must bucket, not throw.
   const script = `import { localDay, viewerTimeZone } from ${JSON.stringify(new URL("./timezone.ts", import.meta.url).href)};
 process.stdout.write(viewerTimeZone({ headers: new Headers() }) + " " + localDay("2024-01-01T05:00:00Z", viewerTimeZone({ headers: new Headers() })));`;
-  const out = execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+  // Spawn `node` explicitly: under `deno test` (urban-deno CI), `process.execPath` is Deno, which rejects these Node-only flags.
+  const out = execFileSync("node", ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
     env: { ...process.env, TZ: "Etc/GMT+10" },
     encoding: "utf8",
   });

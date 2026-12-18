@@ -18,15 +18,7 @@ import type { TestEngine } from "@nanobpm/engine-wasm/readmodel";
 // `getFormByKey`). Generated from the Camunda-parity OpenAPI in engine-wasm (#881), so
 // this adapter reads those results through the *derived* types instead of hand-mirroring
 // their fields — No Drift Surfaces (AGENTS.md). Type-only, so nothing is pulled at runtime.
-import type {
-  FormResult,
-  ProcessInstanceSearchQuery,
-  ProcessInstanceSearchQueryResult,
-  UserTaskSearchQuery,
-  UserTaskSearchQueryResult,
-  VariableSearchQuery,
-  VariableSearchQueryResult,
-} from "@nanobpm/engine-wasm/readmodel-types";
+import type { FormResult } from "@nanobpm/engine-wasm/readmodel-types";
 import {
   agentHistorySearchRequest,
   agentInstanceSearchRequest,
@@ -34,6 +26,20 @@ import {
   assertDeployedWaitStateType,
   mapAgentHistoryPage,
   mapAgentInstancePage,
+  mapProcessInstanceRow,
+  mapSearchPage,
+  mapUserTaskRow,
+  mapVariableRow,
+  processInstanceSearchRequest,
+  splitUserTaskVariableFilter,
+  userTaskSearchRequest,
+  variableSearchRequest,
+  type ProcessInstanceFilter,
+  type ProcessInstanceSearchQuery,
+  type UserTaskSearchFilter,
+  type UserTaskSearchQuery,
+  type UserTaskSummary,
+  type VariableSearchQuery,
   type AgentHistoryFilter,
   type AgentHistoryRecord,
   type AgentHistorySearchQuery,
@@ -490,127 +496,67 @@ export class WasmEngineClient implements EngineClient {
     await this.drain();
   }
 
-  async searchUserTasks(filter?: UserTaskFilter & {
-    state?: UserTaskState;
-  }): Promise<{
-    userTaskKey: string;
-    elementId?: string;
-    variables?: Record<string, unknown>;
-    formKey?: string;
-    externalFormReference?: string;
-    processInstanceKey?: string;
-    parentProcessInstanceKey?: string;
-    rootProcessInstanceKey?: string;
-  }[]> {
-    // Delegate to the engine's real REST read channel (`POST /user-tasks/search`) instead of
-    // scraping the primary-state snapshot. The read model honours the `filter.state` selector
-    // (e.g. `"CREATED"`) itself, so pass it through rather than re-implementing state matching.
-    // The request body is typed by the engine's DERIVED spec `UserTaskSearchQuery` DTO: engine-wasm
-    // >= 0.14 rejects any property not in the spec (a top-level `state` was a 400 — nano-ide#645).
-    // Parse the result through the engine's DERIVED `UserTaskSearchQueryResult` DTO
-    // (`@nanobpm/engine-wasm/readmodel-types`) — the single source of truth for the row shape —
-    // so `items` is a typed `UserTaskResult[]` rather than a hand-scraped `Record` bag.
-    const userTaskQuery: UserTaskSearchQuery = filter?.state ? { filter: { state: filter.state } } : {};
-    const rows = searchAll<UserTaskSearchQueryResult["items"][number]>(
+  async searchUserTasks(filter?: UserTaskSearchFilter): Promise<UserTaskSummary[]> {
+    return this.#userTasks(filter ? { filter } : undefined, true).items;
+  }
+
+  /** User tasks from the read-model engine's own `searchUserTasks` — the same spec-derived search
+   *  pipeline the gateway serves (every filter operator, sort and paging). The request is built and
+   *  each row mapped by the SAME urban functions `SdkEngineClient` uses (`userTaskSearchRequest` /
+   *  `mapUserTaskRow`), so the two adapters cannot drift (issue #636). The non-spec
+   *  `parentProcessInstanceKey`/`rootProcessInstanceKey` selectors (which the engine rejects as
+   *  unknown filter properties) are applied client-side — see {@link #searchWithClientSelectors}. */
+  async searchUserTasksPage(query?: UserTaskSearchQuery): Promise<SearchPage<UserTaskSummary>> {
+    return this.#userTasks(query, false);
+  }
+
+  #userTasks(query: UserTaskSearchQuery | undefined, allPages: boolean): SearchPage<UserTaskSummary> {
+    const { parentProcessInstanceKey, rootProcessInstanceKey, ...filter } = query?.filter ?? {};
+    const wantParent = presentKey(parentProcessInstanceKey);
+    const wantRoot = presentKey(rootProcessInstanceKey);
+    return this.#searchWithClientSelectors(
       (q) => this.#liveEngine.searchUserTasks(q),
-      userTaskQuery,
+      userTaskSearchRequest({ ...query, filter }),
+      (row) => mapUserTaskRow(row, () => {}),
+      wantParent === undefined && wantRoot === undefined
+        ? undefined
+        : (t) =>
+            (wantParent === undefined || t.parentProcessInstanceKey === wantParent) &&
+            (wantRoot === undefined || t.rootProcessInstanceKey === wantRoot),
+      allPages,
     );
-    // `body`/`items` come straight from an untyped `JSON.parse` boundary, so the DTO annotation
-    // is a shape *claim*, not a runtime guarantee. `searchRows` guards the body and drops
-    // non-object rows so a malformed/changed engine response can't throw downstream.
-    // Normalize the process-instance / parent / root selectors through the shared presence rule
-    // (`presentKey`) so a blank/whitespace-only selector is *dropped* (matches everything) rather
-    // than compared literally (which would silently filter out every row), and each row key is
-    // compared under the same rule. This mirrors `SdkEngineClient`, which has these honoured
-    // server-side after an identical `presentEngineKey` normalization (No Drift Surfaces).
-    const wantProcessInstanceKey = presentKey(filter?.processInstanceKey);
-    const wantRootProcessInstanceKey = presentKey(filter?.rootProcessInstanceKey);
-    const wantParentProcessInstanceKey = presentKey(filter?.parentProcessInstanceKey);
-    return rows
-      // The read model does not yet honour the non-lifecycle selectors
-      // (`processInstanceKey`/`assignee`/`candidateGroup` — the write/index side is
-      // Magikcraft/nano-bpm#815's follow-up), so apply them client-side here. This mirrors the
-      // *effective* behaviour of the gateway-backed `SdkEngineClient`, which gets them honoured
-      // server-side; the results are identical, only the filtering site differs.
-      .filter((t) =>
-        wantProcessInstanceKey === undefined ||
-        presentKey(t.processInstanceKey) === wantProcessInstanceKey
-      )
-      .filter((t) => filter?.assignee === undefined || t.assignee === filter.assignee)
-      .filter((t) =>
-        filter?.candidateGroup === undefined ||
-        (Array.isArray(t.candidateGroups) && t.candidateGroups.includes(filter.candidateGroup))
-      )
-      // Parent/root selectors mirror the live `SdkEngineClient`, which has them honoured
-      // server-side; apply them client-side here against the engine's row linkage. The user-task
-      // read model carries `rootProcessInstanceKey` (and the owning `processInstanceKey`) but not a
-      // `parentProcessInstanceKey` today, so a parent selector reads the row's parent through the
-      // same optional accessor — absent → matches nothing — exactly as the live gateway would
-      // against a read model that omits it (No Drift Surfaces).
-      .filter((t) =>
-        wantRootProcessInstanceKey === undefined ||
-        presentKey(t.rootProcessInstanceKey) === wantRootProcessInstanceKey
-      )
-      .filter((t) =>
-        wantParentProcessInstanceKey === undefined ||
-        presentKey(Reflect.get(t, "parentProcessInstanceKey")) === wantParentProcessInstanceKey
-      )
-      .flatMap((t) => {
-        // A keyless row cannot be acted on — drop it (parity with `SdkEngineClient`, which logs
-        // and skips such a row). `presentKey` also normalises a numeric key to a trimmed string.
-        const userTaskKey = presentKey(t.userTaskKey);
-        if (userTaskKey === undefined) return [];
-        // The read model already resolves a `<zeebe:formDefinition formId="X" />` linkage to the
-        // latest deployed form's key server-side, so `formKey`/`externalFormReference` arrive
-        // resolved on the row — no client-side id→key map (the deleted `#formKeyById` shadow).
-        // Presence is type-aware (mirrors the shared form contract's `pickFormLinkage`): a
-        // `formKey` counts only when a string/number, an `externalFormReference` only when a
-        // string, so a non-string value can never coerce into a garbage `"[object Object]"` id.
-        const formKey = presentKey(t.formKey);
-        const externalFormReference = presentString(t.externalFormReference);
-        // Parent/root linkage the engine surfaces on the user-task row, mapped through the same
-        // presence rule as the live adapter so a native-child task correlates back to its
-        // parent/root subject through the typed seam. `parentProcessInstanceKey` is read via the
-        // optional accessor (the read model omits it today) so it flows through automatically if
-        // the engine starts carrying it — until then it is honestly absent.
-        const processInstanceKey = presentKey(t.processInstanceKey);
-        const parentProcessInstanceKey = presentKey(Reflect.get(t, "parentProcessInstanceKey"));
-        const rootProcessInstanceKey = presentKey(t.rootProcessInstanceKey);
-        const variablesRaw = Reflect.get(t, "variables");
-        const variables = isRecord(variablesRaw) ? variablesRaw : undefined;
-        return [{
-          userTaskKey,
-          elementId: typeof t.elementId === "string" ? t.elementId : undefined,
-          // Surface the row's variables when the engine carries them, mirroring the live
-          // `SdkEngineClient` (which maps `variables` through the same `isRecord` guard) so
-          // tests that rely on user-task variables see identical shape from both adapters
-          // (No Drift Surfaces). The engine's `UserTaskResult` read model does not declare
-          // `variables` today, so — exactly like `parentProcessInstanceKey` above — it is read
-          // through the optional accessor and flows through automatically if the engine starts
-          // carrying it; until then it is honestly absent.
-          ...(variables ? { variables } : {}),
-          ...(formKey ? { formKey } : {}),
-          ...(externalFormReference ? { externalFormReference } : {}),
-          ...(processInstanceKey ? { processInstanceKey } : {}),
-          ...(parentProcessInstanceKey ? { parentProcessInstanceKey } : {}),
-          ...(rootProcessInstanceKey ? { rootProcessInstanceKey } : {}),
-        }];
-      });
+  }
+
+  /** Run one search against the read-model engine and map it onto a {@link SearchPage}. A `*Page`
+   *  call with no client-side predicate is a single engine call (the engine's own page). Every page
+   *  is read (`searchAll`) instead when `allPages` is set — the non-paged `search*` reads, which
+   *  must never stop at the engine's default page limit — or when a predicate stands for a
+   *  back-compat selector the spec (and so the engine) does not know, so a match beyond the first
+   *  engine page is never missed; the page info then describes that complete, filtered result. */
+  #searchWithClientSelectors<T>(
+    call: (query: string) => string,
+    request: ReturnType<typeof userTaskSearchRequest>,
+    mapRow: (row: Record<string, unknown>) => T | undefined,
+    keep: ((item: T) => boolean) | undefined,
+    allPages: boolean,
+  ): SearchPage<T> {
+    if (keep === undefined && !allPages) {
+      const body: unknown = JSON.parse(call(JSON.stringify(request)));
+      return mapSearchPage(body, mapRow);
+    }
+    const items = mapSearchPage({ items: searchAll<unknown>(call, request) }, mapRow).items.filter(
+      (item) => keep === undefined || keep(item),
+    );
+    return {
+      items,
+      page: { totalItems: items.length, hasMoreTotalItems: false, startCursor: null, endCursor: null },
+    };
   }
 
   /** The open (answerable) user tasks — `searchUserTasks` pinned to `state: "CREATED"`.
    *  Mirrors `SdkEngineClient.openUserTasks`: the single safe accessor for reconcile/
    *  affordance paths, derived from `searchUserTasks` so the two cannot drift. */
-  openUserTasks(filter?: UserTaskFilter): Promise<{
-    userTaskKey: string;
-    elementId?: string;
-    variables?: Record<string, unknown>;
-    formKey?: string;
-    externalFormReference?: string;
-    processInstanceKey?: string;
-    parentProcessInstanceKey?: string;
-    rootProcessInstanceKey?: string;
-  }[]> {
+  openUserTasks(filter?: UserTaskFilter): Promise<UserTaskSummary[]> {
     return this.searchUserTasks({ ...filter, state: "CREATED" });
   }
 
@@ -660,88 +606,33 @@ export class WasmEngineClient implements EngineClient {
     await this.drain();
   }
 
-  async searchProcessInstances(filter?: {
-    processInstanceKeys?: string[];
-    state?: ProcessInstanceState;
-    processDefinitionId?: string;
-    parentProcessInstanceKey?: string;
-    rootProcessInstanceKey?: string;
-  }): Promise<ProcessInstanceSnapshot[]> {
-    // Normalize the wanted keys through the shared presence rule (`presentKey`) so a padded key
-    // (`" 123 "`) matches the normalized row keys below, and treat an empty/all-blank list as
-    // *absent* (no key filter) rather than a set that matches nothing — mirroring
-    // `SdkEngineClient`, whose `$in` filter is only sent when it has ≥1 present key. No Drift Surfaces.
-    const wantedKeys = filter?.processInstanceKeys
-      ?.map((k) => presentKey(k))
-      .filter((k): k is string => k !== undefined);
-    const wanted = wantedKeys && wantedKeys.length > 0 ? new Set(wantedKeys) : undefined;
-    // Delegate to the engine's real REST read channel (`POST /process-instances/search`)
-    // instead of scraping the primary-state snapshot. The read model does not yet honour
-    // filter/sort/page fields server-side (it returns every instance — the write/index side is
-    // Magikcraft/nano-bpm#815's follow-up), so apply the key/state selectors client-side. This
-    // mirrors the *effective* behaviour of the gateway-backed `SdkEngineClient`, which gets them
-    // honoured server-side; only the filtering site differs. Parse through the engine's DERIVED
-    // `ProcessInstanceSearchQueryResult` DTO (`@nanobpm/engine-wasm/readmodel-types`) so each
-    // row is a typed `ProcessInstanceResult` rather than a hand-scraped `Record` bag.
-    const rows = searchAll<ProcessInstanceSearchQueryResult["items"][number]>(
+  async searchProcessInstances(filter?: ProcessInstanceFilter): Promise<ProcessInstanceSnapshot[]> {
+    return this.#processInstances(filter ? { filter } : undefined, true).items;
+  }
+
+  /** Process instances from the read-model engine's own `searchProcessInstances`, built and mapped
+   *  by the SAME urban functions as `SdkEngineClient` (`processInstanceSearchRequest` /
+   *  `mapProcessInstanceRow` — issue #636). The non-spec `rootProcessInstanceKey` selector is
+   *  applied client-side (see {@link searchUserTasksPage}). */
+  async searchProcessInstancesPage(
+    query?: ProcessInstanceSearchQuery,
+  ): Promise<SearchPage<ProcessInstanceSnapshot>> {
+    return this.#processInstances(query, false);
+  }
+
+  #processInstances(
+    query: ProcessInstanceSearchQuery | undefined,
+    allPages: boolean,
+  ): SearchPage<ProcessInstanceSnapshot> {
+    const { rootProcessInstanceKey, ...filter } = query?.filter ?? {};
+    const wantRoot = presentKey(rootProcessInstanceKey);
+    return this.#searchWithClientSelectors(
       (q) => this.#liveEngine.searchProcessInstances(q),
-      {} satisfies ProcessInstanceSearchQuery,
+      processInstanceSearchRequest({ ...query, filter }),
+      (row) => mapProcessInstanceRow(row, () => {}),
+      wantRoot === undefined ? undefined : (p) => p.rootProcessInstanceKey === wantRoot,
+      allPages,
     );
-    const out: ProcessInstanceSnapshot[] = [];
-    // Normalize the parent/root selectors through the shared presence rule (`presentKey`) so a
-    // blank/whitespace-only selector is *dropped* (matches everything) rather than compared
-    // literally against normalized row keys — which would treat a padded/blank selector as present
-    // and silently filter out every row, diverging from `SdkEngineClient` (which normalizes each
-    // selector via `presentEngineKey` before sending it server-side). No Drift Surfaces.
-    const wantParentProcessInstanceKey = presentKey(filter?.parentProcessInstanceKey);
-    const wantRootProcessInstanceKey = presentKey(filter?.rootProcessInstanceKey);
-    // Same presence rule for the BPMN process-id selector: blank → absent (matches everything).
-    const wantProcessDefinitionId = presentString(filter?.processDefinitionId);
-    // Same untyped-JSON defence as `searchUserTasks`: `searchRows` guards the body and drops
-    // non-object rows so a malformed/changed engine response can't throw while reading
-    // `inst.processInstanceKey`.
-    for (const inst of rows) {
-      const key = presentKey(inst.processInstanceKey);
-      // Skip keyless items so a missing/null key can't leak in as "" (matches
-      // the live SDK adapter, which drops instances with no key).
-      if (key === undefined) continue;
-      if (wanted && !wanted.has(key)) continue;
-      const state = wasmStateToProcessInstanceState(inst.state);
-      if (state === undefined) continue;
-      if (filter?.state !== undefined && state !== filter.state) continue;
-      // Parent/root selectors mirror the live `SdkEngineClient` (honoured server-side there);
-      // apply them client-side against the engine's row linkage. The process-instance read model
-      // carries both keys, so a native child/descendant is selectable by its parent or root.
-      const parentProcessInstanceKey = presentKey(inst.parentProcessInstanceKey);
-      const rootProcessInstanceKey = presentKey(inst.rootProcessInstanceKey);
-      if (
-        wantParentProcessInstanceKey !== undefined &&
-        parentProcessInstanceKey !== wantParentProcessInstanceKey
-      ) {
-        continue;
-      }
-      if (
-        wantRootProcessInstanceKey !== undefined &&
-        rootProcessInstanceKey !== wantRootProcessInstanceKey
-      ) {
-        continue;
-      }
-      const identity = pickProcessDefinitionIdentity(inst);
-      if (
-        wantProcessDefinitionId !== undefined &&
-        identity.processDefinitionId !== wantProcessDefinitionId
-      ) {
-        continue;
-      }
-      out.push({
-        processInstanceKey: key,
-        state,
-        ...identity,
-        ...(parentProcessInstanceKey ? { parentProcessInstanceKey } : {}),
-        ...(rootProcessInstanceKey ? { rootProcessInstanceKey } : {}),
-      });
-    }
-    return out;
   }
 
   /**
@@ -851,62 +742,28 @@ export class WasmEngineClient implements EngineClient {
     return out;
   }
 
-  /** Search process variables — the read counterpart to {@link setVariables}. Delegates to the
-   *  engine's real REST read channel (`POST /v2/variables/search`) and parses through the derived
-   *  `VariableSearchQueryResult` DTO. The read model does not yet honour filter/sort/page fields
-   *  server-side (it returns every variable), so the `processInstanceKey`/`scopeKey`/`name`
-   *  selectors are applied client-side — mirroring the *effective* behaviour of the gateway-backed
-   *  `SdkEngineClient`, which gets them honoured server-side; only the filtering site differs. Each
-   *  row carries its serialized JSON `value` and the engine's `isTruncated` flag. */
+  /** Search process variables — the read counterpart to {@link setVariables} — through the
+   *  read-model engine's own `searchVariables`, built and mapped by the SAME urban functions as
+   *  `SdkEngineClient` (`variableSearchRequest` / `mapVariableRow` — issue #636). */
   async searchVariables(filter?: VariableFilter): Promise<VariableSummary[]> {
-    const rows = searchAll<VariableSearchQueryResult["items"][number]>(
-      (q) => this.#liveEngine.searchVariables(q),
-      {} satisfies VariableSearchQuery,
-    );
-    const wantInstanceKey = presentKey(filter?.processInstanceKey);
-    const wantScopeKey = presentKey(filter?.scopeKey);
-    const wantName = present(filter?.name);
-    // `userTaskKey` (#704): the task's scope chain, nearest scope first. `undefined` = no task
-    // selector; an empty chain = an unknown task, which matches nothing.
-    const wantTaskKey = presentKey(filter?.userTaskKey);
-    const chain = wantTaskKey === undefined ? undefined : this.#userTaskScopeChain(wantTaskKey);
-    const out: VariableSummary[] = [];
-    // Same untyped-JSON defence as `searchProcessInstances`: `searchRows` guards the body and
-    // drops non-object rows so a malformed/changed engine response can't throw while mapping.
-    for (const row of rows) {
-      const variableKey = presentKey(row.variableKey);
-      const processInstanceKey = presentKey(row.processInstanceKey);
-      const name = presentString(row.name);
-      if (variableKey === undefined || processInstanceKey === undefined || name === undefined) {
-        continue;
-      }
-      // A process-level variable is scoped to the process instance itself; fall back to the
-      // process-instance key when the engine omits `scopeKey`, matching `SdkEngineClient`.
-      const scopeKey = presentKey(row.scopeKey) ?? processInstanceKey;
-      if (wantInstanceKey !== undefined && processInstanceKey !== wantInstanceKey) continue;
-      // With a task selector, `scopeKey` filters the RESOLVED (nearest-wins) rows below, so a
-      // shadowed outer variable is not resurrected by asking for its scope (SdkEngineClient parity).
-      if (chain === undefined && wantScopeKey !== undefined && scopeKey !== wantScopeKey) continue;
-      if (wantName !== undefined && name !== wantName) continue;
-      // The engine serializes `value` as a JSON string; keep a string as-is, otherwise JSON-encode
-      // so the field is always a string the caller can `JSON.parse` (parity with `SdkEngineClient`).
-      const value = typeof row.value === "string" ? row.value : JSON.stringify(row.value ?? null);
-      out.push({
-        variableKey,
-        name,
-        value,
-        scopeKey,
-        processInstanceKey,
-        isTruncated: row.isTruncated === true,
-      });
-    }
-    if (chain === undefined) return out;
-    // Effective variables: keep only rows on the task's own scope chain, one per name, the
-    // NEARER scope (lower chain depth) winning — parity with the gateway's
-    // `/user-tasks/{key}/effective-variables/search` that `SdkEngineClient` reads.
+    const split = splitUserTaskVariableFilter(filter);
+    if (split.taskKey === undefined) return this.#variables(split.filter ? { filter: split.filter } : undefined, true).items;
+    // `userTaskKey` (#704): the task's EFFECTIVE variables. The WASM engine has no
+    // effective-variables read channel, so resolve the task's scope chain (nearest first) and keep
+    // one row per name, the NEARER scope winning — parity with the gateway's
+    // `/user-tasks/{key}/effective-variables/search` that `SdkEngineClient` reads. `scopeKey`
+    // filters the RESOLVED rows, so a shadowed outer variable is not resurrected by asking for its
+    // scope. An unknown task (empty chain) matches nothing.
+    const { processInstanceKey, scopeKey, name } = split;
+    const chain = this.#userTaskScopeChain(split.taskKey);
+    if (chain.length === 0) return [];
+    const rows = this.#variables(
+      { filter: { ...(processInstanceKey ? { processInstanceKey } : {}), ...(name ? { name } : {}) } },
+      true,
+    ).items;
     const depth = new Map(chain.map((k, i) => [k, i]));
     const effective = new Map<string, { row: VariableSummary; depth: number }>();
-    for (const row of out) {
+    for (const row of rows) {
       const d = depth.get(row.scopeKey);
       if (d === undefined) continue;
       const seen = effective.get(row.name);
@@ -914,7 +771,21 @@ export class WasmEngineClient implements EngineClient {
     }
     return [...effective.values()]
       .map((e) => e.row)
-      .filter((row) => wantScopeKey === undefined || row.scopeKey === wantScopeKey);
+      .filter((row) => scopeKey === undefined || row.scopeKey === scopeKey);
+  }
+
+  async searchVariablesPage(query?: VariableSearchQuery): Promise<SearchPage<VariableSummary>> {
+    return this.#variables(query, false);
+  }
+
+  #variables(query: VariableSearchQuery | undefined, allPages: boolean): SearchPage<VariableSummary> {
+    return this.#searchWithClientSelectors(
+      (q) => this.#liveEngine.searchVariables(q),
+      variableSearchRequest(query),
+      (row) => mapVariableRow(row, () => {}),
+      undefined,
+      allPages,
+    );
   }
 
   /** The scope chain of a user task, NEAREST first: the task's own element instance, each

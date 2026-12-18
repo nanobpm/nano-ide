@@ -313,7 +313,7 @@ test("searchUserTasks passes zero-wait consistency and maps items", async () => 
   assert.equal(input?.filter?.processInstanceKey, "pi");
   assert.deepEqual(tasks, [
     { userTaskKey: "7", elementId: "task_a", variables: { x: 1 } },
-    { userTaskKey: "8", elementId: undefined, variables: undefined },
+    { userTaskKey: "8", elementId: undefined },
   ]);
 });
 
@@ -348,7 +348,7 @@ test("openUserTasks pins state=CREATED onto the underlying search", async () => 
   // selectors pass through unchanged.
   assert.equal(input?.filter?.state, "CREATED", "openUserTasks pins state=CREATED");
   assert.equal(input?.filter?.processInstanceKey, "pi");
-  assert.deepEqual(tasks, [{ userTaskKey: "9", elementId: "approve", variables: undefined }]);
+  assert.deepEqual(tasks, [{ userTaskKey: "9", elementId: "approve" }]);
 });
 
 test("searchUserTasks surfaces the resolved form linkage", async () => {
@@ -364,9 +364,9 @@ test("searchUserTasks surfaces the resolved form linkage", async () => {
   const engine = new SdkEngineClient(client);
   const tasks = await engine.searchUserTasks();
   assert.deepEqual(tasks, [
-    { userTaskKey: "5", elementId: "approve", variables: undefined, formKey: "42" },
-    { userTaskKey: "6", elementId: "review", variables: undefined, externalFormReference: "https://x/form" },
-    { userTaskKey: "7", elementId: "plain", variables: undefined },
+    { userTaskKey: "5", elementId: "approve", formKey: "42" },
+    { userTaskKey: "6", elementId: "review", externalFormReference: "https://x/form" },
+    { userTaskKey: "7", elementId: "plain" },
   ]);
 });
 
@@ -427,12 +427,11 @@ test("searchUserTasks surfaces the process-instance linkage keys and drops blank
     {
       userTaskKey: "1",
       elementId: "a",
-      variables: undefined,
       processInstanceKey: "10",
       parentProcessInstanceKey: "20",
       rootProcessInstanceKey: "30",
     },
-    { userTaskKey: "2", elementId: "b", variables: undefined, processInstanceKey: "11" },
+    { userTaskKey: "2", elementId: "b", processInstanceKey: "11" },
   ]);
 });
 
@@ -1878,6 +1877,147 @@ test("spec-coverage guard: searchAgentInstanceHistoryPage forwards every generat
   const filter = Object.fromEntries(props.map((p) => [p, { $exists: true }]));
   await engine.searchAgentInstanceHistoryPage("ai-1", { filter });
   assert.deepEqual(Object.keys(seen ?? {}).sort(), [...props].sort());
+});
+
+/** Every *field* property of a generated filter type, following its intersections
+ *  (`ProcessInstanceFilter = ProcessInstanceFilterFields & { $or? }` →
+ *  `BaseProcessInstanceFilterFields & { … }`), so a composite spec filter is enumerated whole. */
+async function generatedFilterProperties(typeName: string): Promise<string[]> {
+  const { readFile } = await import("node:fs/promises");
+  const entry = new URL(import.meta.resolve("@nanobpm/engine-wasm/readmodel-types"));
+  const source = await readFile(new URL("./types.gen.d.ts", entry), "utf8");
+  const collect = (name: string): string[] => {
+    const head = `export type ${name} = `;
+    const start = source.indexOf(head);
+    assert.notEqual(start, -1, `generated type ${name} not found`);
+    const decl = source.slice(start + head.length, source.indexOf("\n};", start));
+    const bases = [...decl.matchAll(/^(\w+) & /gm)].map((m) => m[1] ?? "");
+    const own = [...decl.matchAll(/^ {4}(\w+)\?:/gm)].map((m) => m[1] ?? "");
+    return [...bases.flatMap(collect), ...own];
+  };
+  const props = [...new Set(collect(typeName))];
+  assert.ok(props.length > 0, `generated type ${typeName} has no properties`);
+  return props;
+}
+
+// Spec-coverage guard (issue #636): the process-instance, user-task and variable searches forward
+// every generated filter property too — no hand-picked selector list can fall behind the spec.
+for (const { op, typeName, expected, run } of [
+  {
+    op: "searchProcessInstancesPage",
+    typeName: "ProcessInstanceFilter",
+    expected: ["processDefinitionKey", "startDate", "hasIncident", "parentProcessInstanceKey"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchProcessInstancesPage({ filter }),
+  },
+  {
+    op: "searchUserTasksPage",
+    typeName: "UserTaskFilter",
+    expected: ["assignee", "candidateGroup", "dueDate", "processInstanceKey"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchUserTasksPage({ filter }),
+  },
+  {
+    op: "searchVariablesPage",
+    typeName: "VariableFilter",
+    expected: ["name", "value", "scopeKey", "isTruncated"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchVariablesPage({ filter }),
+  },
+] as const) {
+  test(`spec-coverage guard: ${op} forwards every generated ${typeName} property (#636)`, async () => {
+    const props = await generatedFilterProperties(typeName);
+    for (const e of expected) assert.ok(props.includes(e), `spec filter lists ${e}`);
+    let seen: Record<string, unknown> | undefined;
+    const capture = async (input: { filter?: Record<string, unknown> }) => {
+      seen = input.filter;
+      return { items: [] };
+    };
+    const engine = new SdkEngineClient(
+      fakeSdkClient({
+        searchProcessInstances: capture,
+        searchUserTasks: capture,
+        searchVariables: capture,
+      }),
+    );
+    await run(engine, Object.fromEntries(props.map((p) => [p, { $exists: true }])));
+    assert.deepEqual(Object.keys(seen ?? {}).sort(), [...props].sort());
+  });
+}
+
+test("search*Page forward sort and page and return the engine page info (#636)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const page = { totalItems: 9, hasMoreTotalItems: true, startCursor: "s", endCursor: "e" };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchProcessInstances: async (input) => {
+        seen.push(input);
+        return { items: [{ processInstanceKey: "1", state: "ACTIVE" }], page };
+      },
+      searchUserTasks: async (input) => {
+        seen.push(input);
+        return { items: [{ userTaskKey: "2" }], page };
+      },
+      searchVariables: async (input) => {
+        seen.push(input);
+        return {
+          items: [{ variableKey: "3", name: "x", value: "1", processInstanceKey: "1" }],
+          page,
+        };
+      },
+    }),
+  );
+  const pi = await engine.searchProcessInstancesPage({
+    filter: { state: { $in: ["ACTIVE", "COMPLETED"] }, startDate: { $gte: "2026-01-01T00:00:00Z" } },
+    sort: [{ field: "startDate", order: "DESC" }],
+    page: { limit: 5, after: "c0" },
+  });
+  const ut = await engine.searchUserTasksPage({
+    filter: { state: "CREATED", assignee: { $in: ["a", "b"] } },
+    page: { limit: 1 },
+  });
+  const vars = await engine.searchVariablesPage({ filter: { name: { $like: "pr*" } }, page: { from: 2 } });
+  assert.deepEqual(seen, [
+    {
+      filter: { state: { $in: ["ACTIVE", "COMPLETED"] }, startDate: { $gte: "2026-01-01T00:00:00Z" } },
+      sort: [{ field: "startDate", order: "DESC" }],
+      page: { limit: 5, after: "c0" },
+    },
+    { filter: { state: "CREATED", assignee: { $in: ["a", "b"] } }, page: { limit: 1 } },
+    { filter: { name: { $like: "pr*" } }, page: { from: 2 } },
+  ]);
+  for (const out of [pi, ut, vars]) {
+    assert.deepEqual(out.page, page);
+    assert.equal(out.items.length, 1);
+  }
+});
+
+test("searchProcessInstances: legacy processInstanceKeys → $in with a capped page; blank selectors dropped (#636)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchProcessInstances: async (input) => {
+        seen.push(input);
+        return { items: [] };
+      },
+    }),
+  );
+  await engine.searchProcessInstances({
+    processInstanceKeys: [" 1 ", "  ", "2"],
+    processDefinitionId: "   ",
+    rootProcessInstanceKey: " 9 ",
+  });
+  await engine.searchProcessInstances({ processInstanceKeys: ["  "] });
+  await engine.searchProcessInstancesPage({ filter: { processInstanceKeys: ["1"] }, page: { limit: 50 } });
+  assert.deepEqual(seen, [
+    { filter: { processInstanceKey: { $in: ["1", "2"] }, rootProcessInstanceKey: "9" }, page: { limit: 2 } },
+    { filter: {} },
+    { filter: { processInstanceKey: { $in: ["1"] } }, page: { limit: 50 } },
+  ]);
+  await assert.rejects(
+    engine.searchProcessInstances({ processInstanceKeys: ["1"], processInstanceKey: "2" }),
+    TypeError,
+  );
 });
 
 test("agent search filters: a generated string filter is forwarded verbatim, so bare and $eq forms agree (#637 review)", async () => {

@@ -37,12 +37,16 @@ import type {
   JobHandler,
   JobSummary,
   CreatedProcessInstance,
+  ProcessInstanceFilter,
+  ProcessInstanceSearchQuery,
   ProcessInstanceSnapshot,
   ProcessInstanceState,
-  UserTaskState,
-  UserTaskSummary,
   UserTaskFilter,
+  UserTaskSearchFilter,
+  UserTaskSearchQuery,
+  UserTaskSummary,
   VariableFilter,
+  VariableSearchQuery,
   VariableSummary,
   WorkerSubscription,
 } from "../core/host.ts";
@@ -500,8 +504,12 @@ function isAgentHistoryRole(value: unknown): value is AgentInstanceHistoryRoleEn
  *  `{ $eq }` form always mean the same thing — `tenantId: ""` must never widen into "no filter". */
 const LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
   "processInstanceKey",
+  "parentProcessInstanceKey",
   "rootProcessInstanceKey",
   "elementInstanceKey",
+  "scopeKey",
+  "processDefinitionId",
+  "name",
   "status",
   "elementId",
   "role",
@@ -657,26 +665,163 @@ export function agentHistorySearchRequest(
   return searchRequest(query, filter);
 }
 
+/** Map a search response body onto a {@link SearchPage}, extracting each object row through
+ *  `mapRow` and dropping the rows it rejects (malformed) — the single page-mapping rule every
+ *  paged search shares, so no per-operation page mapper can drift. */
+export function mapSearchPage<T>(
+  body: unknown,
+  mapRow: (row: Record<string, unknown>) => T | undefined,
+): SearchPage<T> {
+  const rows = isRecord(body) && Array.isArray(body.items) ? body.items.filter(isRecord) : [];
+  const items = rows.flatMap((it) => {
+    const mapped = mapRow(it);
+    return mapped === undefined ? [] : [mapped];
+  });
+  return { items, page: mapSearchPageInfo(isRecord(body) ? body.page : undefined, items.length) };
+}
+
+/** The wire request for a user-task search — the generated query forwarded through the generic
+ *  {@link normalizeSearchFilter} (no per-field mapping to drift behind the spec, issue #636).
+ *  Shared by both adapters. */
+export function userTaskSearchRequest(
+  query: UserTaskSearchQuery | undefined,
+): ReturnType<typeof searchRequest> {
+  return searchRequest(query, normalizeSearchFilter(query?.filter));
+}
+
+/** The wire request for a variable search (see {@link userTaskSearchRequest}). */
+export function variableSearchRequest(
+  query: VariableSearchQuery | undefined,
+): ReturnType<typeof searchRequest> {
+  return searchRequest(query, normalizeSearchFilter(query?.filter));
+}
+
+/** A variable search split on the urban-only `userTaskKey` selector (#704). `taskKey` is the
+ *  present task key, or `undefined` for a plain (generated-filter) search, which `filter` then
+ *  carries verbatim minus `userTaskKey`. With a task, only plain-string `processInstanceKey`/
+ *  `scopeKey`/`name` selectors combine (they are applied to the task's RESOLVED effective rows);
+ *  any other selector or an advanced operator is rejected rather than silently ignored. Shared by
+ *  both adapters so their task-scoped reads cannot drift. */
+export function splitUserTaskVariableFilter(filter: VariableFilter | undefined): {
+  taskKey: string | undefined;
+  filter: VariableSearchQuery["filter"];
+  processInstanceKey?: string;
+  scopeKey?: string;
+  name?: string;
+} {
+  if (filter === undefined) return { taskKey: undefined, filter: undefined };
+  const { userTaskKey, ...rest } = filter;
+  const taskKey = presentEngineKey(userTaskKey);
+  if (taskKey === undefined) return { taskKey, filter: rest };
+  const plain = (field: "processInstanceKey" | "scopeKey" | "name"): string | undefined => {
+    const v: unknown = rest[field];
+    if (v === undefined || v === null) return undefined;
+    if (typeof v === "string") return v.trim() || undefined;
+    throw new TypeError(`searchVariables: \`userTaskKey\` combines only with a plain-string \`${field}\``);
+  };
+  const processInstanceKey = plain("processInstanceKey");
+  const scopeKey = plain("scopeKey");
+  const name = plain("name");
+  const other = Object.keys(rest).filter(
+    (k) => !["processInstanceKey", "scopeKey", "name"].includes(k) && Reflect.get(rest, k) !== undefined,
+  );
+  if (other.length > 0) {
+    throw new TypeError(`searchVariables: \`userTaskKey\` cannot be combined with ${other.join(", ")}`);
+  }
+  return { taskKey, filter: rest, processInstanceKey, scopeKey, name };
+}
+
+/** The wire request for a process-instance search (see {@link userTaskSearchRequest}). The legacy
+ *  `processInstanceKeys` list is translated to `processInstanceKey: { $in }` over its present
+ *  (trimmed, non-blank) keys — an empty/all-blank list is no filter — and, absent an explicit
+ *  `page`, caps the page to the number of keys (each matches at most one instance) so a bounded
+ *  reconcile query never silently truncates on the API's default page size. Giving both
+ *  `processInstanceKeys` and `processInstanceKey` is ambiguous and rejected. */
+export function processInstanceSearchRequest(
+  query: ProcessInstanceSearchQuery | undefined,
+): ReturnType<typeof searchRequest> {
+  const { processInstanceKeys, ...rest }: ProcessInstanceFilter = query?.filter ?? {};
+  const filter = normalizeSearchFilter(rest);
+  const keys = (processInstanceKeys ?? [])
+    .map((k) => presentEngineKey(k))
+    .filter((k): k is string => k !== undefined);
+  if (keys.length === 0) return searchRequest(query, filter);
+  if (filter.processInstanceKey !== undefined) {
+    throw new TypeError(
+      "searchProcessInstances: pass either `processInstanceKeys` or `processInstanceKey`, not both",
+    );
+  }
+  filter.processInstanceKey = { $in: keys };
+  const request = searchRequest(query, filter);
+  return request.page ? request : { ...request, page: { limit: keys.length } };
+}
+
+/** Map one engine user-task row onto a {@link UserTaskSummary}, or `undefined` for a keyless
+ *  row (which cannot be acted on). The single source of truth both adapters' `searchUserTasks`
+ *  extract through. The engine resolves a `formId="X"` linkage to the latest deployed form's key
+ *  at task creation, so `formKey` (not a form id) is the linkage it reports on the task. */
+export function mapUserTaskRow(row: Record<string, unknown>, log: Log): UserTaskSummary | undefined {
+  const userTaskKey = presentEngineKey(row.userTaskKey ?? row.key);
+  if (userTaskKey === undefined) {
+    log("warn", "skipping user task with no key in engine response");
+    return undefined;
+  }
+  const processInstanceKey = presentEngineKey(row.processInstanceKey);
+  const parentProcessInstanceKey = presentEngineKey(row.parentProcessInstanceKey);
+  const rootProcessInstanceKey = presentEngineKey(row.rootProcessInstanceKey);
+  return {
+    userTaskKey,
+    elementId: typeof row.elementId === "string" ? row.elementId : undefined,
+    ...(isRecord(row.variables) ? { variables: row.variables } : {}),
+    ...(processInstanceKey ? { processInstanceKey } : {}),
+    ...(parentProcessInstanceKey ? { parentProcessInstanceKey } : {}),
+    ...(rootProcessInstanceKey ? { rootProcessInstanceKey } : {}),
+    ...pickFormLinkage(row),
+  };
+}
+
+/** Map one engine process-instance row onto a {@link ProcessInstanceSnapshot}, or `undefined`
+ *  when it has no key or an unrecognized state (skipped rather than mis-reconciled). The single
+ *  source of truth both adapters' `searchProcessInstances` extract through — the surfaced key is
+ *  normalized by the same presence rule as the parent/root linkage and the user-task mapping. */
+export function mapProcessInstanceRow(
+  row: Record<string, unknown>,
+  log: Log,
+): ProcessInstanceSnapshot | undefined {
+  const processInstanceKey = presentEngineKey(row.processInstanceKey);
+  if (!processInstanceKey) {
+    log("warn", "skipping process instance with no key in engine response");
+    return undefined;
+  }
+  const state = normalizeProcessInstanceState(row.state);
+  if (!state) {
+    log("warn", "skipping process instance with unrecognized state", {
+      processInstanceKey,
+      state: String(row.state),
+    });
+    return undefined;
+  }
+  const parentProcessInstanceKey = presentEngineKey(row.parentProcessInstanceKey);
+  const rootProcessInstanceKey = presentEngineKey(row.rootProcessInstanceKey);
+  return {
+    processInstanceKey,
+    state,
+    ...pickProcessDefinitionIdentity(row),
+    ...(parentProcessInstanceKey ? { parentProcessInstanceKey } : {}),
+    ...(rootProcessInstanceKey ? { rootProcessInstanceKey } : {}),
+  };
+}
+
 /** Map an engine `AgentInstanceSearchQueryResult` body onto a {@link SearchPage} of
  *  {@link AgentInstanceSummary}s, dropping malformed rows — shared by both adapters. */
 export function mapAgentInstancePage(body: unknown, log: Log): SearchPage<AgentInstanceSummary> {
-  const rows = isRecord(body) && Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-  const items = rows.flatMap((it) => {
-    const mapped = mapAgentInstanceRow(it, log);
-    return mapped ? [mapped] : [];
-  });
-  return { items, page: mapSearchPageInfo(isRecord(body) ? body.page : undefined, items.length) };
+  return mapSearchPage(body, (row) => mapAgentInstanceRow(row, log));
 }
 
 /** Map an engine `AgentInstanceHistorySearchQueryResult` body onto a {@link SearchPage} of
  *  {@link AgentHistoryRecord}s, dropping malformed rows — shared by both adapters. */
 export function mapAgentHistoryPage(body: unknown, log: Log): SearchPage<AgentHistoryRecord> {
-  const rows = isRecord(body) && Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-  const items = rows.flatMap((it) => {
-    const mapped = mapAgentHistoryRow(it, log);
-    return mapped ? [mapped] : [];
-  });
-  return { items, page: mapSearchPageInfo(isRecord(body) ? body.page : undefined, items.length) };
+  return mapSearchPage(body, (row) => mapAgentHistoryRow(row, log));
 }
 
 /** Map one engine `AgentInstanceResult` row onto an {@link AgentInstanceSummary}, or `undefined`
@@ -862,7 +1007,7 @@ export interface OcaClient {
     options?: unknown,
   ): Promise<Record<string, unknown>>;
   searchUserTasks(
-    input: { filter?: Record<string, unknown> },
+    input: { filter?: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> },
     consistency?: unknown,
     options?: unknown,
   ): Promise<Record<string, unknown>>;
@@ -876,7 +1021,7 @@ export interface OcaClient {
     options?: unknown,
   ): Promise<Record<string, unknown>>;
   searchProcessInstances(
-    input: { filter?: Record<string, unknown>; page?: Record<string, unknown> },
+    input: { filter?: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> },
     consistency?: unknown,
     options?: unknown,
   ): Promise<Record<string, unknown>>;
@@ -901,7 +1046,7 @@ export interface OcaClient {
     options?: unknown,
   ): Promise<Record<string, unknown>>;
   searchVariables(
-    input: { filter?: Record<string, unknown>; page?: Record<string, unknown> },
+    input: { filter?: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> },
     consistency?: unknown,
     options?: unknown,
   ): Promise<Record<string, unknown>>;
@@ -1067,49 +1212,19 @@ export class SdkEngineClient implements EngineClient {
     });
   }
 
-  async searchUserTasks(filter?: UserTaskFilter & {
-    state?: UserTaskState;
-  }): Promise<UserTaskSummary[]> {
-    // User tasks are an eventually consistent read; ask for zero-wait consistency so
-    // the search reflects what is currently visible without blocking.
-    // Normalize the process-instance key selectors through the shared presence rule so a
-    // blank/whitespace-only selector is *dropped* rather than forwarded as a present filter that
-    // silently matches nothing, and a padded key (`" 123 "`) matches the normalized keys we
-    // surface — mirroring `WasmEngineClient` (which normalizes via `presentKey`) and
-    // `searchProcessInstances` below (No Drift Surfaces).
-    const f: Record<string, unknown> = { ...(filter ?? {}) };
-    for (const sel of ["processInstanceKey", "parentProcessInstanceKey", "rootProcessInstanceKey"] as const) {
-      const normalized = presentEngineKey(filter?.[sel]);
-      if (normalized) f[sel] = normalized;
-      else delete f[sel];
-    }
-    const body = await this.client.searchUserTasks(
-      { filter: f },
-      { consistency: { waitUpToMs: 0 } },
-    );
-    const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-    return items.flatMap((it) => {
-      const userTaskKey = it.userTaskKey ?? it.key;
-      if (userTaskKey == null || userTaskKey === "") {
-        this.log("warn", "skipping user task with no key in engine response");
-        return [];
-      }
-      // The engine resolves a `formId="X"` linkage to the latest deployed form's key at
-      // task creation, so `formKey` (not a form id) is the linkage it reports on the task;
-      // no `resolveFormKeyByFormId` resolver is passed because the gateway already resolved it.
-      const processInstanceKey = presentEngineKey(it.processInstanceKey);
-      const parentProcessInstanceKey = presentEngineKey(it.parentProcessInstanceKey);
-      const rootProcessInstanceKey = presentEngineKey(it.rootProcessInstanceKey);
-      return [{
-        userTaskKey: String(userTaskKey),
-        elementId: typeof it.elementId === "string" ? it.elementId : undefined,
-        variables: isRecord(it.variables) ? it.variables : undefined,
-        ...(processInstanceKey ? { processInstanceKey } : {}),
-        ...(parentProcessInstanceKey ? { parentProcessInstanceKey } : {}),
-        ...(rootProcessInstanceKey ? { rootProcessInstanceKey } : {}),
-        ...pickFormLinkage(it),
-      }];
+  async searchUserTasks(filter?: UserTaskSearchFilter): Promise<UserTaskSummary[]> {
+    return (await this.searchUserTasksPage(filter ? { filter } : undefined)).items;
+  }
+
+  async searchUserTasksPage(query?: UserTaskSearchQuery): Promise<SearchPage<UserTaskSummary>> {
+    // The whole generated query (filter with every operator, sort, page) is forwarded through the
+    // generic `normalizeSearchFilter`, which trims a padded key selector and drops a blank one
+    // (No Drift Surfaces with `WasmEngineClient`, which builds the SAME request — issue #636).
+    // Zero-wait consistency: a user-task search is an eventually consistent read.
+    const body = await this.client.searchUserTasks(userTaskSearchRequest(query), {
+      consistency: { waitUpToMs: 0 },
     });
+    return mapSearchPage(body, (row) => mapUserTaskRow(row, this.log));
   }
 
   /** The open (answerable) user tasks — `searchUserTasks` pinned to `state: "CREATED"`.
@@ -1172,71 +1287,20 @@ export class SdkEngineClient implements EngineClient {
     await this.client.completeUserTask({ userTaskKey, variables: variables ?? {} });
   }
 
-  async searchProcessInstances(filter?: {
-    processInstanceKeys?: string[];
-    state?: ProcessInstanceState;
-    processDefinitionId?: string;
-    parentProcessInstanceKey?: string;
-    rootProcessInstanceKey?: string;
-  }): Promise<ProcessInstanceSnapshot[]> {
-    const f: Record<string, unknown> = {};
-    if (filter?.state) f.state = filter.state;
-    // A blank BPMN process-id selector is absent, not an empty filter that matches nothing.
-    const processDefinitionId = presentString(filter?.processDefinitionId);
-    if (processDefinitionId) f.processDefinitionId = processDefinitionId;
-    // Normalize each requested key through the shared presence rule (drop blank/whitespace-only
-    // entries, trim padded ones like `" 123 "`) so the `$in` filter carries only present keys that
-    // match the normalized keys we surface — mirroring `WasmEngineClient` and the selector
-    // handling above (No Drift Surfaces).
-    const keys = filter?.processInstanceKeys
-      ?.map((k) => presentEngineKey(k))
-      .filter((k): k is string => k !== undefined);
-    if (keys && keys.length > 0) f.processInstanceKey = { $in: keys };
-    // Parent/root selectors let the reduced path query a subject's native descendants
-    // server-side. Normalize each through the shared presence rule so a blank selector is
-    // dropped rather than sent as an empty filter that would match nothing.
-    const parentProcessInstanceKey = presentEngineKey(filter?.parentProcessInstanceKey);
-    if (parentProcessInstanceKey) f.parentProcessInstanceKey = parentProcessInstanceKey;
-    const rootProcessInstanceKey = presentEngineKey(filter?.rootProcessInstanceKey);
-    if (rootProcessInstanceKey) f.rootProcessInstanceKey = rootProcessInstanceKey;
-    // A process-instance search is an eventually consistent read; ask for zero-wait
-    // consistency so it reflects what is currently visible without blocking. Cap the page
-    // to the number of keys asked for (each key matches at most one instance), so a bounded
-    // reconcile query never silently truncates on the API's default page size.
-    const page = keys && keys.length > 0 ? { limit: keys.length } : undefined;
-    const body = await this.client.searchProcessInstances(
-      { filter: f, ...(page ? { page } : {}) },
-      { consistency: { waitUpToMs: 0 } },
-    );
-    const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-    return items.flatMap((it) => {
-      // Normalize the surfaced primary key through the shared presence rule (trim padded,
-      // drop blank/whitespace-only) so it matches the normalized parent/root linkage keys
-      // and the `searchUserTasks` mapping — the surfaced process-instance key must not drift
-      // between the two reduced-path searches (No Drift Surfaces).
-      const processInstanceKey = presentEngineKey(it.processInstanceKey);
-      if (!processInstanceKey) {
-        this.log("warn", "skipping process instance with no key in engine response");
-        return [];
-      }
-      const state = normalizeProcessInstanceState(it.state);
-      if (!state) {
-        this.log("warn", "skipping process instance with unrecognized state", {
-          processInstanceKey,
-          state: String(it.state),
-        });
-        return [];
-      }
-      const parentProcessInstanceKey = presentEngineKey(it.parentProcessInstanceKey);
-      const rootProcessInstanceKey = presentEngineKey(it.rootProcessInstanceKey);
-      return [{
-        processInstanceKey,
-        state,
-        ...pickProcessDefinitionIdentity(it),
-        ...(parentProcessInstanceKey ? { parentProcessInstanceKey } : {}),
-        ...(rootProcessInstanceKey ? { rootProcessInstanceKey } : {}),
-      }];
+  async searchProcessInstances(filter?: ProcessInstanceFilter): Promise<ProcessInstanceSnapshot[]> {
+    return (await this.searchProcessInstancesPage(filter ? { filter } : undefined)).items;
+  }
+
+  async searchProcessInstancesPage(
+    query?: ProcessInstanceSearchQuery,
+  ): Promise<SearchPage<ProcessInstanceSnapshot>> {
+    // The shared `processInstanceSearchRequest` forwards every generated filter property and
+    // translates the legacy `processInstanceKeys` list (issue #636); zero-wait consistency (an
+    // eventually consistent read); each row goes through the single `mapProcessInstanceRow` gate.
+    const body = await this.client.searchProcessInstances(processInstanceSearchRequest(query), {
+      consistency: { waitUpToMs: 0 },
     });
+    return mapSearchPage(body, (row) => mapProcessInstanceRow(row, this.log));
   }
 
   async searchElementInstances(
@@ -1379,17 +1443,8 @@ export class SdkEngineClient implements EngineClient {
   }
 
   async searchVariables(filter?: VariableFilter): Promise<VariableSummary[]> {
-    // Same shape as `searchIncidents`: build the engine filter from the transport-agnostic
-    // selectors, read at zero-wait consistency (a variable search is eventually consistent), and
-    // map each row through the single `mapVariableRow` gate, dropping malformed rows.
-    const f: Record<string, unknown> = {};
-    const processInstanceKey = presentEngineKey(filter?.processInstanceKey);
-    if (processInstanceKey) f.processInstanceKey = processInstanceKey;
-    const scopeKey = presentEngineKey(filter?.scopeKey);
-    if (scopeKey) f.scopeKey = scopeKey;
-    const name = filter?.name?.trim();
-    if (name) f.name = name;
-    const userTaskKey = presentEngineKey(filter?.userTaskKey);
+    const split = splitUserTaskVariableFilter(filter);
+    const { taskKey: userTaskKey, processInstanceKey, scopeKey, name } = split;
     if (userTaskKey) {
       // The task's effective variables (#704): the engine resolves the task's own scope chain
       // (nearer scope wins, siblings excluded). That endpoint filters by `name` only, so the
@@ -1411,17 +1466,22 @@ export class SdkEngineClient implements EngineClient {
       if (!processInstanceKey) return [];
       // Pin the fallback to the process scope unless a scope was asked for: a whole-instance read
       // would also return sibling sub-process rows — the leak the task selector exists to prevent.
-      if (!scopeKey) f.scopeKey = processInstanceKey;
+      return (
+        await this.searchVariablesPage({
+          filter: { processInstanceKey, scopeKey: scopeKey ?? processInstanceKey, ...(name ? { name } : {}) },
+        })
+      ).items;
     }
-    const body = await this.client.searchVariables(
-      { filter: f },
-      { consistency: { waitUpToMs: 0 } },
-    );
-    const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-    return items.flatMap((it) => {
-      const mapped = mapVariableRow(it, this.log);
-      return mapped ? [mapped] : [];
+    return (await this.searchVariablesPage(split.filter ? { filter: split.filter } : undefined)).items;
+  }
+
+  async searchVariablesPage(query?: VariableSearchQuery): Promise<SearchPage<VariableSummary>> {
+    // Same shape as `searchProcessInstancesPage`: the generated query forwarded through the shared
+    // `variableSearchRequest`, zero-wait consistency, each row through the single `mapVariableRow`.
+    const body = await this.client.searchVariables(variableSearchRequest(query), {
+      consistency: { waitUpToMs: 0 },
     });
+    return mapSearchPage(body, (row) => mapVariableRow(row, this.log));
   }
 
   async searchJobs(filter?: JobFilter): Promise<JobSummary[]> {

@@ -65,6 +65,15 @@ class NoopEngine implements EngineClient {
   async searchAgentInstanceHistoryPage() {
     return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } };
   }
+  async searchUserTasksPage() {
+    return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } };
+  }
+  async searchProcessInstancesPage() {
+    return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } };
+  }
+  async searchVariablesPage() {
+    return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } };
+  }
   async getAgentInstance() {
     return null;
   }

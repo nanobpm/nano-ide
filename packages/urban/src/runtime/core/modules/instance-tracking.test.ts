@@ -71,7 +71,9 @@ function fakeEngine(
       return out;
     },
     async openUserTasks(filter?: UserTaskFilter): Promise<UserTaskSummary[]> {
-      const key = filter?.processInstanceKey;
+      // The production caller only ever passes a bare key (never an advanced operator).
+      const raw = filter?.processInstanceKey;
+      const key = typeof raw === "string" ? raw : undefined;
       userTaskQueries.push(key);
       // A key in `failOpenTaskKeys` models a permanently-failing engine probe (issue #452 review):
       // one such key must not reject the whole `Promise.all` batch and starve the rest of the backlog.
@@ -100,6 +102,9 @@ function fakeEngine(
     searchAgentInstances: notUsed("searchAgentInstances"),
     searchAgentInstanceHistory: notUsed("searchAgentInstanceHistory"),
     searchAgentInstancesPage: notUsed("searchAgentInstancesPage"),
+    searchUserTasksPage: notUsed("searchUserTasksPage"),
+    searchProcessInstancesPage: notUsed("searchProcessInstancesPage"),
+    searchVariablesPage: notUsed("searchVariablesPage"),
     searchAgentInstanceHistoryPage: notUsed("searchAgentInstanceHistoryPage"),
     getAgentInstance: notUsed("getAgentInstance"),
     resolveIncident: notUsed("resolveIncident"),

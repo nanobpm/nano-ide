@@ -900,6 +900,14 @@ export interface NanoSdkClient {
     consistency?: unknown,
     options?: unknown,
   ): Promise<Record<string, unknown>>;
+  /** The variables visible from one user task — its scope chain, nearer scope winning
+   *  (`POST /v2/user-tasks/{userTaskKey}/effective-variables/search`). Backs
+   *  `VariableFilter.userTaskKey` (#704). */
+  searchUserTaskEffectiveVariables(
+    input: { userTaskKey: string; filter?: Record<string, unknown>; page?: Record<string, unknown> },
+    consistency?: unknown,
+    options?: unknown,
+  ): Promise<Record<string, unknown>>;
   searchJobs(
     input: { filter?: Record<string, unknown>; page?: Record<string, unknown> },
     consistency?: unknown,
@@ -1323,6 +1331,24 @@ export class SdkEngineClient implements EngineClient {
     if (scopeKey) f.scopeKey = scopeKey;
     const name = filter?.name?.trim();
     if (name) f.name = name;
+    const userTaskKey = presentEngineKey(filter?.userTaskKey);
+    if (userTaskKey) {
+      // The task's effective variables (#704): the engine resolves the task's own scope chain
+      // (nearer scope wins, siblings excluded). That endpoint filters by `name` only, so the
+      // instance/scope selectors are applied to the mapped rows here — same effective result.
+      const body = await this.client.searchUserTaskEffectiveVariables(
+        name ? { userTaskKey, filter: { name } } : { userTaskKey },
+        { consistency: { waitUpToMs: 0 } },
+      );
+      const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
+      return items.flatMap((it) => {
+        const mapped = mapVariableRow(it, this.log);
+        if (!mapped) return [];
+        if (processInstanceKey && mapped.processInstanceKey !== processInstanceKey) return [];
+        if (scopeKey && mapped.scopeKey !== scopeKey) return [];
+        return [mapped];
+      });
+    }
     const body = await this.client.searchVariables(
       { filter: f },
       { consistency: { waitUpToMs: 0 } },

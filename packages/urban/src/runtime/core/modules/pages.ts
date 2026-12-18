@@ -643,7 +643,11 @@ export function createPagesRoutes(opts: PagesOptions, deps: PagesDeps): Route[] 
     path: "/app/actions/variables",
     source: "surface:pages",
     handler: async (req) =>
-      taskVariablesResponse(engine, req.query.get("processInstanceKey") ?? undefined),
+      taskVariablesResponse(
+        engine,
+        req.query.get("processInstanceKey") ?? undefined,
+        req.query.get("userTaskKey") ?? undefined,
+      ),
   });
 
   // ── nested (multi-appView) sidecars (#442) ──────────────────────────────

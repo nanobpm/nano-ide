@@ -102,6 +102,10 @@ function fakeSdkClient(overrides: Partial<NanoSdkClient> = {}): NanoSdkClient & 
       calls.push("searchVariables");
       return { items: [] };
     },
+    async searchUserTaskEffectiveVariables() {
+      calls.push("searchUserTaskEffectiveVariables");
+      return { items: [] };
+    },
     async searchJobs() {
       calls.push("searchJobs");
       return { items: [] };
@@ -1995,4 +1999,30 @@ test("registerWorker hides the internal retry-later variable from handler variab
   job.complete = async () => "ok";
   await client.workers[0].dispatch(job);
   assert.deepEqual(seen, [{ keep: 1 }]);
+});
+
+test("searchVariables with a userTaskKey reads the task's effective variables (#704)", async () => {
+  const seen: unknown[] = [];
+  const client = fakeSdkClient({
+    async searchVariables() {
+      throw new Error("a task-scoped read must not fall back to the flat variables search");
+    },
+    async searchUserTaskEffectiveVariables(input, consistency) {
+      seen.push(input, consistency);
+      return {
+        items: [
+          { variableKey: "1", name: "top", value: "1", scopeKey: "3", processInstanceKey: "3", isTruncated: false },
+          { variableKey: "2", name: "label", value: "\"A\"", scopeKey: "6", processInstanceKey: "3", isTruncated: false },
+          { variableKey: "9", name: "stray", value: "0", scopeKey: "99", processInstanceKey: "99", isTruncated: false },
+        ],
+      };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  const rows = await engine.searchVariables({ processInstanceKey: "3", userTaskKey: "11" });
+  assert.deepEqual(seen, [{ userTaskKey: "11" }, { consistency: { waitUpToMs: 0 } }]);
+  assert.deepEqual(rows.map((r) => [r.name, r.scopeKey]), [["top", "3"], ["label", "6"]]);
+  seen.length = 0;
+  await engine.searchVariables({ userTaskKey: "11", name: "label" });
+  assert.deepEqual(seen[0], { userTaskKey: "11", filter: { name: "label" } });
 });

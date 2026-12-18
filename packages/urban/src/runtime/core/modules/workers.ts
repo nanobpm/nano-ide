@@ -438,14 +438,17 @@ export async function mountWorkers(
     name: "workers",
     jobTypes,
     async stop() {
-      // Graceful unsubscribe on exit (defensive against the Falcon dead-subscriber stall).
-      await Promise.allSettled(subs.map((s) => s.unsubscribe()));
-      // Then cancel virtual-clock parks and await every still-active handler (issue #449), so the
-      // runtime tears the data layer and engine down only once no handler can touch them. Loop to a
-      // fixpoint: a delivery racing the unsubscribe may still add a handler. Exclude the caller's own
-      // handler (a handler-initiated app stop) so this never dead-awaits itself.
+      // Establish cancellation and self-stop bookkeeping BEFORE draining the subscriptions: an SDK
+      // unsubscribe (`stopGracefully`) awaits its active handlers, so a handler waiting on this abort
+      // or on this very stop would otherwise wedge the unsubscribe outside the settlement deadline.
+      // Exclude the caller's own handler (a handler-initiated app stop) so this never dead-awaits
+      // itself (issue #449).
       stopping.abort(new Error("workers stopping"));
-      const own = ownStore?.current()?.own;
+      // A handler that calls stop() synchronously runs before `track` has published its promise
+      // into the slot, so capture the slot now and read `own` after yielding one microtask.
+      const ownSlot = ownStore?.current();
+      await Promise.resolve();
+      const own = ownSlot?.own;
       // The exclusion THIS call added (if any). On a settlement failure it is retired so a later
       // external retry awaits this still-live handler (it caught the timeout and kept working)
       // instead of skipping it; exclusions added by overlapping stop() calls are left untouched.
@@ -455,6 +458,14 @@ export async function mountWorkers(
         addedOwn = own;
         for (const wake of [...wakes]) wake();
       }
+      // Graceful unsubscribe on exit (defensive against the Falcon dead-subscriber stall), started
+      // now and awaited inside the bounded wait below. Its drain is complete once every handler it
+      // could be awaiting has settled; while a self-stopping handler is still running, the drain
+      // necessarily awaits it, so it is not re-awaited here.
+      let unsubscribed = false;
+      const unsubscribing = Promise.allSettled(subs.map((s) => s.unsubscribe())).then(() => {
+        unsubscribed = true;
+      });
       const unsettled = () => [...active].filter((p) => !stopAwaiters.has(p));
       let timer: ReturnType<typeof setTimeout> | undefined;
       let expired = false;
@@ -467,10 +478,11 @@ export async function mountWorkers(
       try {
         for (;;) {
           const pending = unsettled();
-          if (pending.length === 0) return;
+          const selfStopping = [...active].some((p) => stopAwaiters.has(p));
+          if (pending.length === 0 && (unsubscribed || selfStopping)) return;
           if (expired) {
             if (addedOwn !== undefined) stopAwaiters.delete(addedOwn);
-            throw new WorkerSettlementError(settleTimeoutMs, pending.length);
+            throw new WorkerSettlementError(settleTimeoutMs, Math.max(pending.length, 1));
           }
           let wake!: () => void;
           const woken = new Promise<void>((resolve) => {
@@ -478,7 +490,11 @@ export async function mountWorkers(
           });
           wakes.add(wake);
           try {
-            await Promise.race([Promise.allSettled(pending), woken, deadline]);
+            await Promise.race([
+              pending.length > 0 ? Promise.allSettled(pending) : unsubscribing,
+              woken,
+              deadline,
+            ]);
           } finally {
             wakes.delete(wake);
           }

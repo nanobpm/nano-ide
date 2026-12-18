@@ -825,3 +825,69 @@ test("a self-stopper that catches a settlement timeout and keeps working is awai
   await handle.stop();
   assert.ok(selfDone);
 });
+
+/** An engine whose unsubscribe drains (awaits) its in-flight deliveries, like the SDK's
+ *  `stopGracefully()`; `hang` makes the drain never finish (a wedged transport). */
+class DrainingEngine extends MiniEngine {
+  inFlight = new Set<Promise<unknown>>();
+  hang = false;
+  override async registerWorker(
+    jobType: string,
+    handler: JobHandler,
+    options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
+  ): Promise<WorkerSubscription> {
+    const tracked: JobHandler = (job) => {
+      const p = Promise.resolve().then(() => handler(job));
+      this.inFlight.add(p);
+      void p.finally(() => this.inFlight.delete(p)).catch(() => {});
+      return p;
+    };
+    await super.registerWorker(jobType, tracked, options);
+    return {
+      jobType,
+      unsubscribe: async () => {
+        if (this.hang) await new Promise<never>(() => {});
+        await Promise.allSettled([...this.inFlight]);
+        this.workers.delete(jobType);
+      },
+    };
+  }
+}
+
+test("stop() cancels before a draining unsubscribe, so a cancellation-awaiting handler cannot wedge it (issue #449)", async () => {
+  const parked: AppJobHandler = async (_job, appApi) => {
+    await appApi.wait(60_000); // only the stop abort can unwind this
+    return {};
+  };
+  const engine = new DrainingEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "parked", handler: "workers/parked.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: parked });
+  const handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 5_000 });
+  const done = engine.deliver("parked", { jobKey: "j1", jobType: "parked", processInstanceKey: "pi", variables: {} });
+  await handle.stop();
+  await assert.rejects(Promise.resolve(done));
+});
+
+test("a self-stopping handler under a draining unsubscribe does not deadlock (issue #449)", async () => {
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  const selfStopping: AppJobHandler = async () => {
+    await handle.stop();
+    return { stopped: true };
+  };
+  const engine = new DrainingEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "self", handler: "workers/self.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: selfStopping });
+  ctx.host.createAsyncStore = await alsStoreFactory();
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 5_000 });
+  const out = await engine.deliver("self", { jobKey: "j1", jobType: "self", processInstanceKey: "pi", variables: {} });
+  assert.deepEqual(out, { stopped: true });
+});
+
+test("a wedged unsubscribe is bounded by the settlement deadline (issue #449)", async () => {
+  const engine = new DrainingEngine();
+  engine.hang = true;
+  const { ctx } = makeCtx({ workers: [{ taskType: "idle", handler: "workers/idle.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: async () => ({}) });
+  const handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0), { settleTimeoutMs: 20 });
+  await assert.rejects(handle.stop(), WorkerSettlementError);
+});

@@ -145,6 +145,17 @@ test("caller: bearer user token → user caller with groups mapped to roles", as
   });
 });
 
+test("caller: groups named like Object.prototype members (constructor, __proto__, toString) map to no roles, never throw", async () => {
+  await withIssuer(async (iss) => {
+    const auth = createAuth(config(iss.url));
+    const groups = ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf", "acme:ops"];
+    const token = await signJwt(iss.signer, claims(iss, { groups }));
+    const r = await auth.resolve(req("GET", "/x", { authorization: "Bearer " + token }));
+    assert.equal(r.caller.kind, "user");
+    assert.deepEqual(r.caller.roles, ["operator"]);
+  });
+});
+
 test("caller: a client-credentials token (no username claim) → client caller", async () => {
   await withIssuer(async (iss) => {
     const auth = createAuth(config(iss.url));

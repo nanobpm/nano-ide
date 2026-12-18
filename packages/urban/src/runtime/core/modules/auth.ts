@@ -166,7 +166,8 @@ export function readOidcConfig(manifest: AppManifest, env: (name: string) => str
   const clientSecret = rawSecret ? str(expandEnvString(rawSecret, env)) : undefined;
   const claimsRaw = isRecord(p.claims) ? p.claims : {};
   const groupRolesRaw = isRecord(p.groupRoles) ? p.groupRoles : {};
-  const groupRoles: Record<string, string[]> = {};
+  // Null-prototype map: a group named like an Object.prototype member never resolves to an inherited value.
+  const groupRoles: Record<string, string[]> = Object.create(null);
   for (const [g, r] of Object.entries(groupRolesRaw)) {
     const roles = strList(r);
     if (roles) groupRoles[g] = roles;
@@ -852,7 +853,7 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
 
   const rolesFor = (groups: readonly string[]): string[] => {
     const roles = new Set<string>();
-    for (const g of groups) for (const r of config.groupRoles[g] ?? []) roles.add(r);
+    for (const g of groups) for (const r of Object.hasOwn(config.groupRoles, g) ? config.groupRoles[g] : []) roles.add(r);
     return [...roles];
   };
 

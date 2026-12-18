@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.104.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.103.0...@nanobpm/urban-0.104.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** api: { enabled: true } with conventional spec + spec coherence lints in urban check ([#710](https://github.com/nanobpm/nano-ide/issues/710)) ([0a3fc1d](https://github.com/nanobpm/nano-ide/commit/0a3fc1df1e98d8c6fa252ad969df4bbc56ae72a5))
+
+
+### Bug Fixes
+
+* **urban:** bound stale-JWKS fallback and accept common group-claim shapes ([#709](https://github.com/nanobpm/nano-ide/issues/709)) ([fee3890](https://github.com/nanobpm/nano-ide/commit/fee3890dbd15bb90a7ad615761cb9d1975973275))
+
 ## [0.103.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.102.2...@nanobpm/urban-0.103.0) (2026-12-18)
 
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.10.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.9.0...@nanobpm/urban-testkit-1.10.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** api: { enabled: true } with conventional spec + spec coherence lints in urban check ([#710](https://github.com/nanobpm/nano-ide/issues/710)) ([0a3fc1d](https://github.com/nanobpm/nano-ide/commit/0a3fc1df1e98d8c6fa252ad969df4bbc56ae72a5))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.103.0 to ^0.104.0
+
 ## [1.9.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.14...@nanobpm/urban-testkit-1.9.0) (2026-12-18)
 
 

@@ -15,7 +15,8 @@
 // The whole point is determinism: no ports, no wall clock, no polling races — the exact
 // class of flakiness that made "converging all day" reconcile bugs so hard to pin down.
 
-import { createUrbanApp, readApiBinding, type UrbanApp } from "@nanobpm/urban/runtime";
+import * as urbanRuntime from "@nanobpm/urban/runtime";
+import { createUrbanApp, type UrbanApp } from "@nanobpm/urban/runtime";
 import type { DataLayer, HttpResponse } from "@nanobpm/urban/runtime";
 import { createManualScheduler, type ManualScheduler } from "./manual-scheduler.ts";
 import {
@@ -152,7 +153,21 @@ function toHeaders(headers: RouteRequest["headers"]): Headers {
  *  included, e.g. `api: { enabled: true }` → `openapi.yaml`) so the testkit can't drift from the
  *  runtime. Returns undefined when the app declares no api surface. */
 function readApiSpecPath(manifest: unknown): string | undefined {
-  return readApiBinding(manifest)?.spec;
+  // Feature-detect: the testkit's peer range still admits urban releases that predate
+  // `readApiBinding`. A namespace lookup (not a named import) keeps the testkit importable
+  // against those; they only understand the explicit `api.spec` form, so mirror exactly that.
+  // Remove the fallback once the peer range requires a release that ships `readApiBinding`.
+  const read: unknown = Reflect.get(urbanRuntime, "readApiBinding");
+  if (typeof read === "function") {
+    const binding: unknown = read(manifest);
+    const spec = binding && typeof binding === "object" ? Reflect.get(binding, "spec") : undefined;
+    return typeof spec === "string" ? spec : undefined;
+  }
+  if (!manifest || typeof manifest !== "object") return undefined;
+  const api = Reflect.get(manifest, "api");
+  if (!api || typeof api !== "object") return undefined;
+  const spec = Reflect.get(api, "spec");
+  return typeof spec === "string" && spec.trim().length > 0 ? spec.trim() : undefined;
 }
 
 /** Derive the declared worker job types from a manifest — the `taskType` of each `workers[]`

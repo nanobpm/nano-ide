@@ -370,19 +370,53 @@ export interface UserTaskSummary {
  * (which adds an optional `state`) and {@link EngineClient.openUserTasks} (which pins
  * `state: "CREATED"` for you), so the two accessors cannot drift on how a task is selected.
  */
-export interface UserTaskFilter {
-  processInstanceKey?: string;
-  assignee?: string;
-  candidateGroup?: string;
-  /** Select only tasks whose owning instance has this *immediate* parent process instance. Honored
-   *  server-side by the live gateway where the read model supports it; the in-process testkit
-   *  applies it client-side against the row's parent linkage (absent today on the user-task read
-   *  model, so it matches nothing until the engine surfaces it there). */
+export type UserTaskFilter = Omit<EngineSearch.UserTaskFilter, "state"> & {
+  /** Select only tasks whose owning instance has this *immediate* parent process instance. Not
+   *  a spec filter property (back-compat widening over the generated `UserTaskFilter`): the live
+   *  gateway is sent it as-is; the in-process testkit applies it client-side against the row's
+   *  parent linkage (absent today on the user-task read model, so it matches nothing until the
+   *  engine surfaces it there). */
   parentProcessInstanceKey?: string;
   /** Select only tasks whose owning instance belongs to this *root* process-instance hierarchy — the
-   *  selector a reduced-capability path uses to fetch every open task under one root subject. */
+   *  selector a reduced-capability path uses to fetch every open task under one root subject. Not
+   *  a spec filter property (back-compat widening, handled like `parentProcessInstanceKey`). */
   rootProcessInstanceKey?: string;
-}
+};
+
+/** The full selector set of {@link EngineClient.searchUserTasks}: a {@link UserTaskFilter} plus
+ *  the generated lifecycle `state` selector (a bare {@link UserTaskState} or any advanced operator). */
+export type UserTaskSearchFilter = UserTaskFilter & {
+  state?: EngineSearch.UserTaskFilter["state"];
+};
+
+/** A paged user-task search request: the generated `UserTaskSearchQuery` (`page`, `sort`)
+ *  carrying a {@link UserTaskSearchFilter}. */
+export type UserTaskSearchQuery = Omit<EngineSearch.UserTaskSearchQuery, "filter"> & {
+  readonly filter?: UserTaskSearchFilter;
+};
+
+/**
+ * Selectors for a process-instance search — the engine's generated `ProcessInstanceFilter`
+ * (`@nanobpm/engine-wasm/readmodel-types`), so every spec filter property (`processDefinitionKey`,
+ * `startDate`/`endDate` windows, `hasIncident`, `tenantId`, `variables`, …) and every advanced
+ * operator is reachable. Two back-compat widenings over the generated type: `processInstanceKeys`
+ * (the pre-#636 key list, sent as `processInstanceKey: { $in }` with the page capped to its length)
+ * and `rootProcessInstanceKey` (not a spec filter property; sent to the live gateway as-is, applied
+ * client-side by the in-process testkit). A blank string selector is not applied.
+ */
+export type ProcessInstanceFilter = EngineSearch.ProcessInstanceFilter & {
+  /** Select only these instances (legacy list form of `processInstanceKey: { $in }`). */
+  processInstanceKeys?: string[];
+  /** Select only instances belonging to this *root* process-instance hierarchy — "every instance
+   *  under this root subject", the deep-descendant correlation query. */
+  rootProcessInstanceKey?: string;
+};
+
+/** A paged process-instance search request: the generated `ProcessInstanceSearchQuery` (`page`,
+ *  `sort`) carrying a {@link ProcessInstanceFilter}. */
+export type ProcessInstanceSearchQuery = Omit<EngineSearch.ProcessInstanceSearchQuery, "filter"> & {
+  readonly filter?: ProcessInstanceFilter;
+};
 
 /**
  * An element instance's lifecycle state, as the engine reports it on a
@@ -615,25 +649,29 @@ export interface FormSchema {
 }
 
 /**
- * Selectors for a variable search: which process instance and/or scope to match, optionally
- * narrowed to a single variable `name`. Used by {@link EngineClient.searchVariables}. An
- * eventually consistent (zero-wait) read; an unset selector matches every variable in scope.
+ * Selectors for a variable search — the engine's generated `VariableFilter`
+ * (`@nanobpm/engine-wasm/readmodel-types`): which process instance and/or scope to match,
+ * optionally narrowed by `name`/`value`/`variableKey`/`tenantId`/`isTruncated`, each with every
+ * advanced operator. Used by {@link EngineClient.searchVariables}. An eventually consistent
+ * (zero-wait) read; an unset (or blank string) selector matches every variable in scope.
  */
-export interface VariableFilter {
-  processInstanceKey?: string;
-  scopeKey?: string;
-  name?: string;
+export interface VariableFilter extends EngineSearch.VariableFilter {
   /**
    * Narrow to the variables visible FROM this user task (#704) — its *effective* variables:
    * the task's own scope chain (the process scope, then each enclosing flow scope such as a
    * sub-process or multi-instance iteration, down to the task's own element instance), one row
    * per name with the NEARER scope winning on a clash. Variables of sibling element instances
    * (e.g. a parallel sub-process instance) are never included. An unknown task matches nothing.
-   * The other selectors still apply on top. Served by the engine's
+   * The plain-string `processInstanceKey`/`scopeKey`/`name` selectors still apply on top
+   * (`scopeKey` to the RESOLVED rows); other selectors cannot be combined with it. Urban-only:
+   * not part of the generated filter, so it is never sent to the plain variable search. Served by the engine's
    * `/v2/user-tasks/{userTaskKey}/effective-variables/search`.
    */
   userTaskKey?: string;
 }
+
+/** A paged variable search request: the generated `VariableSearchQuery` (`page`, `sort`). */
+export type VariableSearchQuery = EngineSearch.VariableSearchQuery;
 
 /**
  * A single process variable as {@link EngineClient.searchVariables} reports it — the read
@@ -851,9 +889,11 @@ export interface EngineClient {
    *  whether a human can act — any reconcile / affordance path — use
    *  {@link EngineClient.openUserTasks} instead; reserve `searchUserTasks` for the rare
    *  legitimate "any lifecycle state" audit/read case. */
-  searchUserTasks(filter?: UserTaskFilter & {
-    state?: UserTaskState;
-  }): Promise<UserTaskSummary[]>;
+  searchUserTasks(filter?: UserTaskSearchFilter): Promise<UserTaskSummary[]>;
+  /** The paged form of {@link searchUserTasks}: the full generated query (`filter`, `sort`,
+   *  `page`) in, mapped tasks plus the engine's page info out (see {@link paginate}).
+   *  `searchUserTasks` is exactly the `items` of this call's first page. */
+  searchUserTasksPage(query?: UserTaskSearchQuery): Promise<SearchPage<UserTaskSummary>>;
   /** The user tasks that are actually *open* (answerable) — semantically the accessor to
    *  reach for whenever you are deciding whether a human can act (reconcile / affordance
    *  paths). A thin, intent-named wrapper that pins the lifecycle-state invariant the SDK
@@ -884,19 +924,13 @@ export interface EngineClient {
    * consistent read (zero-wait); pass the keys currently marked active in the
    * read model and, optionally, a `state` to narrow the result.
    */
-  searchProcessInstances(filter?: {
-    processInstanceKeys?: string[];
-    state?: ProcessInstanceState;
-    /** Select only instances of this BPMN process id (every deployed version). A blank or
-     *  whitespace-only value is treated as absent (no filter). */
-    processDefinitionId?: string;
-    /** Select only instances whose *immediate* parent is this process instance — the reduced-path
-     *  query for "the native children spawned by this subject". */
-    parentProcessInstanceKey?: string;
-    /** Select only instances belonging to this *root* process-instance hierarchy — "every instance
-     *  under this root subject", the deep-descendant correlation query. */
-    rootProcessInstanceKey?: string;
-  }): Promise<ProcessInstanceSnapshot[]>;
+  searchProcessInstances(filter?: ProcessInstanceFilter): Promise<ProcessInstanceSnapshot[]>;
+  /** The paged form of {@link searchProcessInstances}: the full generated query (`filter`,
+   *  `sort`, `page`) in, mapped snapshots plus the engine's page info out (see {@link paginate}).
+   *  `searchProcessInstances` is exactly the `items` of this call's first page. */
+  searchProcessInstancesPage(
+    query?: ProcessInstanceSearchQuery,
+  ): Promise<SearchPage<ProcessInstanceSnapshot>>;
   /**
    * Search element instances ("tokens") by process instance, element, and/or lifecycle state
    * (`POST /v2/element-instances/search`). Where {@link searchProcessInstances} answers "is
@@ -960,6 +994,10 @@ export interface EngineClient {
    * and an `isTruncated` flag set when the engine clipped a large value for the read model.
    */
   searchVariables(filter?: VariableFilter): Promise<VariableSummary[]>;
+  /** The paged form of {@link searchVariables}: the full generated query (`filter`, `sort`,
+   *  `page`) in, mapped variables plus the engine's page info out (see {@link paginate}).
+   *  `searchVariables` is exactly the `items` of this call's first page. */
+  searchVariablesPage(query?: VariableSearchQuery): Promise<SearchPage<VariableSummary>>;
   /**
    * Search jobs by owning process instance, lifecycle `state`, job `type`, `elementId`, and/or
    * leasing `worker` (`POST /v2/jobs/search`). This is the "is it actually stuck" read: a
@@ -1094,15 +1132,18 @@ export const ENGINE_CLIENT_METHODS = [
   "cancelInstance",
   "publishMessage",
   "searchUserTasks",
+  "searchUserTasksPage",
   "openUserTasks",
   "getForm",
   "completeUserTask",
   "searchProcessInstances",
+  "searchProcessInstancesPage",
   "searchElementInstances",
   "searchElementInstanceWaitStates",
   "getElementInstance",
   "searchIncidents",
   "searchVariables",
+  "searchVariablesPage",
   "searchJobs",
   "getProcessDefinitionXml",
   "searchAgentInstances",

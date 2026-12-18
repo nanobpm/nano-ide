@@ -788,3 +788,137 @@ test("EngineClient seam: searchVariables({ userTaskKey }) reads the task's own s
     await engine.close();
   }
 });
+
+/** A single user task (`review`) between a start and end event, with DI. Each instance parks on
+ *  the task, so instances, tasks and variables are all observable through the read model. */
+const USER_TASK_BPMN = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+  id="defs_paged" targetNamespace="http://nanobpm.io/conformance">
+  <bpmn:process id="paged_review" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review"/>
+    <bpmn:userTask id="review">
+      <bpmn:extensionElements><zeebe:userTask/></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="end"/>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="diagram_paged">
+    <bpmndi:BPMNPlane id="plane_paged" bpmnElement="paged_review">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="0" y="0" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="review_di" bpmnElement="review"><dc:Bounds x="100" y="-22" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="300" y="0" width="36" height="36"/></bpmndi:BPMNShape>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>`;
+
+test("EngineClient seam: process-instance/user-task/variable searches take generated filters, sort and paging (#636)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "paged_review.bpmn", content: USER_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    const keys: string[] = [];
+    for (const n of [1, 2, 3]) {
+      const { processInstanceKey } = await engine.createInstance({
+        processDefinitionId: "paged_review",
+        variables: { n, label: `item-${n}` },
+      });
+      keys.push(processInstanceKey);
+    }
+
+    const query = {
+      filter: { processDefinitionId: "paged_review", state: { $in: ["ACTIVE" as const] } },
+      sort: [{ field: "processInstanceKey" as const, order: "DESC" as const }],
+    };
+    const first = await engine.searchProcessInstancesPage({ ...query, page: { limit: 2 } });
+    assert.equal(first.items.length, 2, "page.limit is honoured");
+    assert.equal(first.page.totalItems, 3);
+    const every: string[] = [];
+    for await (const p of paginate((page) => engine.searchProcessInstancesPage({ ...query, page }), { limit: 2 })) {
+      every.push(p.processInstanceKey);
+    }
+    assert.deepEqual(every, [...keys].reverse(), "paginate + DESC sort reads every instance in order");
+    assert.deepEqual(
+      (await engine.searchProcessInstances({ processInstanceKeys: [keys[0] ?? ""] })).map((p) => p.processInstanceKey),
+      [keys[0]],
+      "the legacy processInstanceKeys selector still works",
+    );
+
+    const tasks = await engine.searchUserTasksPage({
+      filter: { processInstanceKey: { $in: [keys[0] ?? "", keys[2] ?? ""] }, state: "CREATED" },
+    });
+    assert.deepEqual(
+      tasks.items.map((t) => t.processInstanceKey).sort(),
+      [keys[0], keys[2]].sort(),
+      "an advanced-operator user-task filter reaches the read-model engine",
+    );
+    assert.equal(tasks.page.totalItems, 2);
+
+    const vars = await engine.searchVariablesPage({ filter: { name: "label", value: '"item-2"' } });
+    assert.deepEqual(
+      vars.items.map((v) => [v.processInstanceKey, v.name, v.value]),
+      [[keys[1], "label", '"item-2"']],
+      "a generated VariableFilter `value` selector reaches the read-model engine",
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+test("EngineClient seam: a client-side parent/root selector pages the FILTERED result", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "gp_lineage.bpmn", content: GRANDPARENT_BPMN, contentType: "text/xml" },
+      { name: "child_lineage.bpmn", content: CHILD_BPMN, contentType: "text/xml" },
+      { name: "grandchild_lineage.bpmn", content: GRANDCHILD_BPMN, contentType: "text/xml" },
+    ]);
+    // An unrelated hierarchy created FIRST: its rows precede the target's in the raw engine order,
+    // so applying `from` before filtering would skip into (or past) the wrong rows.
+    await engine.createInstance({ processDefinitionId: "gp_lineage" });
+    const { processInstanceKey: rootKey } = await engine.createInstance({
+      processDefinitionId: "gp_lineage",
+    });
+
+    // A client-side selector on a `*Page` read must page the FILTERED result: an unrelated
+    // instance created first must not be counted by `from`, and `limit` must bound the page.
+    const firstPage = await engine.searchProcessInstancesPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { limit: 1 },
+    });
+    assert.equal(firstPage.items.length, 1, "limit bounds a client-filtered page");
+    assert.equal(firstPage.page.totalItems, 3, "totalItems counts the filtered result");
+    const rest = await engine.searchProcessInstancesPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { from: 1, limit: 10 },
+    });
+    assert.equal(rest.items.length, 2, "from offsets into the filtered result, not raw rows");
+    assert.ok(rest.items.every((i) => i.rootProcessInstanceKey === rootKey));
+    assert.deepEqual(
+      new Set([...firstPage.items, ...rest.items].map((i) => i.processInstanceKey)),
+      new Set([rootKey, ...(await engine.searchProcessInstances({ rootProcessInstanceKey: rootKey })).map((i) => i.processInstanceKey)]),
+      "the pages partition the filtered result",
+    );
+    const tasksPage = await engine.searchUserTasksPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { from: 1 },
+    });
+    assert.equal(tasksPage.items.length, 0, "user-task from offsets the filtered result");
+    await assert.rejects(
+      engine.searchProcessInstancesPage({
+        filter: { rootProcessInstanceKey: rootKey },
+        page: { after: "cursor" },
+      }),
+      /cursor paging/,
+      "cursor paging over a client-side selector fails loudly instead of returning a wrong page",
+    );
+
+  } finally {
+    await engine.close();
+  }
+});

@@ -1,0 +1,4 @@
+# Generated artifacts (regenerate with `npm run gen:runtime -w packages/urban`; CI checks
+# freshness). Marked generated so GitHub collapses them in diffs and review tooling skips
+# them: fix findings in the source (src/runtime/browser/*.browser.js), not here (nano-ide#701).
+*.gen.ts linguist-generated=true

@@ -132,6 +132,23 @@ jobs:
       - run: npm ci
       - run: npm run test:conformance
 
+  # Real-browser validation of the Urban page runtime (nano-ide#701). The fake-DOM unit
+  # tests cannot model iframe viewport coupling, asynchronous ResizeObserver /
+  # MutationObserver feedback, or late resource-driven size changes; this suite runs
+  # the content-sized appView in headless Chromium against real embeds.
+  urban-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx -w packages/urban playwright-core install --with-deps chromium-headless-shell
+      - run: npm run test:browser -w packages/urban
+
   # The Urban stack ships as source .ts and must run on Deno as well as Node
   # (ADR 0052/0053: hosts are interchangeable). This job proves the dual-runtime
   # contract by running the Deno test suite.

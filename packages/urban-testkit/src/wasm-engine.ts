@@ -118,7 +118,7 @@ export function searchRows<T>(body: { items: T[] }): T[] {
 
 /** The paging fields of a spec search request/response this adapter drives. Kept structural so
  *  every derived `…SearchQuery` / `…SearchQueryResult` DTO satisfies it. */
-type PagedQuery = { page?: { after?: string; limit?: number } };
+type PagedQuery = { filter?: Record<string, unknown>; page?: { after?: string; limit?: number } };
 type PagedResult<T> = { items: T[]; page?: { endCursor?: string | null } };
 
 /** Exhaust a read-model `/…/search` channel: engine-wasm >= 0.14 applies the spec default page
@@ -145,6 +145,34 @@ export function searchAll<T>(call: (query: string) => string, query: PagedQuery)
     seen.add(cursor);
     after = cursor;
   }
+}
+
+/** Apply a caller's offset page (`from`/`limit`) to an already-filtered, complete result, so a
+ *  client-side-filtered `*Page` read honours the page it was asked for. Cursor paging (`after`/
+ *  `before`) cannot be honoured over a client-side filter (the engine's cursors address unfiltered
+ *  rows), so it fails loudly instead of silently returning the wrong page. */
+export function paginateFiltered<T>(
+  items: readonly T[],
+  page: Record<string, unknown> | undefined,
+): SearchPage<T> {
+  if (page !== undefined && (page.after !== undefined || page.before !== undefined)) {
+    throw new Error(
+      "cursor paging (page.after/page.before) is not supported with the parentProcessInstanceKey/rootProcessInstanceKey selectors; use page.from/page.limit",
+    );
+  }
+  const from = typeof page?.from === "number" && page.from > 0 ? Math.floor(page.from) : 0;
+  const limit =
+    typeof page?.limit === "number" && page.limit >= 0 ? Math.floor(page.limit) : items.length;
+  const slice = items.slice(from, from + limit);
+  return {
+    items: slice,
+    page: {
+      totalItems: items.length,
+      hasMoreTotalItems: false,
+      startCursor: null,
+      endCursor: null,
+    },
+  };
 }
 
 /** Whether a deploy resource is an executable engine model (BPMN or DMN) the WASM engine can parse.
@@ -544,13 +572,14 @@ export class WasmEngineClient implements EngineClient {
       const body: unknown = JSON.parse(call(JSON.stringify(request)));
       return mapSearchPage(body, mapRow);
     }
-    const items = mapSearchPage({ items: searchAll<unknown>(call, request) }, mapRow).items.filter(
+    // Scan the WHOLE result independently of the caller's page: the caller's `from`/`limit`/cursor
+    // address the *filtered* result, so applying them to the raw engine rows would count unrelated
+    // rows (and a limit would drop matches beyond it before filtering).
+    const { page: callerPage, ...unpaged } = request;
+    const items = mapSearchPage({ items: searchAll<unknown>(call, unpaged) }, mapRow).items.filter(
       (item) => keep === undefined || keep(item),
     );
-    return {
-      items,
-      page: { totalItems: items.length, hasMoreTotalItems: false, startCursor: null, endCursor: null },
-    };
+    return paginateFiltered(items, allPages ? undefined : callerPage);
   }
 
   /** The open (answerable) user tasks — `searchUserTasks` pinned to `state: "CREATED"`.

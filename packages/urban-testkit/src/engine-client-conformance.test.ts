@@ -869,3 +869,56 @@ test("EngineClient seam: process-instance/user-task/variable searches take gener
     await engine.close();
   }
 });
+
+test("EngineClient seam: a client-side parent/root selector pages the FILTERED result", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "gp_lineage.bpmn", content: GRANDPARENT_BPMN, contentType: "text/xml" },
+      { name: "child_lineage.bpmn", content: CHILD_BPMN, contentType: "text/xml" },
+      { name: "grandchild_lineage.bpmn", content: GRANDCHILD_BPMN, contentType: "text/xml" },
+    ]);
+    // An unrelated hierarchy created FIRST: its rows precede the target's in the raw engine order,
+    // so applying `from` before filtering would skip into (or past) the wrong rows.
+    await engine.createInstance({ processDefinitionId: "gp_lineage" });
+    const { processInstanceKey: rootKey } = await engine.createInstance({
+      processDefinitionId: "gp_lineage",
+    });
+
+    // A client-side selector on a `*Page` read must page the FILTERED result: an unrelated
+    // instance created first must not be counted by `from`, and `limit` must bound the page.
+    const firstPage = await engine.searchProcessInstancesPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { limit: 1 },
+    });
+    assert.equal(firstPage.items.length, 1, "limit bounds a client-filtered page");
+    assert.equal(firstPage.page.totalItems, 3, "totalItems counts the filtered result");
+    const rest = await engine.searchProcessInstancesPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { from: 1, limit: 10 },
+    });
+    assert.equal(rest.items.length, 2, "from offsets into the filtered result, not raw rows");
+    assert.ok(rest.items.every((i) => i.rootProcessInstanceKey === rootKey));
+    assert.deepEqual(
+      new Set([...firstPage.items, ...rest.items].map((i) => i.processInstanceKey)),
+      new Set([rootKey, ...(await engine.searchProcessInstances({ rootProcessInstanceKey: rootKey })).map((i) => i.processInstanceKey)]),
+      "the pages partition the filtered result",
+    );
+    const tasksPage = await engine.searchUserTasksPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { from: 1 },
+    });
+    assert.equal(tasksPage.items.length, 0, "user-task from offsets the filtered result");
+    await assert.rejects(
+      engine.searchProcessInstancesPage({
+        filter: { rootProcessInstanceKey: rootKey },
+        page: { after: "cursor" },
+      }),
+      /cursor paging/,
+      "cursor paging over a client-side selector fails loudly instead of returning a wrong page",
+    );
+
+  } finally {
+    await engine.close();
+  }
+});

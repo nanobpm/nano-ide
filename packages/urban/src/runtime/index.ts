@@ -483,18 +483,27 @@ export {
   agentHistorySearchRequest,
   agentInstanceSearchRequest,
   createNanoSdkEngineClient,
+  createOcaEngineClient,
   mapAgentHistoryPage,
   mapAgentInstancePage,
+  ocaClientConfig,
   SdkEngineClient,
+  workerTransportFor,
 } from "./engine/nanosdk.ts";
 export type {
+  NanoSdkActivatedJob,
   NanoSdkClient,
   NanoSdkEngineOptions,
   NanoSdkJobWorker,
   NanoSdkJobWorkerConfig,
+  OcaActivatedJob,
+  OcaClient,
+  OcaEngineOptions,
+  OcaJobWorker,
+  OcaJobWorkerConfig,
 } from "./engine/nanosdk.ts";
 export type { EngineSdkClient } from "./engine/sdk.ts";
-export { installSignalHandlers, runFromEnv } from "./run.ts";
+export { engineAuthConfig, installSignalHandlers, runFromEnv } from "./run.ts";
 export type { RunOptions } from "./run.ts";
 export { runDev, shouldReload } from "./devserver.ts";
 export type { DevDeps, DevOptions, DevServer } from "./devserver.ts";

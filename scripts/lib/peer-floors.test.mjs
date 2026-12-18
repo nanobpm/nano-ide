@@ -61,6 +61,27 @@ test("lockfile-only drift (manifest already derived) is detected and repaired", 
 	assert.deepEqual(lockfileDrift(lock, targets), []);
 });
 
+test("a peer missing from the lockfile mirror (key or whole map) is drift and is repaired", () => {
+	const { targets } = planPeerFloors([urban("0.2.0"), testkit({ "@nanobpm/urban": "^0.2.0" })]);
+	for (const entry of [{ peerDependencies: { openai: "^4.0.0" } }, {}]) {
+		const lock = { packages: { "packages/urban-testkit": entry } };
+		assert.deepEqual(lockfileDrift(lock, targets), [
+			{ dir: "packages/urban-testkit", dep: "@nanobpm/urban", from: undefined, to: "^0.2.0" },
+		]);
+		assert.equal(applyToLockfile(lock, targets), true);
+		assert.equal(lock.packages["packages/urban-testkit"].peerDependencies["@nanobpm/urban"], "^0.2.0");
+		assert.deepEqual(lockfileDrift(lock, targets), []);
+	}
+});
+
+test("a workspace missing from the lockfile entirely fails explicitly", () => {
+	const { targets } = planPeerFloors([urban("0.2.0"), testkit({ "@nanobpm/urban": "^0.2.0" })]);
+	for (const lock of [{ packages: {} }, {}]) {
+		assert.throws(() => lockfileDrift(lock, targets), /packages\/urban-testkit.*missing from package-lock\.json/);
+		assert.throws(() => applyToLockfile(lock, targets), /packages\/urban-testkit.*missing from package-lock\.json/);
+	}
+});
+
 test("the repo's own intra-repo peer floors track their siblings", async () => {
 	const { readdirSync, readFileSync, existsSync } = await import("node:fs");
 	const { join, dirname } = await import("node:path");

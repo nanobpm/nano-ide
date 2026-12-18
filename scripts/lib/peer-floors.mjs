@@ -72,10 +72,23 @@ export function applyToManifest(dir, manifest, drift) {
 export function lockfileDrift(lock, targets) {
 	const out = [];
 	for (const t of targets) {
-		const from = lock.packages?.[t.dir]?.peerDependencies?.[t.dep];
-		if (from !== undefined && from !== t.to) out.push({ dir: t.dir, dep: t.dep, from, to: t.to });
+		const from = lockEntry(lock, t.dir).peerDependencies?.[t.dep];
+		if (from !== t.to) out.push({ dir: t.dir, dep: t.dep, from, to: t.to });
 	}
 	return out;
+}
+
+/**
+ * The lockfile entry for a workspace dir. Fails closed: a workspace that declares an
+ * intra-repo peer but has no lockfile entry means the lockfile is out of sync with the
+ * workspaces (re-run `npm install`), which this script must not paper over.
+ * @param {{packages?: Record<string, {peerDependencies?: Record<string, string>}>}} lock
+ * @param {string} dir
+ */
+function lockEntry(lock, dir) {
+	const entry = lock.packages?.[dir];
+	if (!entry) throw new Error(`peer-floors: workspace "${dir}" is missing from package-lock.json; run npm install`);
+	return entry;
 }
 
 /**
@@ -88,8 +101,8 @@ export function lockfileDrift(lock, targets) {
 export function applyToLockfile(lock, targets) {
 	let changed = false;
 	for (const d of targets) {
-		const entry = lock.packages?.[d.dir];
-		if (!entry?.peerDependencies || !(d.dep in entry.peerDependencies)) continue;
+		const entry = lockEntry(lock, d.dir);
+		entry.peerDependencies ??= {};
 		if (entry.peerDependencies[d.dep] === d.to) continue;
 		entry.peerDependencies[d.dep] = d.to;
 		changed = true;

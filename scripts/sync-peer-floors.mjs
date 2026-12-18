@@ -45,7 +45,7 @@ if (write) {
 	}
 	if (applyToLockfile(lock, targets)) writeJson(lockPath, lock);
 	for (const d of drift) console.log(`sync:peer-floors — ${d.dir}: ${d.dep} ${d.from} -> ${d.to}`);
-	for (const d of lockDrift) console.log(`sync:peer-floors — package-lock.json ${d.dir}: ${d.dep} ${d.from} -> ${d.to}`);
+	for (const d of lockDrift) console.log(`sync:peer-floors — package-lock.json ${d.dir}: ${d.dep} ${d.from ?? "(missing)"} -> ${d.to}`);
 	if (drift.length === 0 && lockDrift.length === 0) console.log("sync:peer-floors — nothing to update.");
 	process.exit(unsupported.length > 0 ? 1 : 0);
 }
@@ -58,7 +58,7 @@ for (const d of drift) {
 }
 for (const d of lockDrift) {
 	console.error(
-		`::error::package-lock.json packages["${d.dir}"].peerDependencies["${d.dep}"] is "${d.from}"; ` +
+		`::error::package-lock.json packages["${d.dir}"].peerDependencies["${d.dep}"] is ${d.from === undefined ? "missing" : `"${d.from}"`}; ` +
 			`expected "${d.to}". Run \`npm run sync:peer-floors\`.`,
 	);
 }

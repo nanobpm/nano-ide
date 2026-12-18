@@ -460,7 +460,9 @@ export class OidcClient {
     const age = jwks === undefined ? Number.POSITIVE_INFINITY : this.now() - jwks.fetchedAt;
     const fresh = age < this.maxAgeMs;
     // An expired cache may still be served during an issuer outage, but only up to the stale bound.
-    const servableStale = jwks !== undefined && age < this.maxAgeMs + this.maxStaleMs ? jwks.keys : undefined;
+    // Re-evaluated at each use: a refresh can fail AFTER the stale deadline even if it started before.
+    const servableStale = () =>
+      jwks !== undefined && this.now() - jwks.fetchedAt < this.maxAgeMs + this.maxStaleMs ? jwks.keys : undefined;
     // The cooldown runs from the last fetch ATTEMPT (success or failure), so neither a stream of junk
     // kids nor a failing issuer turns every request into an issuer round-trip.
     const mayFetch = () =>
@@ -472,10 +474,11 @@ export class OidcClient {
         keys = await this.fetchJwks();
       } catch (e) {
         // A failed refresh of an expired cache keeps serving the last good set — within the bound.
-        if (!servableStale) throw e;
-        keys = servableStale;
+        const stale = servableStale();
+        if (!stale) throw e;
+        keys = stale;
       }
-    } else if (servableStale) keys = servableStale; // a refresh just failed: keep serving, within the bound
+    } else if (servableStale()) keys = jwks?.keys ?? []; // a refresh just failed: keep serving, within the bound
     else throw new Error("JWKS unavailable (a recent fetch failed; retrying after the cooldown)");
     let key = OidcClient.pick(keys, kid, kty);
     // Rotation: an unknown kid triggers ONE refetch, rate-limited as above.
@@ -572,9 +575,31 @@ export function claimAt(claims: Readonly<Record<string, unknown>>, name: string)
   return cur;
 }
 
-/** The top-level key that holds the claim `name` (what a session cookie must keep to re-read it). */
-function claimRootKey(claims: Readonly<Record<string, unknown>>, name: string): string {
-  return Object.hasOwn(claims, name) ? name : name.split(".")[0];
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/**
+ * Copy ONLY the claim `name` from `claims` into `kept` so that {@link claimAt} on `kept` reads the
+ * same value: an exact top-level key is copied as-is; a nested leaf is projected along its path
+ * (shared ancestors merged, siblings dropped) so unrelated nested data never bloats the session.
+ */
+export function projectClaim(kept: Record<string, unknown>, claims: Readonly<Record<string, unknown>>, name: string): void {
+  if (Object.hasOwn(claims, name)) {
+    if (claims[name] !== undefined) setOwn(kept, name, claims[name]);
+    return;
+  }
+  const value = claimAt(claims, name);
+  if (value === undefined) return;
+  const segs = name.split(".");
+  let cur = kept;
+  for (const seg of segs.slice(0, -1)) {
+    const next = Object.hasOwn(cur, seg) ? cur[seg] : undefined;
+    const copy: Record<string, unknown> = isRecord(next) ? { ...next } : {};
+    setOwn(cur, seg, copy);
+    cur = copy;
+  }
+  setOwn(cur, segs[segs.length - 1], value);
 }
 
 /**
@@ -1019,9 +1044,8 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     }
     // Keep the cookie small and bounded: only the claims the caller model reads.
     const kept: Record<string, unknown> = {};
-    const claimKeys = [config.claims.username, config.claims.groups, config.claims.login].map((n) => claimRootKey(claims, n));
-    for (const k of new Set(["sub", "iss", "name", "email", ...claimKeys])) {
-      if (claims[k] !== undefined) kept[k] = claims[k];
+    for (const n of new Set(["sub", "iss", "name", "email", config.claims.username, config.claims.groups, config.claims.login])) {
+      projectClaim(kept, claims, n);
     }
     const ttl = config.sessionTtlSeconds;
     const csrf = b64url(randomBytes(18));

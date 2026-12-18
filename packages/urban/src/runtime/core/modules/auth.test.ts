@@ -21,6 +21,7 @@ import {
   withFetchDeadline,
   groupsFromClaim,
   claimAt,
+  projectClaim,
 } from "./auth.ts";
 import { AUTH_SHELL_JS } from "./pages.ts";
 import { makeRsaKey, signJwt, startMockIssuer, type MockIssuer, type SigningKey } from "../../oidc-mock-issuer.test-utils.ts";
@@ -877,3 +878,40 @@ for (const [shape, groupsClaim, tokenClaims, wantGroups, wantRoles] of [
     });
   });
 }
+
+test("JWKS: a refresh that fails AFTER the stale deadline never serves the stale key (deadline rechecked)", async () => {
+  const key = await makeRsaKey("k1");
+  let down = false;
+  const start = Date.now();
+  let now = start;
+  const s = scriptedIssuer(() => {
+    if (!down) return Response.json({ keys: [key.jwk] });
+    now = start + 1000 + 5000 + 1; // the deadline passes while the failing fetch is in flight
+    return new Response("down", { status: 503 });
+  });
+  const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksMaxStaleMs: 5000, jwksRefreshCooldownMs: 100 });
+  const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(start / 1000) + 600 });
+  await c.verify(token);
+  down = true;
+  now = start + 5999; // stale but servable when the request starts
+  await assert.rejects(c.verify(token), /JWKS fetch failed/);
+});
+
+test("projectClaim: keeps only the configured nested leaf, merges shared ancestors, exact key wins", () => {
+  const claims = {
+    sub: "u",
+    profile: { groups: ["g"], login: "l", avatar: "x".repeat(4096) },
+    "https://example.com/groups": ["ns"],
+    a: { b: 2 },
+    "a.b": 1,
+  };
+  const kept: Record<string, unknown> = {};
+  for (const n of ["sub", "profile.groups", "profile.login", "https://example.com/groups", "a.b", "missing.leaf"]) projectClaim(kept, claims, n);
+  assert.deepEqual(kept.profile, { groups: ["g"], login: "l" });
+  assert.equal(claimAt(kept, "profile.groups") !== undefined, true);
+  assert.deepEqual(kept["https://example.com/groups"], ["ns"]);
+  assert.equal(claimAt(kept, "a.b"), 1); // exact key precedence preserved
+  assert.equal(Object.hasOwn(kept, "a"), false);
+  assert.equal(Object.hasOwn(kept, "missing"), false);
+  assert.equal(claims.profile.avatar.length, 4096); // the source claims are never mutated
+});

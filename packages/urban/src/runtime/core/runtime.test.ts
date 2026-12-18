@@ -799,3 +799,66 @@ test("#578: the shell links a real pages/app.js file but not a pages/app.css DIR
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// --- Shutdown lifecycle ordering (issue #449) ---
+
+test("stop() closes the engine BEFORE the data layer, so engine teardown can still settle handlers that use app.data (issue #449)", async () => {
+  const dir = await makeFixture();
+  const host = createNodeHost({ cwd: dir, log: () => {} });
+  let readDuringClose: unknown;
+  // An engine whose close() — like the test kit's — settles in-flight work that touches app.data.
+  const engine = new (class extends FakeEngine {
+    override async close() {
+      try {
+        readDuringClose = app.data!.repo("task").all().length;
+      } catch (e) {
+        readDuringClose = e;
+      }
+    }
+  })();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0 });
+  try {
+    await app.start();
+    await app.stop();
+    assert.equal(readDuringClose, 0, `app.data must still be open while the engine closes (got ${String(readDuringClose)})`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stop() lets a real-time in-flight handler finish its app.data write before closing the data layer (issue #449)", async () => {
+  const dir = await makeFixture();
+  await writeFile(
+    join(dir, "workers", "handlers.ts"),
+    `export const handlers = {
+      "wf.claim": async (job, app) => {
+        await globalThis.__issue449Gate;
+        app.data.repo("task").insert({ title: job.variables.title, status: "claimed" });
+        return { claimed: true };
+      },
+    };`,
+  );
+  let release!: () => void;
+  Reflect.set(
+    globalThis,
+    "__issue449Gate",
+    new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+  );
+  const host = createNodeHost({ cwd: dir, log: () => {} });
+  const engine = new FakeEngine();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0 });
+  try {
+    await app.start();
+    const job = engine.deliver("wf.claim", { jobKey: "j1", jobType: "wf.claim", variables: { title: "late" } });
+    const stopped = app.stop();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+    await stopped;
+    assert.deepEqual(await job, { claimed: true }, "the handler's data write must not hit a closed database");
+  } finally {
+    Reflect.deleteProperty(globalThis, "__issue449Gate");
+    await rm(dir, { recursive: true, force: true });
+  }
+});

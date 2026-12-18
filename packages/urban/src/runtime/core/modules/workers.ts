@@ -251,8 +251,38 @@ export async function mountWorkers(
   // virtual clock, so `advanceTime()` bounds the loop instead of it burning real wall-time;
   // in production it is the live scheduler (real timers) — no behavior change. Mirrors how
   // `mountTriggers`/`mountInstanceTracking` receive the same seam.
-  const clock = schedulerClock(sched);
+  //
+  // Shutdown lifecycle (issue #449): `stop()` aborts `stopping`, and the app clock's `wait()` is
+  // bound to it (composed with any scheduler shutdown signal) so a handler parked on a virtual-clock
+  // wait unwinds at teardown instead of wedging `stop()` on a timer no one will advance.
+  const stopping = new AbortController();
+  const clock = schedulerClock({
+    ...sched,
+    signal: sched.signal ? AbortSignal.any([sched.signal, stopping.signal]) : stopping.signal,
+  });
   const clockedApp: AppApi = { ...app, now: clock.now, wait: clock.wait };
+
+  // Active handler invocations (issue #449). A worker subscription's `unsubscribe()` only stops
+  // NEW deliveries; a handler already running keeps using `app.data`/`app.engine`. `stop()` awaits
+  // every active handler to settlement so the app's teardown can only close the data layer and the
+  // engine underneath a handler AFTER it finished — never while it is mid-flight. A handler that
+  // itself triggers the app's teardown (and so awaits this `stop()`) is excluded via the host's async
+  // store, otherwise `stop()` would dead-await the handler that is awaiting it.
+  const active = new Set<Promise<unknown>>();
+  const ownStore = ctx.host.createAsyncStore?.<{ own?: Promise<unknown> }>();
+  const track = <R>(run: () => R | Promise<R>): Promise<R> => {
+    const slot: { own?: Promise<unknown> } = {};
+    // An async IIFE runs `run` synchronously (no extra tick before the handler starts) while
+    // normalising a sync throw into a rejection.
+    const p = (async () => (ownStore ? ownStore.run(slot, run) : run()))();
+    slot.own = p;
+    active.add(p);
+    const forget = () => {
+      active.delete(p);
+    };
+    p.then(forget, forget);
+    return p;
+  };
 
   // The framework lineage projection (issue #254): each activated job records the `_urban.lineage`
   // edge its instance carries, so intent→progress lineage materialises for free. Absent when the
@@ -317,13 +347,14 @@ export async function mountWorkers(
         env: (n) => app.env(n),
         evaluateDecision: app.sdk ? sdkDecisionEvaluator(app.sdk) : undefined,
       };
-      const wrapped: JobHandler = (job) => {
-        if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
-        return runInJobContext(
-          jobExecContext(job, jobType),
-          () => runLlmJob(job.variables, binding, rt),
-        );
-      };
+      const wrapped: JobHandler = (job) =>
+        track(() => {
+          if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
+          return runInJobContext(
+            jobExecContext(job, jobType),
+            () => runLlmJob(job.variables, binding, rt),
+          );
+        });
       const sub = await ctx.engine.registerWorker(jobType, wrapped, {
         workerName: `${ctx.manifest.id}:${jobType}`,
         // The declared job lock timeout (issue #596) — absent ⇒ the engine/SDK default.
@@ -342,13 +373,14 @@ export async function mountWorkers(
           `(expected handlers["${jobType}"], a named export, or a default function)`,
       );
     }
-    const wrapped: JobHandler = (job) => {
-      if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
-      return runInJobContext(
-        jobExecContext(job, jobType),
-        () => handler(job, withJobLog(clockedApp, job)),
-      );
-    };
+    const wrapped: JobHandler = (job) =>
+      track(() => {
+        if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
+        return runInJobContext(
+          jobExecContext(job, jobType),
+          () => handler(job, withJobLog(clockedApp, job)),
+        );
+      });
     const sub = await ctx.engine.registerWorker(jobType, wrapped, {
       workerName: `${ctx.manifest.id}:${jobType}`,
       // The declared job lock timeout (issue #596) — absent ⇒ the engine/SDK default.
@@ -365,6 +397,17 @@ export async function mountWorkers(
     async stop() {
       // Graceful unsubscribe on exit (defensive against the Falcon dead-subscriber stall).
       await Promise.allSettled(subs.map((s) => s.unsubscribe()));
+      // Then cancel virtual-clock parks and await every still-active handler (issue #449), so the
+      // runtime tears the data layer and engine down only once no handler can touch them. Loop to a
+      // fixpoint: a delivery racing the unsubscribe may still add a handler. Exclude the caller's own
+      // handler (a handler-initiated app stop) so this never dead-awaits itself.
+      stopping.abort(new Error("workers stopping"));
+      const own = ownStore?.current()?.own;
+      for (;;) {
+        const pending = [...active].filter((p) => p !== own);
+        if (pending.length === 0) break;
+        await Promise.allSettled(pending);
+      }
     },
     describe: () => ({ jobTypes }),
   };

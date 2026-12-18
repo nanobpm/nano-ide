@@ -213,12 +213,18 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
         host.log("warn", "error stopping module", { error: String(e) });
       }
     }
-    if (data) data.closeAll();
+    // Close the engine BEFORE the data layer (issue #449). Engine teardown settles any handler
+    // still in flight (the test kit awaits real-time handlers before freeing its engine), and such a
+    // handler may still use `app.data` — closing the data layer first would turn an otherwise-valid
+    // in-flight handler into a job failure against a closed database. The workers module's `stop()`
+    // above already awaited the handlers it dispatched; this ordering covers whatever the engine
+    // still settles itself. Nothing in engine teardown needs the data layer closed first.
     try {
       await engine.close();
     } catch (e) {
       host.log("warn", "error closing engine", { error: String(e) });
     }
+    if (data) data.closeAll();
     mounted.length = 0;
     for (const k of Object.keys(describe)) delete describe[k];
     server = undefined;

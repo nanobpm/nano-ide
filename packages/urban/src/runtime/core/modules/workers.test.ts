@@ -2,7 +2,7 @@ import { test } from "node:test";
 import { createLogger } from "../logger.ts";
 import assert from "node:assert/strict";
 import type { AppApi, RuntimeContext } from "../context.ts";
-import type { EngineClient, EngineJob, HostContext, JobHandler, WorkerSubscription } from "../host.ts";
+import type { AsyncStore, EngineClient, EngineJob, HostContext, JobHandler, WorkerSubscription } from "../host.ts";
 import type { AppManifest } from "../manifest.ts";
 import { DataLayer, type ProvisionedSource } from "./datasource.ts";
 import { mountWorkers, sdkDecisionEvaluator, type AppJobHandler } from "./workers.ts";
@@ -596,4 +596,76 @@ test("mountWorkers defaults the app clock to real timers when no scheduler is in
     globalThis.setTimeout = realSetTimeout;
     Date.now = realDateNow;
   }
+});
+
+// --- Shutdown lifecycle (issue #449): stop() must not return while a handler is mid-flight. ---
+
+test("stop() awaits a handler parked on real-time work before resolving (issue #449)", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let finished = false;
+  const slow: AppJobHandler = async () => {
+    await gate; // real-time async work (e.g. an HTTP call) the teardown cannot cancel
+    finished = true;
+    return {};
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "slow", handler: "workers/slow.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: slow });
+  const handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0));
+  const done = engine.deliver("slow", { jobKey: "j1", jobType: "slow", processInstanceKey: "pi", variables: {} });
+
+  let stopped = false;
+  const stopping = handle.stop().then(() => {
+    stopped = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(stopped, false, "stop() must not resolve while a handler is still running");
+  release();
+  await stopping;
+  assert.equal(finished, true, "the handler ran to completion before stop() resolved");
+  await done;
+});
+
+test("stop() cancels a handler parked on a virtual-clock wait instead of hanging (issue #449)", async () => {
+  const parked: AppJobHandler = async (_job, appApi) => {
+    await appApi.wait(60_000); // nothing will advance the virtual clock during teardown
+    return {};
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "parked", handler: "workers/parked.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: parked });
+  const sched = fakeScheduler(0);
+  const handle = await mountWorkers(ctx, makeApp(), sched);
+  const done = engine.deliver("parked", { jobKey: "j1", jobType: "parked", processInstanceKey: "pi", variables: {} });
+  assert.equal(sched.pending(), 1);
+  await handle.stop();
+  await assert.rejects(Promise.resolve(done), "the parked wait is cancelled, unwinding the handler");
+  assert.equal(sched.pending(), 0, "the cancelled wait disarms its virtual timer");
+});
+
+test("stop() called from inside a handler does not dead-await that handler (issue #449)", async () => {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  let handle!: Awaited<ReturnType<typeof mountWorkers>>;
+  const selfStopping: AppJobHandler = async () => {
+    await handle.stop();
+    return { stopped: true };
+  };
+  const engine = new MiniEngine();
+  const { ctx } = makeCtx({ workers: [{ taskType: "self", handler: "workers/self.ts" }] }, engine);
+  ctx.host.importModule = async () => ({ default: selfStopping });
+  ctx.host.createAsyncStore = <T>(): AsyncStore<T> => {
+    const als = new AsyncLocalStorage<T>();
+    return {
+      run<R>(value: T, fn: () => R): R {
+        return als.run(value, fn);
+      },
+      current: () => als.getStore(),
+    };
+  };
+  handle = await mountWorkers(ctx, makeApp(), fakeScheduler(0));
+  const out = await engine.deliver("self", { jobKey: "j1", jobType: "self", processInstanceKey: "pi", variables: {} });
+  assert.deepEqual(out, { stopped: true });
 });

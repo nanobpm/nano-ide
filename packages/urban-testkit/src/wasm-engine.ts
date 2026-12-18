@@ -216,6 +216,11 @@ const DEFAULT_MAX_JOBS = 32;
 /** A hard cap on drain iterations, so a worker that endlessly re-creates work
  *  (a modelling bug) surfaces as a thrown error instead of hanging the test. */
 const MAX_DRAIN_ITERATIONS = 100_000;
+/** Default real-time bound on how long {@link WasmEngineClient.close} waits for in-flight handlers
+ *  and operations to settle (issue #449). The iteration cap only bounds work that keeps RE-CREATING
+ *  in-flight work; a handler parked on real-time work that never settles (a stalled dependency) is a
+ *  single pending promise and would hang teardown forever without a wall-clock bound. */
+export const DEFAULT_CLOSE_SETTLE_TIMEOUT_MS = 30_000;
 
 /** A real-timer macrotask yield: runs after every currently-queued microtask, so awaiting it
  *  lets a just-dispatched worker handler's async chain drain to the point it either completes
@@ -379,6 +384,13 @@ export class WasmEngineClient implements EngineClient {
    *  and may have enqueued fresh engine work, so it loops for another activation pass instead of
    *  returning early on `!activatedAny` and leaving that work undrained until a later `settle`. */
   #completions = 0;
+  /** In-flight public MUTATING operations (see {@link #op}), each mapped to the tracked promise of the
+   *  worker handler that issued it (undefined for an external caller). A public op can be suspended
+   *  across {@link close} — e.g. `createInstance({ awaitCompletion: true })` awaits `drain()` and only
+   *  then reads the instance's variables — so close() awaits these alongside {@link #inflight} before
+   *  `free()`, instead of letting the continuation touch a released engine (issue #449). An op issued
+   *  by a handler that is itself parked in close() is excluded, mirroring {@link #closeAwaiters}. */
+  readonly #ops = new Map<Promise<void>, Promise<void> | undefined>();
   /** Shutdown lifecycle for {@link close}. `#closing` flips true the instant close() begins and
    *  gates {@link drain} so a concurrently-suspended drain cannot activate jobs on an engine that is
    *  being (or has been) freed. `#shutdown` is aborted at the same point and surfaced via
@@ -422,6 +434,32 @@ export class WasmEngineClient implements EngineClient {
     return this.#engine;
   }
 
+  /** The single operation gate every public mutating {@link EngineClient} op runs through (issue
+   *  #449). Once {@link close} has begun (`#closing`), a NEW op is rejected up front with the same
+   *  categorical "used after close()" fault as {@link #liveEngine}; an op already running is tracked
+   *  in {@link #ops} so close() awaits it to settlement before `free()` — the lifecycle lock spans
+   *  the whole public operation, not just `drain()`'s activation pass. */
+  #op<T>(run: () => Promise<T>): Promise<T> {
+    if (this.#closing) {
+      return Promise.reject(
+        new Error(
+          "WasmEngineClient: engine used after close() — the engine is shutting down and accepts no new operations",
+        ),
+      );
+    }
+    const owner = this.#handlerContext.getStore()?.own;
+    const result = run();
+    const settled = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#ops.set(settled, owner);
+    void settled.then(() => {
+      this.#ops.delete(settled);
+    });
+    return result;
+  }
+
   /** A shutdown {@link AbortSignal} that aborts when {@link close} begins. The test kit threads it
    *  into the scheduler backing `app.wait()`, so a worker handler parked on the virtual clock is
    *  cancelled at teardown rather than wedging `close()` on a timer that will never fire (the
@@ -443,30 +481,32 @@ export class WasmEngineClient implements EngineClient {
   async deployResources(
     resources: { name: string; content: string; contentType: string }[],
   ): Promise<{ deployed: number }> {
-    // The runtime's `deployModels` sends every deployable here — BPMN + DMN (`text/xml`),
-    // `.form` (`application/json`), and, under ADR 0062 deploy-by-convention, any other file
-    // swept from `resources/`. Only executable models can run under the WASM engine: BPMN/DMN
-    // are parsed by the engine. This adapter does *not* forward `.form` resources into the engine
-    // (only `isEngineModel` resources are deployed above), so a deployed `.form` is accepted and
-    // counted but is not resolvable here — deploying it populates no read model. The `getForm`
-    // read path delegates to the engine's real read model (`getFormByKey`), not a JS shadow store,
-    // but it can only return a form once the `.form` *write* path (Magikcraft/nano-bpm#815) lands
-    // *and* this adapter is updated to forward `.form` content; that does not happen automatically.
-    // Any *other* generic resource likewise has no read surface here. Every non-executable resource
-    // is inert to the BPMN parser here.
-    //
-    // The authored XML is deployed UNMODIFIED: a `<bpmn:callActivity>` reaches the engine as-is and
-    // executes natively — the engine instantiates the called process as a real child instance and
-    // the parent parks until it completes (`@nanobpm/engine-wasm` ≥ 0.6.0). Consequence for
-    // consumers: the called process must be deployed to this same engine, or the engine raises a
-    // recoverable `CalledElementError` incident on the call activity — production-faithful behaviour.
-    for (const r of resources) {
-      if (isEngineModel(r)) this.#liveEngine.deploy(r.content);
-    }
-    // Match `SdkEngineClient.deployResources`: the deployment accepts every resource, so the
-    // `deployed` count is the total — a form (or any non-executable asset) still counts as
-    // deployed even though the WASM engine doesn't execute it.
-    return { deployed: resources.length };
+    return this.#op(async () => {
+      // The runtime's `deployModels` sends every deployable here — BPMN + DMN (`text/xml`),
+      // `.form` (`application/json`), and, under ADR 0062 deploy-by-convention, any other file
+      // swept from `resources/`. Only executable models can run under the WASM engine: BPMN/DMN
+      // are parsed by the engine. This adapter does *not* forward `.form` resources into the engine
+      // (only `isEngineModel` resources are deployed above), so a deployed `.form` is accepted and
+      // counted but is not resolvable here — deploying it populates no read model. The `getForm`
+      // read path delegates to the engine's real read model (`getFormByKey`), not a JS shadow store,
+      // but it can only return a form once the `.form` *write* path (Magikcraft/nano-bpm#815) lands
+      // *and* this adapter is updated to forward `.form` content; that does not happen automatically.
+      // Any *other* generic resource likewise has no read surface here. Every non-executable resource
+      // is inert to the BPMN parser here.
+      //
+      // The authored XML is deployed UNMODIFIED: a `<bpmn:callActivity>` reaches the engine as-is and
+      // executes natively — the engine instantiates the called process as a real child instance and
+      // the parent parks until it completes (`@nanobpm/engine-wasm` ≥ 0.6.0). Consequence for
+      // consumers: the called process must be deployed to this same engine, or the engine raises a
+      // recoverable `CalledElementError` incident on the call activity — production-faithful behaviour.
+      for (const r of resources) {
+        if (isEngineModel(r)) this.#liveEngine.deploy(r.content);
+      }
+      // Match `SdkEngineClient.deployResources`: the deployment accepts every resource, so the
+      // `deployed` count is the total — a form (or any non-executable asset) still counts as
+      // deployed even though the WASM engine doesn't execute it.
+      return { deployed: resources.length };
+    });
   }
 
   async createInstance(input: {
@@ -477,38 +517,42 @@ export class WasmEngineClient implements EngineClient {
     processInstanceKey: string;
     variables?: Record<string, unknown>;
   }> {
-    const snap = this.#parseObj(
-      this.#liveEngine.createInstance(
-        input.processDefinitionId,
-        // Auto-thread the `_urban.lineage` envelope via the same shared step the live
-        // SdkEngineClient uses (No Drift Surfaces), so lineage is observable in-harness (issue #254).
-        JSON.stringify(applyAmbientLineage(input.variables)),
-      ),
-    );
-    const processInstanceKey = requireCreated(snap.created);
-    // The create snapshot does not name the definition version it resolved to; the read model's
-    // row for the new instance does, so derive the identity from it (the same row
-    // `searchProcessInstances` maps) rather than re-resolving "latest version" here. Read it
-    // *before* draining: the identity is fixed at creation, and a worker may `close()` the
-    // engine mid-drain, after which the read model is gone.
-    const [row] = await this.searchProcessInstances({ processInstanceKeys: [processInstanceKey] });
-    const identity: ProcessDefinitionIdentity = row ? pickProcessDefinitionIdentity(row) : {};
-    // Registered workers run autonomously against a live engine; mirror that by
-    // draining to quiescence so a job whose worker is registered is served now.
-    await this.drain();
-    if (input.awaitCompletion) {
-      return {
-        processInstanceKey,
-        ...identity,
-        variables: this.#instanceVariables(processInstanceKey),
-      };
-    }
-    return { processInstanceKey, ...identity };
+    return this.#op(async () => {
+      const snap = this.#parseObj(
+        this.#liveEngine.createInstance(
+          input.processDefinitionId,
+          // Auto-thread the `_urban.lineage` envelope via the same shared step the live
+          // SdkEngineClient uses (No Drift Surfaces), so lineage is observable in-harness (issue #254).
+          JSON.stringify(applyAmbientLineage(input.variables)),
+        ),
+      );
+      const processInstanceKey = requireCreated(snap.created);
+      // The create snapshot does not name the definition version it resolved to; the read model's
+      // row for the new instance does, so derive the identity from it (the same row
+      // `searchProcessInstances` maps) rather than re-resolving "latest version" here. Read it
+      // *before* draining: the identity is fixed at creation, and a worker may `close()` the
+      // engine mid-drain, after which the read model is gone.
+      const [row] = await this.searchProcessInstances({ processInstanceKeys: [processInstanceKey] });
+      const identity: ProcessDefinitionIdentity = row ? pickProcessDefinitionIdentity(row) : {};
+      // Registered workers run autonomously against a live engine; mirror that by
+      // draining to quiescence so a job whose worker is registered is served now.
+      await this.drain();
+      if (input.awaitCompletion) {
+        return {
+          processInstanceKey,
+          ...identity,
+          variables: this.#instanceVariables(processInstanceKey),
+        };
+      }
+      return { processInstanceKey, ...identity };
+    });
   }
 
   async cancelInstance(input: { processInstanceKey: string }): Promise<void> {
-    this.#liveEngine.cancelInstance(input.processInstanceKey);
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.cancelInstance(input.processInstanceKey);
+      await this.drain();
+    });
   }
 
   async publishMessage(input: {
@@ -516,12 +560,14 @@ export class WasmEngineClient implements EngineClient {
     correlationKey?: string;
     variables?: Record<string, unknown>;
   }): Promise<void> {
-    this.#liveEngine.correlateMessage(
-      input.name,
-      input.correlationKey ?? "",
-      JSON.stringify(applyAmbientLineage(input.variables)),
-    );
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.correlateMessage(
+        input.name,
+        input.correlationKey ?? "",
+        JSON.stringify(applyAmbientLineage(input.variables)),
+      );
+      await this.drain();
+    });
   }
 
   async searchUserTasks(filter?: UserTaskSearchFilter): Promise<UserTaskSummary[]> {
@@ -631,8 +677,10 @@ export class WasmEngineClient implements EngineClient {
     userTaskKey: string,
     variables?: Record<string, unknown>,
   ): Promise<void> {
-    this.#liveEngine.completeUserTask(userTaskKey, JSON.stringify(variables ?? {}));
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.completeUserTask(userTaskKey, JSON.stringify(variables ?? {}));
+      await this.drain();
+    });
   }
 
   async searchProcessInstances(filter?: ProcessInstanceFilter): Promise<ProcessInstanceSnapshot[]> {
@@ -1014,15 +1062,19 @@ export class WasmEngineClient implements EngineClient {
 
   /** Complete a {@link leaseJobs} attempt (committing its agent history), then drain. */
   async completeLeasedJob(job: LeasedJob, variables: Record<string, unknown> = {}): Promise<void> {
-    this.#liveEngine.completeJob(job.jobKey, JSON.stringify(variables), job.jobLeaseToken);
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.completeJob(job.jobKey, JSON.stringify(variables), job.jobLeaseToken);
+      await this.drain();
+    });
   }
 
   /** Fail a {@link leaseJobs} attempt with `retries` left (its agent history stays PENDING until a
    *  later attempt's completion discards it), then drain. */
   async failLeasedJob(job: LeasedJob, retries: number, message = "failed"): Promise<void> {
-    this.#liveEngine.failJob(job.jobKey, retries, message, job.jobLeaseToken);
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.failJob(job.jobKey, retries, message, job.jobLeaseToken);
+      await this.drain();
+    });
   }
 
   /** Testkit-only driver: create an agent instance on the read-model engine
@@ -1052,8 +1104,10 @@ export class WasmEngineClient implements EngineClient {
    *  {@link updateJobRetries}). Drains afterward so a re-activated job is served, mirroring a live
    *  push engine (parity with `SdkEngineClient`, whose engine serves it server-side). */
   async resolveIncident(input: { incidentKey: string }): Promise<void> {
-    this.#liveEngine.resolveIncident(requireKey(input.incidentKey, "incidentKey"));
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.resolveIncident(requireKey(input.incidentKey, "incidentKey"));
+      await this.drain();
+    });
   }
 
   /** Set a failed job's remaining retries — the "retry a failed job" operation. Bumping retries
@@ -1061,16 +1115,18 @@ export class WasmEngineClient implements EngineClient {
    *  return it to the pool. Drains afterward for the same push-parity reason as the other
    *  mutating calls. */
   async updateJobRetries(input: { jobKey: string; retries: number }): Promise<void> {
-    const jobKey = requireKey(input.jobKey, "jobKey");
-    // `retries` reaches the engine as the job's remaining retry count, and `number` admits `NaN`,
-    // fractional, and negative values — none of which is a valid retry count. Reject them up front
-    // so a tool-driven call fails with a clear message instead of an opaque engine error, matching
-    // `SdkEngineClient.updateJobRetries`.
-    if (!Number.isInteger(input.retries) || input.retries < 0) {
-      throw new Error("retries must be a non-negative integer");
-    }
-    this.#liveEngine.updateRetries(jobKey, input.retries);
-    await this.drain();
+    return this.#op(async () => {
+      const jobKey = requireKey(input.jobKey, "jobKey");
+      // `retries` reaches the engine as the job's remaining retry count, and `number` admits `NaN`,
+      // fractional, and negative values — none of which is a valid retry count. Reject them up front
+      // so a tool-driven call fails with a clear message instead of an opaque engine error, matching
+      // `SdkEngineClient.updateJobRetries`.
+      if (!Number.isInteger(input.retries) || input.retries < 0) {
+        throw new Error("retries must be a non-negative integer");
+      }
+      this.#liveEngine.updateRetries(jobKey, input.retries);
+      await this.drain();
+    });
   }
 
   /** Set (merge) variables into a scope (`scopeKey` is a process-instance or element-instance
@@ -1082,12 +1138,14 @@ export class WasmEngineClient implements EngineClient {
     variables: Record<string, unknown>;
     local?: boolean;
   }): Promise<void> {
-    this.#liveEngine.setVariables(
-      requireKey(input.scopeKey, "scopeKey"),
-      JSON.stringify(input.variables),
-      input.local ?? false,
-    );
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.setVariables(
+        requireKey(input.scopeKey, "scopeKey"),
+        JSON.stringify(input.variables),
+        input.local ?? false,
+      );
+      await this.drain();
+    });
   }
 
   async registerWorker(
@@ -1095,32 +1153,38 @@ export class WasmEngineClient implements EngineClient {
     handler: JobHandler,
     options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
   ): Promise<WorkerSubscription> {
-    // Gate registration on the same live-engine boundary every other public op uses (No Drift
-    // Surfaces): after close()/free() a fresh worker would be inserted into `#workers` (already
-    // cleared by `#doClose`) and — because `drain()` bails on `#closing` — the call would still
-    // resolve with a live-looking subscription that retains the handler on a freed engine. Touch
-    // `#liveEngine` for its freed-throw side effect so that misuse faults with the categorical
-    // "used after close()" error instead of leaking a subscription over a dead handle.
-    void this.#liveEngine;
-    this.#workers.set(jobType, {
-      handler,
-      workerName: options?.workerName ?? `urban-testkit:${jobType}`,
-      maxParallelJobs: options?.maxParallelJobs ?? DEFAULT_MAX_JOBS,
-      timeoutMs: options?.timeoutMs,
-      fetchVariables: options?.fetchVariables,
+    return this.#op(async () => {
+      // Gate registration on the same live-engine boundary every other public op uses (No Drift
+      // Surfaces): after close()/free() a fresh worker would be inserted into `#workers` (already
+      // cleared by `#doClose`) and — because `drain()` bails on `#closing` — the call would still
+      // resolve with a live-looking subscription that retains the handler on a freed engine. Touch
+      // `#liveEngine` for its freed-throw side effect so that misuse faults with the categorical
+      // "used after close()" error instead of leaking a subscription over a dead handle.
+      void this.#liveEngine;
+      this.#workers.set(jobType, {
+        handler,
+        workerName: options?.workerName ?? `urban-testkit:${jobType}`,
+        maxParallelJobs: options?.maxParallelJobs ?? DEFAULT_MAX_JOBS,
+        timeoutMs: options?.timeoutMs,
+        fetchVariables: options?.fetchVariables,
+      });
+      // A freshly-registered worker picks up any jobs already waiting for its type.
+      await this.drain();
+      const workers = this.#workers;
+      return {
+        jobType,
+        async unsubscribe() {
+          workers.delete(jobType);
+        },
+      };
     });
-    // A freshly-registered worker picks up any jobs already waiting for its type.
-    await this.drain();
-    const workers = this.#workers;
-    return {
-      jobType,
-      async unsubscribe() {
-        workers.delete(jobType);
-      },
-    };
   }
 
-  async close(): Promise<void> {
+  /** Options for {@link close}. `settleTimeoutMs` bounds (in real time) the wait for in-flight
+   *  handlers/operations before `free()`; on expiry close() rejects WITHOUT freeing (a leak is safer
+   *  than a use-after-free) so the caller can cancel/retry. Only the call that starts the memoized
+   *  teardown run applies its options. Defaults to {@link DEFAULT_CLOSE_SETTLE_TIMEOUT_MS}. */
+  async close(options?: { settleTimeoutMs?: number }): Promise<void> {
     // A worker handler can call close() (it reaches the engine via `AppApi`). Record its OWN tracked
     // promise as a close-awaiter so `#settleInflight()` excludes it from the wait: that promise cannot
     // settle until close() returns, so waiting on it would deadlock. Register here for EVERY handler
@@ -1156,7 +1220,7 @@ export class WasmEngineClient implements EngineClient {
         settle = resolve;
         fail = reject;
       });
-      this.#doClose().then(settle, (err: unknown) => {
+      this.#doClose(options?.settleTimeoutMs ?? DEFAULT_CLOSE_SETTLE_TIMEOUT_MS).then(settle, (err: unknown) => {
         if (!this.#freed) this.#closeRun = undefined;
         fail(err);
       });
@@ -1164,7 +1228,7 @@ export class WasmEngineClient implements EngineClient {
     return this.#closeRun;
   }
 
-  async #doClose(): Promise<void> {
+  async #doClose(settleTimeoutMs: number): Promise<void> {
     // Enter the shutdown state up front (idempotent). `#closing` gates a concurrently-suspended
     // `drain()` from activating jobs on an engine that is about to be freed, and aborting `#shutdown`
     // cancels handlers parked on the app clock's `wait()` — a virtual timer no `advanceTime` will
@@ -1192,7 +1256,7 @@ export class WasmEngineClient implements EngineClient {
     // released engine, reproducing the very issue #446 use-after-free the drain exists to prevent.
     // Leaving the engine allocated is a leak, but a leak is strictly safer than a use-after-free,
     // and it keeps the engine available for the caller to cancel/retry while the failure surfaces.
-    await this.#settleInflight();
+    await this.#settleInflight(settleTimeoutMs);
     // Reached only once `#inflight` is empty — safe to release the engine.
     this.#workers.clear();
     this.#workerMocks.clear();
@@ -1242,8 +1306,10 @@ export class WasmEngineClient implements EngineClient {
   /** Advance the virtual clock by `ms`, firing due timers, then drain workers so
    *  any jobs the timers created are served. */
   async advanceTime(ms: number): Promise<void> {
-    this.#liveEngine.advanceTime(ms);
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.advanceTime(ms);
+      await this.drain();
+    });
   }
 
   /** The current virtual clock (ms). */
@@ -1426,7 +1492,34 @@ export class WasmEngineClient implements EngineClient {
    *  forever — {@link close} treats that throw as "not settled" and pointedly does NOT free. A
    *  handler that self-initiates close() (or a peer that re-enters it) is excluded from the wait (see
    *  the body) so it does not dead-await itself. */
-  async #settleInflight(): Promise<void> {
+  async #settleInflight(timeoutMs: number): Promise<void> {
+    // Real-time bound (issue #449): a never-settling handler is one pending promise, invisible to the
+    // iteration cap below, so race the whole settlement against a wall-clock deadline.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<"expired">((resolve) => {
+      timer = setTimeout(() => resolve("expired"), timeoutMs);
+    });
+    let abandoned = false;
+    const settling = this.#settlePeers(() => abandoned);
+    // After an expiry the abandoned pass may still reject later; never let that escape unhandled.
+    settling.catch(() => {});
+    try {
+      const outcome = await Promise.race([settling, expired]);
+      if (outcome === "expired") {
+        abandoned = true;
+        throw new Error(
+          `close() timed out after ${timeoutMs}ms waiting for in-flight handlers/operations to settle ` +
+            "(a worker handler stalled on real-time work?); the engine was NOT freed",
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+      // Unblock a settle pass still parked on its wake so it does not leak past the timeout.
+      this.#closeAwaiterWake?.();
+    }
+  }
+
+  async #settlePeers(abandoned: () => boolean): Promise<"settled"> {
     // A worker handler can itself call close() (workers reach the engine via `AppApi`), so its OWN
     // tracked promise sits in `#inflight` while it awaits close(). That promise can only settle AFTER
     // close() returns, so waiting on it here would deadlock — close() awaiting the handler that is
@@ -1437,7 +1530,8 @@ export class WasmEngineClient implements EngineClient {
     // whenever it adds an awaiter — and re-filter the moment a peer parks on close(). For an external
     // close() the set is empty and nothing is excluded — the original whole-set wait, unchanged.
     for (let i = 0; i < MAX_DRAIN_ITERATIONS; i++) {
-      const peers = [...this.#inflight].filter((p) => !this.#closeAwaiters.has(p));
+      if (abandoned()) return "settled";
+      const peers = this.#unsettledPeers();
       if (peers.length === 0) break;
       const woken = new Promise<void>((resolve) => {
         this.#closeAwaiterWake = resolve;
@@ -1445,12 +1539,24 @@ export class WasmEngineClient implements EngineClient {
       await Promise.race([Promise.allSettled(peers), woken]);
       this.#closeAwaiterWake = undefined;
     }
-    if ([...this.#inflight].some((p) => !this.#closeAwaiters.has(p))) {
+    if (this.#unsettledPeers().length > 0) {
       throw new Error(
         `close() did not settle in-flight handlers after ${MAX_DRAIN_ITERATIONS} iterations ` +
           "(a worker handler perpetually re-creating in-flight work?)",
       );
     }
+    return "settled";
+  }
+
+  /** Everything {@link #settleInflight} must await before `free()`: every in-flight handler and every
+   *  in-flight public op (issue #449), minus close-awaiters and ops those close-awaiters issued (they
+   *  can only settle after close() returns, so awaiting them would deadlock). */
+  #unsettledPeers(): Promise<void>[] {
+    const handlers = [...this.#inflight].filter((p) => !this.#closeAwaiters.has(p));
+    const ops = [...this.#ops]
+      .filter(([, owner]) => owner === undefined || !this.#closeAwaiters.has(owner))
+      .map(([op]) => op);
+    return [...handlers, ...ops];
   }
 
   /** Surface (once) the first engine-completion error any tracked handler captured, clearing it so

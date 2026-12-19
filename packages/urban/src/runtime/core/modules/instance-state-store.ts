@@ -14,7 +14,7 @@
 // domain model / DB Manager (see `SqliteGateway.schema()`), like the lineage tables — and NEVER
 // app-written. Recording is idempotent: re-recording an unchanged state is a no-op.
 
-import type { ProcessInstanceSnapshot, ProcessInstanceState, SqliteDb } from "../host.ts";
+import { isProcessInstanceState, type ProcessInstanceSnapshot, type ProcessInstanceState, type SqliteDb } from "../host.ts";
 import { type Clock, systemClock } from "./lineage-store.ts";
 
 /** The instance-state projection table. Framework bookkeeping, so `_urban_`-prefixed to stay hidden
@@ -63,7 +63,7 @@ function normalizeState(raw: string): ProcessInstanceState {
   // Validate rather than coerce: silently mapping an unknown value to "ACTIVE" would let corrupted rows
   // or an unhandled new engine state masquerade as ACTIVE and produce incorrect derived edges. Surface
   // the bad data loudly instead.
-  if (raw === "ACTIVE" || raw === "COMPLETED" || raw === "TERMINATED") return raw;
+  if (isProcessInstanceState(raw)) return raw;
   throw new Error(
     `${INSTANCE_STATE_TABLE} contains an unexpected state ${JSON.stringify(raw)} — refusing to coerce to ACTIVE (data corruption or an unhandled engine state)`,
   );

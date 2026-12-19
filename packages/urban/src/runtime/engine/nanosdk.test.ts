@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { PROCESS_INSTANCE_STATES } from "../core/host.ts";
 import {
   agentInstanceSearchRequest,
   createOcaEngineClient,
@@ -602,14 +603,47 @@ test("searchProcessInstances skips keyless and unrecognized-state rows", async (
     searchProcessInstances: async () => ({
       items: [
         { processInstanceKey: "", state: "TERMINATED" }, // keyless → skipped
-        { processInstanceKey: 9, state: "SUSPENDED" }, // unknown state → skipped
+        { processInstanceKey: 9, state: "MIGRATING" }, // unknown state → skipped
         { processInstanceKey: 10, state: "completed" }, // case-insensitive → mapped
+        { processInstanceKey: 11, state: "SUSPENDED" }, // suspended is a real state → mapped (issue #723)
       ],
     }),
   });
   const engine = new SdkEngineClient(client);
   const out = await engine.searchProcessInstances();
-  assert.deepEqual(out, [{ processInstanceKey: "10", state: "COMPLETED" }]);
+  assert.deepEqual(out, [
+    { processInstanceKey: "10", state: "COMPLETED" },
+    { processInstanceKey: "11", state: "SUSPENDED" },
+  ]);
+});
+
+test("searchProcessInstancesPage filtered to SUSPENDED keeps the suspended rows and the engine's count (issue #723)", async () => {
+  // The #723 regression: a SUSPENDED-filtered paged search returned empty `items` while the
+  // engine's `totalItems` was positive, because the row mapper dropped SUSPENDED rows.
+  let seenInput: unknown;
+  const page = { totalItems: 2, hasMoreTotalItems: false, startCursor: "s", endCursor: "e" };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchProcessInstances: async (input) => {
+        seenInput = input;
+        return {
+          items: [
+            { processInstanceKey: 21, state: "SUSPENDED" },
+            { processInstanceKey: "22", state: "suspended" },
+          ],
+          page,
+        };
+      },
+    }),
+  );
+  const out = await engine.searchProcessInstancesPage({ filter: { state: "SUSPENDED" }, page: { limit: 10 } });
+  assert.deepEqual(seenInput, { filter: { state: "SUSPENDED" }, page: { limit: 10 } });
+  assert.deepEqual(out.items, [
+    { processInstanceKey: "21", state: "SUSPENDED" },
+    { processInstanceKey: "22", state: "SUSPENDED" },
+  ]);
+  assert.deepEqual(out.page, page);
+  assert.equal(out.items.length, out.page.totalItems, "items agree with the engine's count");
 });
 
 test("searchProcessInstances normalizes the parent/root key selectors and drops blank ones", async () => {
@@ -715,11 +749,14 @@ test("searchProcessInstances surfaces each instance's definition identity", asyn
   ]);
 });
 
-test("normalizeProcessInstanceState maps the terminal set and rejects others", () => {
-  assert.equal(normalizeProcessInstanceState("ACTIVE"), "ACTIVE");
-  assert.equal(normalizeProcessInstanceState("completed"), "COMPLETED");
-  assert.equal(normalizeProcessInstanceState("Terminated"), "TERMINATED");
-  assert.equal(normalizeProcessInstanceState("SUSPENDED"), undefined);
+test("normalizeProcessInstanceState maps every PROCESS_INSTANCE_STATES member and rejects others", () => {
+  // Derived from the canonical tuple: a new member is covered (case-insensitively) without editing this test.
+  for (const state of PROCESS_INSTANCE_STATES) {
+    assert.equal(normalizeProcessInstanceState(state), state);
+    assert.equal(normalizeProcessInstanceState(state.toLowerCase()), state);
+  }
+  assert.equal(normalizeProcessInstanceState("SUSPENDED"), "SUSPENDED"); // issue #723
+  assert.equal(normalizeProcessInstanceState("MIGRATING"), undefined);
   assert.equal(normalizeProcessInstanceState(42), undefined);
   assert.equal(normalizeProcessInstanceState(undefined), undefined);
 });
@@ -2566,3 +2603,8 @@ for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
     assert.equal(closedWhileHandlerRunning, false, "the transport closes only after the handler finished");
   });
 }
+
+test("PROCESS_INSTANCE_STATES is frozen so consumers cannot mutate runtime validation", () => {
+  assert.equal(Object.isFrozen(PROCESS_INSTANCE_STATES), true);
+  assert.throws(() => Reflect.apply(Array.prototype.pop, PROCESS_INSTANCE_STATES, []), TypeError);
+});

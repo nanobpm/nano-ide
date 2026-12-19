@@ -20,11 +20,12 @@
 // SAME `reconcileTerminatedKey` the poll reconciler uses, so cancel and poll can never drift.
 
 import type { AppApi } from "../context.ts";
+import type { ProcessInstanceState } from "../host.ts";
 import type { InstanceTracking } from "../manifest.ts";
 import { errorMessage } from "../guards.ts";
 import { reconcileTerminatedKey, tryInstanceProjections } from "./instance-tracking.ts";
 
-export type CancelInstanceState = "ACTIVE" | "COMPLETED" | "TERMINATED" | "gone";
+export type CancelInstanceState = ProcessInstanceState | "gone";
 
 export interface CancelInstanceResult {
   ok: boolean;

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.20](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-agent-client-0.1.19...@nanobpm/urban-agent-client-0.1.20) (2026-12-19)
+
+
+### Performance Improvements
+
+* **test:** bound test concurrency, fix build-order failures and document targeted runs ([#731](https://github.com/nanobpm/nano-ide/issues/731)) ([ff497e2](https://github.com/nanobpm/nano-ide/commit/ff497e2573252723c4b0b58c5eac57c8e114d7cd))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/agentic bumped from ^0.16.1 to ^0.16.2
+
 ## [0.1.19](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-agent-client-0.1.18...@nanobpm/urban-agent-client-0.1.19) (2026-12-13)
 
 

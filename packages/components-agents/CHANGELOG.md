@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-components-agents-0.2.1...@nanobpm/nano-ide-components-agents-0.3.0) (2026-12-19)
+
+
+### Features
+
+* **components-agents:** map toolchain + image provenance into agent result output ([#738](https://github.com/nanobpm/nano-ide/issues/738)) ([aad7686](https://github.com/nanobpm/nano-ide/commit/aad76867460809522f21e00acb04adcc686b0031))
+
 ## [0.2.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-components-agents-0.2.0...@nanobpm/nano-ide-components-agents-0.2.1) (2026-12-19)
 
 

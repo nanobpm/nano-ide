@@ -35,9 +35,16 @@ function canonicalZoneSet(): ReadonlySet<string> {
  *  accepts them. Links (`Asia/Kolkata`, `US/Eastern`) are canonicalised to the id Intl resolves
  *  them to, which must be in `Intl.supportedValuesOf('timeZone')` or an `Etc/GMT±N` fixed-offset zone. */
 export function canonicalTimeZone(value: unknown): string | null {
-  if (typeof value !== "string" || value.length === 0 || value.length > 64) return null;
-  if (value !== "UTC" && !(IANA_NAME.test(value) && value.includes("/"))) return null;
-  return zoneEntry(value).canonical;
+  return checkedZoneEntry(value).canonical;
+}
+
+/** The single grammar-checked accessor: the memoised entry for `value`, or REJECTED without
+ *  touching the cache when it fails the length/IANA grammar. Validation and formatting both go
+ *  through here, so a `localDay` call performs exactly one cache lookup. */
+function checkedZoneEntry(value: unknown): ZoneEntry {
+  if (typeof value !== "string" || value.length === 0 || value.length > 64) return REJECTED;
+  if (value !== "UTC" && !(IANA_NAME.test(value) && value.includes("/"))) return REJECTED;
+  return zoneEntry(value);
 }
 
 // The IANA `Etc/GMT±N` fixed-offset zones are canonical tzdb ids (and valid PostgreSQL zone names)
@@ -66,11 +73,18 @@ export function zoneCacheSize(): number {
   return zoneEntries.size;
 }
 
+let zoneLookups = 0;
+/** Total zone-cache lookups so far (for the single-lookup hot-path regression guard). */
+export function zoneCacheLookups(): number {
+  return zoneLookups;
+}
+
 /** The validated `YYYY-MM-DD` day formatter and canonical id for `zone`, built and validated once
  *  per zone through a bounded insertion-ordered cache, so per-row `localDay` bucketing pays one
  *  Map lookup instead of constructing Intl formatters. Callers must have checked the IANA grammar
  *  and length first, so the cache keys stay bounded; the size cap bounds hostile header churn. */
 function zoneEntry(zone: string): ZoneEntry {
+  zoneLookups++;
   const hit = zoneEntries.get(zone);
   if (hit !== undefined) return hit;
   let entry: ZoneEntry = REJECTED;
@@ -109,7 +123,7 @@ export function viewerTimeZone(req: { headers: Headers }): string {
 export function localDay(instant: number | string | Date, timeZone: string): string {
   const d = instant instanceof Date ? instant : new Date(instant);
   if (Number.isNaN(d.getTime())) throw new RangeError(`localDay: invalid instant ${String(instant)}`);
-  const fmt = isIanaTimeZone(timeZone) ? zoneEntry(timeZone).fmt : null;
+  const fmt = checkedZoneEntry(timeZone).fmt;
   if (fmt === null) throw new RangeError(`localDay: invalid IANA timezone ${timeZone}`);
   const parts = fmt.formatToParts(d);
   const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";

@@ -154,6 +154,14 @@ try {
 `app.api.operationIds()` and `app.api.operation(id)` enumerate the surface (the source of
 truth for the coverage gate below).
 
+### Boot cost
+
+A boot mounts every worker and then drains the engine once (`WasmEngineClient.deferDrains`),
+and the OpenAPI spec is parsed once per process for a given text. For an app with many
+migrations, pass `{ migrationTemplate: true }`: each SQLite source is copied from a template
+built once per migration set (keyed by the migration files' names and content) instead of
+replaying every migration on every boot.
+
 ## Coverage-exhaustive gate (S4)
 
 Boot with `{ coverage: true }` and the harness derives the app's declared **surfaces** from

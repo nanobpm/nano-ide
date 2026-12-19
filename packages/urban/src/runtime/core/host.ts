@@ -269,13 +269,24 @@ export interface RegisterWorkerOptions {
 }
 
 /**
- * A process instance's terminal-relevant lifecycle state, as the engine reports it.
- * `ACTIVE` (still running), `COMPLETED` (ended normally at an end event), or
- * `TERMINATED` (cancelled/terminated — via a row-cancel, an operator, or a crash).
- * Deliberately the small set the instance-tracking reconciler keys on, not the richer
- * element-instance state set (which adds SKIPPED/CANCELED/FAILED for tokens).
+ * Every process-instance lifecycle state the engine reports — the single source of truth the
+ * {@link ProcessInstanceState} union, the engine-row normalizer, the instance-state store's
+ * validator and the MCP `state` enum all derive from (no parallel literal lists to drift).
+ * `ACTIVE` (still running), `COMPLETED` (ended normally at an end event), `TERMINATED`
+ * (cancelled/terminated — via a row-cancel, an operator, or a crash), or `SUSPENDED` (paused by
+ * the engine; non-terminal, so the instance-tracking reconciler — which acts only on
+ * `TERMINATED` — leaves it alone). Not the richer element-instance state set (which adds
+ * SKIPPED/CANCELED/FAILED for tokens).
  */
-export type ProcessInstanceState = "ACTIVE" | "COMPLETED" | "TERMINATED";
+export const PROCESS_INSTANCE_STATES = ["ACTIVE", "COMPLETED", "TERMINATED", "SUSPENDED"] as const;
+
+/** A process instance's lifecycle state, as the engine reports it — see {@link PROCESS_INSTANCE_STATES}. */
+export type ProcessInstanceState = (typeof PROCESS_INSTANCE_STATES)[number];
+
+/** Narrow an arbitrary value to a {@link ProcessInstanceState} (exact, case-sensitive match). */
+export function isProcessInstanceState(value: unknown): value is ProcessInstanceState {
+  return PROCESS_INSTANCE_STATES.some((state) => state === value);
+}
 
 /**
  * A user task's lifecycle state, as the engine reports it on a `/v2/user-tasks/search`

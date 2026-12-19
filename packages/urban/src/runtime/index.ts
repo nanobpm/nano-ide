@@ -190,7 +190,7 @@ export { MissingVariableError, isNonRetryableError, requireVar } from "./core/re
 // The runtime source of truth for the `EngineClient` method surface (issue #341): a test
 // double / adapter iterates it to prove at runtime that it implements the full interface,
 // catching the "fake lags the SDK" seam-lag class categorically.
-export { ENGINE_CLIENT_METHODS, emptySearchPageInfo, paginate } from "./core/host.ts";
+export { ENGINE_CLIENT_METHODS, emptySearchPageInfo, isProcessInstanceState, paginate, PROCESS_INSTANCE_STATES } from "./core/host.ts";
 // Deployed wait-state floor (issue nanobpm/nano-ide#497): the `waitStateType` values the
 // deployed gateway actually serves, plus the shared guard both EngineClient adapters use so
 // a filter outside the floor fails identically in emulation and against a live engine.

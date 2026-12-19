@@ -58,6 +58,7 @@ import {
   pickProcessDefinitionIdentity,
   planRetryLater,
   type ProcessDefinitionIdentity,
+  type ProcessInstanceState as EngineProcessInstanceState,
   RETRY_LATER_UNTIL_VARIABLE,
   retryLaterHandlerVariables,
   type IncidentFilter,
@@ -92,10 +93,13 @@ import {
 export { type ProcessInstanceState, wasmStateToProcessInstanceState };
 
 /** A single process instance's lifecycle snapshot, as returned by
- *  {@link EngineClient.searchProcessInstances}. Structurally identical to urban's. */
+ *  {@link EngineClient.searchProcessInstances}. Structurally identical to urban's: its `state` is
+ *  urban's full engine-reported union (it is mapped by urban's `mapProcessInstanceRow`, so it
+ *  includes `SUSPENDED`), whereas the re-exported `ProcessInstanceState` above is the narrower set
+ *  the engine-testkit assertion DSL projects from wasm snapshots and has matchers for. */
 export interface ProcessInstanceSnapshot extends ProcessDefinitionIdentity {
   readonly processInstanceKey: string;
-  readonly state: ProcessInstanceState;
+  readonly state: EngineProcessInstanceState;
   readonly parentProcessInstanceKey?: string;
   readonly rootProcessInstanceKey?: string;
 }

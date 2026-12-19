@@ -25,6 +25,7 @@ import type {
   ProcessInstanceSnapshot,
   SqliteDb,
 } from "../host.ts";
+import { PROCESS_INSTANCE_STATES } from "../host.ts";
 import { makeRouter } from "../router.ts";
 import { mountApi } from "./api.ts";
 import { makeGateway } from "./gateway.ts";
@@ -644,6 +645,30 @@ test("urban_debug_search_process_instances forwards a processDefinitionId select
     arguments: { processDefinitionId: "order", state: "ACTIVE" },
   });
   assert.deepEqual(seen, [{ state: "ACTIVE", processDefinitionId: "order" }]);
+});
+
+test("urban_debug_search_process_instances advertises and forwards every ProcessInstanceState (issue #723)", async () => {
+  const seen: unknown[] = [];
+  const engine = fakeEngine({
+    searchProcessInstances: async (filter) => {
+      seen.push(filter);
+      return [];
+    },
+  });
+  const { router } = buildHarness({ engine });
+  const session = await connect(router);
+  const list = await rpc(router, session, "tools/list", {});
+  const tools = list.result?.tools;
+  assert.ok(Array.isArray(tools));
+  const tool = tools.find((t) => Reflect.get(t, "name") === "urban_debug_search_process_instances");
+  const props = Reflect.get(Reflect.get(tool ?? {}, "inputSchema") ?? {}, "properties");
+  assert.deepEqual(Reflect.get(Reflect.get(props ?? {}, "state") ?? {}, "enum"), [...PROCESS_INSTANCE_STATES]);
+
+  await rpc(router, session, "tools/call", {
+    name: "urban_debug_search_process_instances",
+    arguments: { state: "SUSPENDED" },
+  });
+  assert.deepEqual(seen, [{ state: "SUSPENDED" }]);
 });
 
 test("urban_debug_search_variables / search_jobs / get_process_definition_xml are read tools returning engine truth", async () => {

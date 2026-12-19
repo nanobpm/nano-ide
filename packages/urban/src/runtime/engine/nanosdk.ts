@@ -58,7 +58,7 @@ import type {
   TranscriptTurnRole,
 } from "@nanobpm/agentic/transcript";
 import type { AgentInstanceHistoryRoleEnum } from "@nanobpm/engine-wasm/readmodel-types";
-import { assertDeployedWaitStateType, emptySearchPageInfo, isBpmnError } from "../core/host.ts";
+import { assertDeployedWaitStateType, emptySearchPageInfo, isBpmnError, isProcessInstanceState } from "../core/host.ts";
 import {
   pickProcessDefinitionIdentity,
   presentEngineKey,
@@ -95,16 +95,8 @@ export function normalizeProcessInstanceState(
   raw: unknown,
 ): ProcessInstanceState | undefined {
   if (typeof raw !== "string") return undefined;
-  switch (raw.toUpperCase()) {
-    case "ACTIVE":
-      return "ACTIVE";
-    case "COMPLETED":
-      return "COMPLETED";
-    case "TERMINATED":
-      return "TERMINATED";
-    default:
-      return undefined;
-  }
+  const upper = raw.toUpperCase();
+  return isProcessInstanceState(upper) ? upper : undefined;
 }
 
 /** Map the engine's element-instance `state` onto the transport-agnostic

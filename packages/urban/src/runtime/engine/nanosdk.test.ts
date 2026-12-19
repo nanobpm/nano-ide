@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { PROCESS_INSTANCE_STATES } from "../core/host.ts";
 import {
   agentInstanceSearchRequest,
   createOcaEngineClient,
@@ -602,14 +603,18 @@ test("searchProcessInstances skips keyless and unrecognized-state rows", async (
     searchProcessInstances: async () => ({
       items: [
         { processInstanceKey: "", state: "TERMINATED" }, // keyless → skipped
-        { processInstanceKey: 9, state: "SUSPENDED" }, // unknown state → skipped
+        { processInstanceKey: 9, state: "MIGRATING" }, // unknown state → skipped
         { processInstanceKey: 10, state: "completed" }, // case-insensitive → mapped
+        { processInstanceKey: 11, state: "SUSPENDED" }, // suspended is a real state → mapped (issue #723)
       ],
     }),
   });
   const engine = new SdkEngineClient(client);
   const out = await engine.searchProcessInstances();
-  assert.deepEqual(out, [{ processInstanceKey: "10", state: "COMPLETED" }]);
+  assert.deepEqual(out, [
+    { processInstanceKey: "10", state: "COMPLETED" },
+    { processInstanceKey: "11", state: "SUSPENDED" },
+  ]);
 });
 
 test("searchProcessInstances normalizes the parent/root key selectors and drops blank ones", async () => {
@@ -715,11 +720,14 @@ test("searchProcessInstances surfaces each instance's definition identity", asyn
   ]);
 });
 
-test("normalizeProcessInstanceState maps the terminal set and rejects others", () => {
-  assert.equal(normalizeProcessInstanceState("ACTIVE"), "ACTIVE");
-  assert.equal(normalizeProcessInstanceState("completed"), "COMPLETED");
-  assert.equal(normalizeProcessInstanceState("Terminated"), "TERMINATED");
-  assert.equal(normalizeProcessInstanceState("SUSPENDED"), undefined);
+test("normalizeProcessInstanceState maps every PROCESS_INSTANCE_STATES member and rejects others", () => {
+  // Derived from the canonical tuple: a new member is covered (case-insensitively) without editing this test.
+  for (const state of PROCESS_INSTANCE_STATES) {
+    assert.equal(normalizeProcessInstanceState(state), state);
+    assert.equal(normalizeProcessInstanceState(state.toLowerCase()), state);
+  }
+  assert.equal(normalizeProcessInstanceState("SUSPENDED"), "SUSPENDED"); // issue #723
+  assert.equal(normalizeProcessInstanceState("MIGRATING"), undefined);
   assert.equal(normalizeProcessInstanceState(42), undefined);
   assert.equal(normalizeProcessInstanceState(undefined), undefined);
 });

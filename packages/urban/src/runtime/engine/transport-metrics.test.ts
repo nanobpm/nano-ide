@@ -49,3 +49,26 @@ test("measuringFetch keeps the bytes a chunked body delivered before it failed (
   assert.equal(responseBytes, 3);
   assert.equal(seen[0]?.bytes, 3);
 });
+
+test("measuringFetch swallows an async hook's rejection on both the declared and chunked paths (#749)", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown): void => {
+    unhandled.push(e);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const hook = async (): Promise<void> => {
+      throw new Error("async boom");
+    };
+    const declared = measuringFetch(async () => new Response("ab", { headers: { "content-length": "2" } }), hook);
+    const chunked = measuringFetch(async () => new Response(new Blob(["abc"]).stream()), hook);
+    const a = await meterResponses(async () => (await declared("http://x/d")).text());
+    const b = await meterResponses(async () => (await chunked("http://x/c")).text());
+    assert.deepEqual([a.responseBytes, b.responseBytes], [2, 3]);
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});

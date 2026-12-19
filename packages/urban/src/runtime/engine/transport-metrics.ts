@@ -22,8 +22,9 @@ export interface HttpResponseMetrics {
   readonly bytes: number;
 }
 
-/** Per-request transport metrics hook. Called once per HTTP response; it must not throw (a throw is
- *  swallowed so metrics can never fail an engine call). */
+/** Per-request transport metrics hook. Called once per HTTP response and never awaited. A synchronous
+ *  throw and an async rejection are both swallowed, so metrics can never fail an engine call nor
+ *  surface as an unhandled rejection (an `async` hook is assignable to this `void` type). */
 export type HttpResponseHook = (metrics: HttpResponseMetrics) => void;
 
 type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -69,6 +70,10 @@ async function countBody(res: Response): Promise<number> {
   }
 }
 
+function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return (typeof v === "object" || typeof v === "function") && v !== null && "then" in v && typeof v.then === "function";
+}
+
 function methodOf(input: RequestInfo | URL, init?: RequestInit): string {
   const m = init?.method ?? (input instanceof Request ? input.method : "GET");
   return m.toUpperCase();
@@ -96,7 +101,9 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
       }
       if (onResponse !== undefined) {
         try {
-          onResponse({ method, url, status: res.status, bytes });
+          const out: unknown = onResponse({ method, url, status: res.status, bytes });
+          // An async hook's rejection would otherwise escape as an unhandled rejection.
+          if (isThenable(out)) out.then(undefined, () => {});
         } catch {
           // A metrics hook must never fail an engine call.
         }

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.12.5](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.4...@nanobpm/urban-testkit-1.12.5) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** map SUSPENDED process instances instead of dropping them ([#745](https://github.com/nanobpm/nano-ide/issues/745)) ([2e76a8e](https://github.com/nanobpm/nano-ide/commit/2e76a8ede33e3574e2c1e7c030d41c8c9246ea6a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.3 to ^0.107.4
+
 ## [1.12.4](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.3...@nanobpm/urban-testkit-1.12.4) (2026-12-19)
 
 

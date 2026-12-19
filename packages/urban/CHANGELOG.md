@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.107.4](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.3...@nanobpm/urban-0.107.4) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** map SUSPENDED process instances instead of dropping them ([#745](https://github.com/nanobpm/nano-ide/issues/745)) ([2e76a8e](https://github.com/nanobpm/nano-ide/commit/2e76a8ede33e3574e2c1e7c030d41c8c9246ea6a))
+
 ## [0.107.3](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.2...@nanobpm/urban-0.107.3) (2026-12-19)
 
 

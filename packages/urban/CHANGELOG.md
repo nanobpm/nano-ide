@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.107.3](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.2...@nanobpm/urban-0.107.3) (2026-12-19)
+
+
+### Performance Improvements
+
+* **urban:** memoise validated zone and formatter per zone in localDay ([#742](https://github.com/nanobpm/nano-ide/issues/742)) ([c99f406](https://github.com/nanobpm/nano-ide/commit/c99f406eb93cd0ecc51ddb5fc4bb9549d437ffa2))
+
 ## [0.107.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.1...@nanobpm/urban-0.107.2) (2026-12-19)
 
 

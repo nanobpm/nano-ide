@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.107.6](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.5...@nanobpm/urban-0.107.6) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** confine SQLite datasource paths and deny ATTACH/DETACH/load_extension ([#718](https://github.com/nanobpm/nano-ide/issues/718)) ([4beceb7](https://github.com/nanobpm/nano-ide/commit/4beceb761e82b351ac760791819fd17389ed153b))
+
 ## [0.107.5](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.4...@nanobpm/urban-0.107.5) (2026-12-19)
 
 

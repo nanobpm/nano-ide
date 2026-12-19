@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { VIEWER_TIMEZONE_HEADER, canonicalTimeZone, hostTimeZone, isIanaTimeZone, localDay, viewerTimeZone } from "./timezone.ts";
+import { DAY_FORMATTER_CACHE_MAX, VIEWER_TIMEZONE_HEADER, canonicalTimeZone, zoneCacheSize, hostTimeZone, isIanaTimeZone, localDay, viewerTimeZone } from "./timezone.ts";
 
 // A zone guaranteed to differ from the host's, so the test proves the viewer zone — not the host
 // zone — drives the bucket (UTC+14 vs UTC-11 are a whole calendar day apart).
@@ -90,6 +90,31 @@ test("#705: validation and formatting share one cached Intl.DateTimeFormat per z
   assert.equal(isIanaTimeZone(zone), true);
   assert.equal(localDay(Date.UTC(2026, 0, 2, 12), zone), "2026-01-02");
   assert.equal(constructed, 1);
+});
+
+test("#728: the hot path reuses the memoised zone (no formatter or resolvedOptions per call)", (t) => {
+  const zone = "Asia/Kolkata";
+  const instants = Array.from({ length: 50 }, (_, i) => Date.UTC(2026, 0, 1) + i * 3_600_000);
+  const cold = instants.map((ms) => localDay(ms, zone));
+  const Real = Intl.DateTimeFormat;
+  let constructed = 0;
+  t.mock.method(Intl, "DateTimeFormat", function (...args: ConstructorParameters<typeof Intl.DateTimeFormat>) {
+    constructed++;
+    return new Real(...args);
+  });
+  const resolved = t.mock.method(Real.prototype, "resolvedOptions");
+  const warm = instants.map((ms) => localDay(ms, zone));
+  assert.deepEqual(warm, cold, "cached path yields identical output");
+  assert.equal(constructed, 0);
+  assert.equal(resolved.mock.callCount(), 0);
+});
+
+test("#728: the zone cache stays bounded under many distinct (hostile) zone names", () => {
+  for (const z of Intl.supportedValuesOf("timeZone").slice(0, DAY_FORMATTER_CACHE_MAX * 2)) canonicalTimeZone(z);
+  for (let i = 0; i < DAY_FORMATTER_CACHE_MAX * 2; i++) canonicalTimeZone(`Bogus/Zone_${i}`);
+  assert.ok(zoneCacheSize() <= DAY_FORMATTER_CACHE_MAX);
+  // Evicted zones are rebuilt correctly.
+  assert.equal(localDay(Date.UTC(2026, 0, 1, 12), "Asia/Kathmandu"), "2026-01-01");
 });
 
 test("#705: Etc/GMT±N zones (omitted by Intl.supportedValuesOf) are accepted for viewer and host", () => {

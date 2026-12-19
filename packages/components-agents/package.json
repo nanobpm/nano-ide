@@ -1,6 +1,6 @@
 {
   "name": "@nanobpm/nano-ide-components-agents",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Agent-components pack for the Nano RAD console: element templates (ADR 0033 components) that stamp service tasks pre-bound to c8ctl-plugin-nano agent job types and pre-wired with the io.nanobpm.agentTask envelope.",
   "license": "Apache-2.0",
   "type": "module",

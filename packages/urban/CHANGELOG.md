@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.108.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.6...@nanobpm/urban-0.108.0) (2026-12-19)
+
+
+### Features
+
+* **urban:** expose transport response size on paged agent-instance searches ([#754](https://github.com/nanobpm/nano-ide/issues/754)) ([917e9f2](https://github.com/nanobpm/nano-ide/commit/917e9f27be1e7da696d2abe859e7dd460e4fa5be))
+
 ## [0.107.6](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.5...@nanobpm/urban-0.107.6) (2026-12-19)
 
 

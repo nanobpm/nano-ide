@@ -129,6 +129,25 @@ test("parseSpec still parses JSON (accepted interchange format)", () => {
   assert.equal(parsed.openapi, "3.0.0");
 });
 
+test("parseSpec parses a given spec text once per process, then serves the memo (#720)", () => {
+  // Spy on the underlying JSON parser: a memo miss invokes it, a hit must not.
+  const text = JSON.stringify({ openapi: "3.1.0", info: { title: `memo-${Date.now()}`, version: "1" }, paths: {} });
+  const original = JSON.parse;
+  let calls = 0;
+  JSON.parse = (...args: Parameters<typeof original>) => {
+    if (args[0] === text) calls++;
+    return original(...args);
+  };
+  try {
+    const first = parseSpec(text);
+    const second = parseSpec(text);
+    assert.equal(calls, 1, "the same spec text is parsed only once");
+    assert.deepEqual(second, first);
+  } finally {
+    JSON.parse = original;
+  }
+});
+
 test("collectOperations returns id-bearing ops in stable (path, method) order", () => {
   const ops = collectOperations(doc);
   assert.deepEqual(

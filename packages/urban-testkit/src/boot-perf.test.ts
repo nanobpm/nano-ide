@@ -4,7 +4,7 @@
 //   3. `migrationTemplate` seeds the database from a migrated template instead of replaying.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bootTestApp, operationsForSpec } from "./boot-app.ts";
@@ -414,6 +414,46 @@ test("migrationTemplate seeds the database from a migrated template instead of r
     }
   } finally {
     for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("operationsForSpec returns the same frozen array for an identical spec text built separately (#720)", () => {
+  const text = `openapi: 3.1.0\ninfo: { title: memo-${process.pid}-${Date.now()}, version: "1" }\npaths: {}\n`;
+  const first = operationsForSpec(text);
+  // A distinct string instance with identical content must hit the memo (keyed by text, not identity).
+  const second = operationsForSpec([...text].join(""));
+  assert.equal(second, first, "identical spec text returns the memoised array, not a fresh enumeration");
+  assert.ok(Object.isFrozen(second));
+});
+
+test("migrationTemplate builds the template once per migration set, and anew when a migration changes (#720)", async () => {
+  // Point os.tmpdir() at a private directory so the templates this test builds are countable.
+  const privateTmp = await mkdtemp(join(tmpdir(), "urban-testkit-tmpcount-"));
+  const savedTmp = process.env.TMPDIR;
+  process.env.TMPDIR = privateTmp;
+  const templates = async () =>
+    (await readdir(privateTmp)).filter((d) => d.startsWith("urban-testkit-migrated-")).length;
+  const unique = `CREATE TABLE once_${process.pid}_${Date.now()} (id INTEGER PRIMARY KEY);`;
+  const dirs: string[] = [];
+  try {
+    const bootWith = async (extra: string) => {
+      const dir = await makeFixture();
+      dirs.push(dir);
+      await writeFile(join(dir, "db", "migrations", "003_unique.sql"), extra);
+      const app = await bootTestApp(dir, { migrationTemplate: true });
+      await app.stop();
+    };
+    await bootWith(unique);
+    assert.equal(await templates(), 1, "the first boot builds one template");
+    await bootWith(unique);
+    assert.equal(await templates(), 1, "a second boot with the same migration set reuses the template");
+    await bootWith(`${unique}\nCREATE TABLE changed_${process.pid} (id INTEGER PRIMARY KEY);`);
+    assert.equal(await templates(), 2, "a changed migration file builds a new template");
+  } finally {
+    if (savedTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmp;
+    for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+    await rm(privateTmp, { recursive: true, force: true });
   }
 });
 

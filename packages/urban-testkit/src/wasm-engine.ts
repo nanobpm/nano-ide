@@ -1245,7 +1245,20 @@ export class WasmEngineClient implements EngineClient {
     // undrained. (A nested scope draining early only costs an extra pass, never correctness.)
     if (this.#drainOwed) {
       this.#drainOwed = false;
-      const pending = this.drain();
+      // Chain behind any owed drain still in flight (rather than overwriting it): a scope awaiting
+      // the earlier drain must also see this one's outcome, since in-flight errors are consumed once
+      // and the earlier drain may have served registrations this one owes.
+      const prior = this.#scopeDrain;
+      const pending =
+        prior === undefined
+          ? this.drain()
+          : prior.then(
+              () => this.drain(),
+              async (err: unknown) => {
+                await this.drain().catch(() => undefined);
+                throw err;
+              },
+            );
       this.#scopeDrain = pending;
       try {
         await pending;
@@ -1255,7 +1268,12 @@ export class WasmEngineClient implements EngineClient {
     } else if (this.#scopeDrain !== undefined) {
       // Another scope cleared the owed flag and is still draining (possibly our registrations too):
       // share its outcome rather than resolving early.
-      await this.#scopeDrain;
+      // Loop: a later scope may chain a newer drain onto it while we wait; settle on the latest.
+      let seen: Promise<void> | undefined;
+      while (this.#scopeDrain !== undefined && this.#scopeDrain !== seen) {
+        seen = this.#scopeDrain;
+        await seen;
+      }
     }
     return result;
   }

@@ -232,6 +232,46 @@ for (const outcome of ["resolves", "rejects"] as const) {
   });
 }
 
+test("a scope that registers during a pending owed drain chains behind it, sharing its failure (#720)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    let fail!: (err: Error) => void;
+    const gate = new Promise<void>((_res, rej) => {
+      fail = rej;
+    });
+    let drainStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      drainStarted = r;
+    });
+    let calls = 0;
+    engine.drain = async () => {
+      calls++;
+      if (calls === 1) {
+        drainStarted();
+        await gate; // the first owed drain fails; later drains succeed
+      }
+    };
+    const scopeA = engine.deferDrains(async () => {
+      await engine.registerWorker("a", () => ({}));
+      return "A";
+    });
+    await started;
+    // Scope B registers ANOTHER worker while A's drain is still pending.
+    const scopeB = engine.deferDrains(async () => {
+      await engine.registerWorker("b", () => ({}));
+      return "B";
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(calls, 1, "B's drain is chained behind A's, not started concurrently");
+    fail(new Error("drain failed"));
+    await assert.rejects(scopeA, /drain failed/);
+    await assert.rejects(scopeB, /drain failed/, "B shares the failure of the drain that served its earlier work");
+    assert.equal(calls, 2, "B still runs its own drain after A's");
+  } finally {
+    await engine.close();
+  }
+});
+
 test("operationsForSpec enumerates a spec text once per process (#720)", () => {
   const first = operationsForSpec(SPEC);
   assert.equal(operationsForSpec(SPEC), first, "the same text hits the memo");

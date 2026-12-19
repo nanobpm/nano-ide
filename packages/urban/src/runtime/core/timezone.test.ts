@@ -103,7 +103,11 @@ test("#728: the hot path reuses the memoised zone (no formatter or resolvedOptio
     constructed++;
     return new Real(...args);
   });
-  const resolved = t.mock.method(Real.prototype, "resolvedOptions");
+  // Take the prototype from a live instance, not `Real.prototype`: under Deno's node:test shim a
+  // constructor mock may not be restored, so `Real` can be a wrapper whose own `prototype` lacks
+  // `resolvedOptions`. The instance's prototype is always the genuine Intl.DateTimeFormat one.
+  const proto: Intl.DateTimeFormat = Object.getPrototypeOf(new Real());
+  const resolved = t.mock.method(proto, "resolvedOptions");
   const warm = instants.map((ms) => localDay(ms, zone));
   assert.deepEqual(warm, cold, "cached path yields identical output");
   assert.equal(constructed, 0);

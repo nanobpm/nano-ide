@@ -509,25 +509,59 @@ test("hasConnectionLocalEffect flags every connection-scoped statement class (#7
     "CREATE TEMPORARY VIEW v AS SELECT 1;",
     "ATTACH DATABASE 'x.db' AS x;",
     "DETACH x;",
+    // SQL comments are token separators: they must not hide a connection-local statement.
+    "CREATE /* explanation */ TEMP TABLE scratch (x INTEGER);",
+    "PRAGMA/* explanation */recursive_triggers=ON;",
+    "CREATE -- explanation\nTEMPORARY TABLE t (x);",
+    "SELECT 1;/**/ATTACH 'x.db' AS x;",
   ]) {
     assert.equal(hasConnectionLocalEffect(sql), true, sql);
   }
-  for (const sql of ["PRAGMA journal_mode=WAL;", "CREATE TABLE t (x);"]) {
+  for (const sql of [
+    "PRAGMA journal_mode=WAL;",
+    "PRAGMA /* c */ journal_mode=WAL;",
+    "PRAGMA   journal_mode=WAL;",
+    "CREATE TABLE t (x);",
+    "CREATE TABLE t (x); -- PRAGMA foreign_keys=ON",
+    "INSERT INTO t VALUES ('/* not a comment'); CREATE TABLE u (x); -- */",
+  ]) {
     assert.equal(hasConnectionLocalEffect(sql), false, sql);
   }
 });
 
-test("migrationTemplate keeps connection-local migration effects identical to replay (#720)", async () => {
+for (const tempSql of [
+  "CREATE TEMP TABLE scratch (x INTEGER);",
+  "CREATE /* explanation */ TEMP TABLE scratch (x INTEGER);",
+  "CREATE -- explanation\nTEMP TABLE scratch (x INTEGER);",
+]) test(`migrationTemplate keeps connection-local migration effects identical to replay: ${JSON.stringify(tempSql)} (#720)`, async () => {
   for (const migrationTemplate of [false, true]) {
     const dir = await makeFixture();
     try {
-      await writeFile(join(dir, "db", "migrations", "003_temp.sql"), "CREATE TEMP TABLE scratch (x INTEGER);");
+      await writeFile(join(dir, "db", "migrations", "003_temp.sql"), tempSql);
       const app = await bootTestApp(dir, { migrationTemplate });
       try {
         const temp = app.db
           .source()
           .db.all<{ name: string }>("SELECT name FROM sqlite_temp_master WHERE type='table'");
         assert.deepEqual(temp.map((r) => r.name), ["scratch"], `TEMP table present (migrationTemplate=${migrationTemplate})`);
+      } finally {
+        await app.stop();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("migrationTemplate keeps a comment-separated PRAGMA identical to replay (#720)", async () => {
+  for (const migrationTemplate of [false, true]) {
+    const dir = await makeFixture();
+    try {
+      await writeFile(join(dir, "db", "migrations", "003_pragma.sql"), "PRAGMA/* explanation */recursive_triggers=ON;");
+      const app = await bootTestApp(dir, { migrationTemplate });
+      try {
+        const rows = app.db.source().db.all<{ recursive_triggers: number }>("PRAGMA recursive_triggers");
+        assert.equal(rows[0]?.recursive_triggers, 1, `recursive_triggers on (migrationTemplate=${migrationTemplate})`);
       } finally {
         await app.stop();
       }

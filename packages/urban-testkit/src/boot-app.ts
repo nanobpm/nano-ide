@@ -255,11 +255,45 @@ async function snapshotMigrations(host: HostContext, dir: string): Promise<Migra
  *  the database file (so a copied template would silently drop it). Errs on the side of `true`:
  *  a false positive only costs the replay the template would have saved. Exported for tests. */
 export function hasConnectionLocalEffect(sql: string): boolean {
+  // Comments are token separators in SQL (`CREATE /* c */ TEMP`, `PRAGMA/* c */x`), so match
+  // against the text with every comment replaced by a space.
+  sql = stripSqlComments(sql);
   return (
-    /\bPRAGMA\s+(?!journal_mode\b)/i.test(sql) ||
+    /\bPRAGMA\s+(?!\s|journal_mode\b)/i.test(sql) ||
     /\bCREATE\s+(?:TEMP|TEMPORARY)\b/i.test(sql) ||
     /\b(?:ATTACH|DETACH)\b/i.test(sql)
   );
+}
+
+/** Replace every SQL comment (`-- …` to end of line, `/* … *\/`, unterminated to end of input)
+ *  with a single space, leaving quoted text (`'…'`, `"…"`, `` `…` ``, `[…]`) untouched so comment
+ *  markers inside literals are not mistaken for comments. */
+function stripSqlComments(sql: string): string {
+  let out = "";
+  let i = 0;
+  const closers: Record<string, string> = { "'": "'", '"': '"', "`": "`", "[": "]" };
+  while (i < sql.length) {
+    const ch = sql[i] ?? "";
+    const close = closers[ch];
+    if (close !== undefined) {
+      const end = sql.indexOf(close, i + 1);
+      const stop = end === -1 ? sql.length : end + 1;
+      out += sql.slice(i, stop);
+      i = stop;
+    } else if (sql.startsWith("--", i)) {
+      const end = sql.indexOf("\n", i);
+      i = end === -1 ? sql.length : end;
+      out += " ";
+    } else if (sql.startsWith("/*", i)) {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? sql.length : end + 2;
+      out += " ";
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
 }
 
 /** Apply the snapshotted `migrations` to a scratch database with the runtime's own

@@ -18,9 +18,9 @@
 import * as urbanRuntime from "@nanobpm/urban/runtime";
 import { createUrbanApp, type UrbanApp } from "@nanobpm/urban/runtime";
 import type { DataLayer, HttpResponse } from "@nanobpm/urban/runtime";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, rmSync } from "node:fs";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, link, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { applyMigrations, openSqliteSource, resolveAppPath, resolveSqlitePath } from "@nanobpm/urban/runtime";
@@ -208,13 +208,24 @@ async function seedFromMigrationTemplates(root: string, manifest: AppManifest, h
       // surfaces the migration error itself).
       template.catch(() => migrationTemplates.delete(key));
     }
-    // Exclusive copy: a concurrent boot may have created (and opened) the database since the
-    // existence check above. Never overwrite a live database — an existing file means "skip".
+    await publishCopyExclusive(await template, resolve(root, target));
+  }
+}
+
+/** Copy `src` to `dest` so `dest` only ever appears fully written, and never replaces an existing
+ *  file: copy to a private sibling temp file, then publish it with an atomic, exclusive `link`.
+ *  An existing `dest` (a concurrent boot won the race) means "skip". Exported for tests. */
+export async function publishCopyExclusive(src: string, dest: string): Promise<void> {
+  const tmp = `${dest}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await copyFile(src, tmp, fsConstants.COPYFILE_EXCL);
     try {
-      await copyFile(await template, resolve(root, target), fsConstants.COPYFILE_EXCL);
+      await link(tmp, dest);
     } catch (err) {
       if (!(err instanceof Error && Reflect.get(err, "code") === "EEXIST")) throw err;
     }
+  } finally {
+    await rm(tmp, { force: true });
   }
 }
 

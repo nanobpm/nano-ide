@@ -177,6 +177,34 @@ test("overlapping independent deferDrains scopes each drain their own registrati
   }
 });
 
+test("a registration outside every deferDrains scope drains immediately, even while a failing scope is open (#720)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([oneTaskProcess("outside")]);
+    const inst = await engine.createInstance({ processDefinitionId: "outside" });
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((r) => {
+      releaseB = r;
+    });
+    const scopeB = engine.deferDrains(async () => {
+      await gateB;
+      throw new Error("B failed");
+    });
+    const served: string[] = [];
+    await engine.registerWorker("outside", () => {
+      served.push("outside");
+      return {};
+    });
+    assert.deepEqual(served, ["outside"], "the outside registration served its waiting job before resolving");
+    releaseB();
+    await assert.rejects(scopeB, /B failed/);
+    const [row] = await engine.searchProcessInstances({ processInstanceKey: inst.processInstanceKey });
+    assert.equal(row?.state, "COMPLETED");
+  } finally {
+    await engine.close();
+  }
+});
+
 for (const outcome of ["resolves", "rejects"] as const) {
   test(`a successful overlapping scope awaits an in-progress owed drain that ${outcome} (#720)`, async () => {
     const engine = await createWasmEngineClient();

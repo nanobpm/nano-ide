@@ -1197,7 +1197,9 @@ export class WasmEngineClient implements EngineClient {
       // {@link deferDrains} scope is open, which owes one drain on exit instead (issue #720: a
       // drain per registration activates every registered type, so mounting N workers would
       // otherwise cost ~N²/2 `activateJobs` calls on an engine that has no jobs yet).
-      if (this.#drainDeferrals > 0) this.#drainOwed = true;
+      // Only registrations made inside a scope's OWN async context defer: an independent call outside
+      // every scope drains immediately, so an unrelated scope's rejection cannot strand its jobs.
+      if (this.#deferContext.getStore() === true) this.#drainOwed = true;
       else await this.drain();
       const workers = this.#workers;
       return {
@@ -1209,6 +1211,9 @@ export class WasmEngineClient implements EngineClient {
     });
   }
 
+  /** Marks the async context of an open {@link deferDrains} callback: only registrations made
+   *  there defer their drain. */
+  readonly #deferContext = new AsyncLocalStorage<boolean>();
   /** Open {@link deferDrains} scopes (nested scopes count). */
   #drainDeferrals = 0;
   /** A registration inside an open {@link deferDrains} scope skipped its drain; the next
@@ -1246,7 +1251,7 @@ export class WasmEngineClient implements EngineClient {
   async #runDeferred<T>(run: () => Promise<T>, state: { error?: unknown }): Promise<T> {
     let result: T;
     try {
-      result = await run();
+      result = await this.#deferContext.run(true, run);
     } catch (err) {
       this.#drainDeferrals--;
       // Only the last open scope may forget the owed drain: with an overlapping scope still open,

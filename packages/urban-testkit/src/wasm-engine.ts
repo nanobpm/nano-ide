@@ -1199,7 +1199,9 @@ export class WasmEngineClient implements EngineClient {
       // otherwise cost ~N²/2 `activateJobs` calls on an engine that has no jobs yet).
       // Only registrations made inside a scope's OWN async context defer: an independent call outside
       // every scope drains immediately, so an unrelated scope's rejection cannot strand its jobs.
-      if (this.#deferContext.getStore() === true) this.#drainOwed = true;
+      // The marker is per-callback and invalidated when it settles: an async descendant (timer,
+      // `.then`) that outlives its scope inherits the context but must drain itself (no scope will).
+      if (this.#deferContext.getStore()?.open === true) this.#drainOwed = true;
       else await this.drain();
       const workers = this.#workers;
       return {
@@ -1213,7 +1215,7 @@ export class WasmEngineClient implements EngineClient {
 
   /** Marks the async context of an open {@link deferDrains} callback: only registrations made
    *  there defer their drain. */
-  readonly #deferContext = new AsyncLocalStorage<boolean>();
+  readonly #deferContext = new AsyncLocalStorage<{ open: boolean }>();
   /** Open {@link deferDrains} scopes (nested scopes count). */
   #drainDeferrals = 0;
   /** A registration inside an open {@link deferDrains} scope skipped its drain; the next
@@ -1250,15 +1252,18 @@ export class WasmEngineClient implements EngineClient {
 
   async #runDeferred<T>(run: () => Promise<T>, state: { error?: unknown }): Promise<T> {
     let result: T;
+    const marker = { open: true };
     try {
-      result = await this.#deferContext.run(true, run);
+      result = await this.#deferContext.run(marker, run);
     } catch (err) {
+      marker.open = false;
       this.#drainDeferrals--;
       // Only the last open scope may forget the owed drain: with an overlapping scope still open,
       // that scope's exit drains it, so no waiting job is stranded by this rejection.
       if (this.#drainDeferrals === 0) this.#drainOwed = false;
       throw err;
     }
+    marker.open = false;
     this.#drainDeferrals--;
     // Drain on EVERY successful exit that owes one, not only the outermost: an independent
     // overlapping scope sharing the counter must not let this one resolve with its registrations

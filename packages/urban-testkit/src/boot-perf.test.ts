@@ -206,6 +206,41 @@ test("a registration outside every deferDrains scope drains immediately, even wh
 });
 
 for (const outcome of ["resolves", "rejects"] as const) {
+  test(`a registration from an async descendant that outlives a scope that ${outcome} drains immediately (#720)`, async () => {
+    const engine = await createWasmEngineClient();
+    try {
+      await engine.deployResources([oneTaskProcess("late")]);
+      const inst = await engine.createInstance({ processDefinitionId: "late" });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const served: string[] = [];
+      let child: Promise<unknown> | undefined;
+      const scope = engine.deferDrains(async () => {
+        // A descendant created inside the scope inherits its async context but runs after it settles.
+        child = gate.then(() =>
+          engine.registerWorker("late", () => {
+            served.push("late");
+            return {};
+          }),
+        );
+        if (outcome === "rejects") throw new Error("scope failed");
+      });
+      if (outcome === "rejects") await assert.rejects(scope, /scope failed/);
+      else await scope;
+      release();
+      await child;
+      assert.deepEqual(served, ["late"], "the post-scope registration drained its waiting job");
+      const [row] = await engine.searchProcessInstances({ processInstanceKey: inst.processInstanceKey });
+      assert.equal(row?.state, "COMPLETED");
+    } finally {
+      await engine.close();
+    }
+  });
+}
+
+for (const outcome of ["resolves", "rejects"] as const) {
   test(`a successful overlapping scope awaits an in-progress owed drain that ${outcome} (#720)`, async () => {
     const engine = await createWasmEngineClient();
     try {

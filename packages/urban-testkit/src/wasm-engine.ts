@@ -1193,8 +1193,16 @@ export class WasmEngineClient implements EngineClient {
         timeoutMs: options?.timeoutMs,
         fetchVariables: options?.fetchVariables,
       });
-      // A freshly-registered worker picks up any jobs already waiting for its type.
-      await this.drain();
+      // A freshly-registered worker picks up any jobs already waiting for its type — unless a
+      // {@link deferDrains} scope is open, which owes one drain on exit instead (issue #720: a
+      // drain per registration activates every registered type, so mounting N workers would
+      // otherwise cost ~N²/2 `activateJobs` calls on an engine that has no jobs yet).
+      // Only registrations made inside a scope's OWN async context defer: an independent call outside
+      // every scope drains immediately, so an unrelated scope's rejection cannot strand its jobs.
+      // The marker is per-callback and invalidated when it settles: an async descendant (timer,
+      // `.then`) that outlives its scope inherits the context but must drain itself (no scope will).
+      if (this.#deferContext.getStore()?.open === true) this.#drainOwed = true;
+      else await this.drain();
       const workers = this.#workers;
       return {
         jobType,
@@ -1203,6 +1211,105 @@ export class WasmEngineClient implements EngineClient {
         },
       };
     });
+  }
+
+  /** Marks the async context of an open {@link deferDrains} callback: only registrations made
+   *  there defer their drain. */
+  readonly #deferContext = new AsyncLocalStorage<{ open: boolean }>();
+  /** Open {@link deferDrains} scopes (nested scopes count). */
+  #drainDeferrals = 0;
+  /** A registration inside an open {@link deferDrains} scope skipped its drain; the next
+   *  successful scope exit drains it. */
+  #drainOwed = false;
+  /** The owed drain a successful scope exit is currently running: an overlapping scope that exits
+   *  successfully meanwhile awaits it too, so it never resolves over unfinished jobs or a failed drain. */
+  #scopeDrain: Promise<void> | undefined;
+  /** Per open {@link deferDrains} scope: the first owed-drain failure it has not yet observed. A
+   *  shared owed drain that rejects while other scopes are still open records its error for each of
+   *  them (and re-owes the drain), so none resolves successfully over a failed drain. */
+  #openScopes = new Map<symbol, { error?: unknown }>();
+
+  /**
+   * Run `run` with the per-registration drain deferred: every {@link registerWorker} call inside
+   * the scope skips its own drain, and each scope that owes one runs ONE {@link drain} when `run`
+   * resolves (a rejection propagates undrained), so jobs already waiting for a just-registered type are still
+   * served before this resolves. Mounting N workers this way costs one activation pass instead of
+   * ~N²/2 `activateJobs` calls (issue #720). Only the registration drain is deferred: every other
+   * operation (createInstance, publishMessage, …) still drains as usual. `bootTestApp` wraps the
+   * app's `start()` in this scope.
+   */
+  async deferDrains<T>(run: () => Promise<T>): Promise<T> {
+    this.#drainDeferrals++;
+    const scope = Symbol("deferDrains");
+    const state: { error?: unknown } = {};
+    this.#openScopes.set(scope, state);
+    try {
+      return await this.#runDeferred(run, state);
+    } finally {
+      this.#openScopes.delete(scope);
+    }
+  }
+
+  async #runDeferred<T>(run: () => Promise<T>, state: { error?: unknown }): Promise<T> {
+    let result: T;
+    const marker = { open: true };
+    try {
+      result = await this.#deferContext.run(marker, run);
+    } catch (err) {
+      marker.open = false;
+      this.#drainDeferrals--;
+      // Only the last open scope may forget the owed drain: with an overlapping scope still open,
+      // that scope's exit drains it, so no waiting job is stranded by this rejection.
+      if (this.#drainDeferrals === 0) this.#drainOwed = false;
+      throw err;
+    }
+    marker.open = false;
+    this.#drainDeferrals--;
+    // Drain on EVERY successful exit that owes one, not only the outermost: an independent
+    // overlapping scope sharing the counter must not let this one resolve with its registrations
+    // undrained. (A nested scope draining early only costs an extra pass, never correctness.)
+    if (this.#drainOwed) {
+      this.#drainOwed = false;
+      // Chain behind any owed drain still in flight (rather than overwriting it): a scope awaiting
+      // the earlier drain must also see this one's outcome, since in-flight errors are consumed once
+      // and the earlier drain may have served registrations this one owes.
+      const prior = this.#scopeDrain;
+      const pending =
+        prior === undefined
+          ? this.drain()
+          : prior.then(
+              () => this.drain(),
+              async (err: unknown) => {
+                await this.drain().catch(() => undefined);
+                throw err;
+              },
+            );
+      this.#scopeDrain = pending;
+      try {
+        await pending;
+      } catch (err) {
+        // Scopes still open registered under this drain's owed flag: they must not later resolve
+        // as if it had succeeded. Hand each its failure and re-owe the drain so its exit retries it.
+        for (const other of this.#openScopes.values()) {
+          if (other !== state && !("error" in other)) other.error = err;
+        }
+        if (this.#drainDeferrals > 0) this.#drainOwed = true;
+        throw err;
+      } finally {
+        if (this.#scopeDrain === pending) this.#scopeDrain = undefined;
+      }
+    } else if (this.#scopeDrain !== undefined) {
+      // Another scope cleared the owed flag and is still draining (possibly our registrations too):
+      // share its outcome rather than resolving early.
+      // Loop: a later scope may chain a newer drain onto it while we wait; settle on the latest.
+      let seen: Promise<void> | undefined;
+      while (this.#scopeDrain !== undefined && this.#scopeDrain !== seen) {
+        seen = this.#scopeDrain;
+        await seen;
+      }
+    }
+    if ("error" in state) throw state.error;
+    return result;
   }
 
   /** Options for {@link close}. `settleTimeoutMs` bounds (in real time) the wait for in-flight

@@ -220,9 +220,11 @@ test("a cancel that throws but reads back TERMINATED is idempotent success + rec
   }
 });
 
-test("a failed cancel with a still-ACTIVE instance is an honest failure and records nothing", async () => {
+// Every non-terminal state (ACTIVE, SUSPENDED) must behave identically — never reported as `gone`.
+for (const live of ["ACTIVE", "SUSPENDED"] as const) {
+test(`a failed cancel with a still-${live} instance is an honest failure and records nothing`, async () => {
   const { engine } = cancelEngine({
-    states: { "100": "ACTIVE" },
+    states: { "100": live },
     onCancel: () => {
       throw new Error("permission denied");
     },
@@ -231,7 +233,7 @@ test("a failed cancel with a still-ACTIVE instance is an honest failure and reco
   try {
     const r = await cancelInstanceReconciling(h.api, [PR_BINDING], "100");
     assert.equal(r.ok, false);
-    assert.equal(r.state, "ACTIVE");
+    assert.equal(r.state, live);
     assert.equal(r.reconciled, 0);
     assert.match(r.error ?? "", /permission denied/);
     assert.equal(projectedState(h.db, "100"), undefined); // instance still running — nothing recorded
@@ -243,19 +245,19 @@ test("a failed cancel with a still-ACTIVE instance is an honest failure and reco
   }
 });
 
-test("an accepted cancel that still reads ACTIVE (engine lag) records the terminal source", async () => {
+test(`an accepted cancel that still reads ${live} (engine lag) records the terminal source`, async () => {
   // The engine accepted the 204 but its query store still lags at ACTIVE. The cancel IS committed, so
   // the terminal source must be recorded now — otherwise the derived view stays on the stored worker
   // status until a poll catches up (and never, if the instance is later cleaned up). accepted-cancel/lag.
   const { engine } = cancelEngine({
-    states: { "100": "ACTIVE" },
+    states: { "100": live },
     onCancel: () => {}, // accepted (204); state deliberately NOT flipped, to model read-model lag
   });
   const h = await withHarness(engine);
   try {
     const r = await cancelInstanceReconciling(h.api, [PR_BINDING], "100");
     assert.equal(r.ok, true);
-    assert.equal(r.state, "ACTIVE");
+    assert.equal(r.state, live);
     assert.equal(r.reconciled, 1);
     assert.equal(projectedState(h.db, "100"), "TERMINATED");
     const row = await h.table.get("100");
@@ -264,6 +266,7 @@ test("an accepted cancel that still reads ACTIVE (engine lag) records the termin
     await h.close();
   }
 });
+}
 
 test("a COMPLETED instance is not recorded (the app's finalize logic owns that outcome)", async () => {
   const { engine } = cancelEngine({

@@ -2574,3 +2574,8 @@ for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
     assert.equal(closedWhileHandlerRunning, false, "the transport closes only after the handler finished");
   });
 }
+
+test("PROCESS_INSTANCE_STATES is frozen so consumers cannot mutate runtime validation", () => {
+  assert.equal(Object.isFrozen(PROCESS_INSTANCE_STATES), true);
+  assert.throws(() => Reflect.apply(Array.prototype.pop, PROCESS_INSTANCE_STATES, []), TypeError);
+});

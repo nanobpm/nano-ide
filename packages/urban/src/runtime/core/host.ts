@@ -278,7 +278,9 @@ export interface RegisterWorkerOptions {
  * `TERMINATED` — leaves it alone). Not the richer element-instance state set (which adds
  * SKIPPED/CANCELED/FAILED for tokens).
  */
-export const PROCESS_INSTANCE_STATES = ["ACTIVE", "COMPLETED", "TERMINATED", "SUSPENDED"] as const;
+// Frozen: the runtime guard and the row normalizer read this exported array, so a consumer must not be
+// able to mutate it (e.g. drop SUSPENDED) and silently change validation.
+export const PROCESS_INSTANCE_STATES = Object.freeze(["ACTIVE", "COMPLETED", "TERMINATED", "SUSPENDED"] as const);
 
 /** A process instance's lifecycle state, as the engine reports it — see {@link PROCESS_INSTANCE_STATES}. */
 export type ProcessInstanceState = (typeof PROCESS_INSTANCE_STATES)[number];

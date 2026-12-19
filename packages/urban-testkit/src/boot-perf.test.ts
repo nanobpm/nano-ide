@@ -177,6 +177,61 @@ test("overlapping independent deferDrains scopes each drain their own registrati
   }
 });
 
+for (const outcome of ["resolves", "rejects"] as const) {
+  test(`a successful overlapping scope awaits an in-progress owed drain that ${outcome} (#720)`, async () => {
+    const engine = await createWasmEngineClient();
+    try {
+      let finish!: () => void;
+      let fail!: (err: Error) => void;
+      const gate = new Promise<void>((res, rej) => {
+        finish = res;
+        fail = rej;
+      });
+      let drainStarted!: () => void;
+      const started = new Promise<void>((r) => {
+        drainStarted = r;
+      });
+      engine.drain = async () => {
+        drainStarted();
+        await gate;
+      };
+      let releaseB!: () => void;
+      const gateB = new Promise<void>((r) => {
+        releaseB = r;
+      });
+      let bDone = false;
+      const scopeB = engine
+        .deferDrains(async () => {
+          await engine.registerWorker("b", () => ({}));
+          await gateB;
+          return "B";
+        })
+        .finally(() => {
+          bDone = true;
+        });
+      const scopeA = engine.deferDrains(async () => {
+        await engine.registerWorker("a", () => ({}));
+        return "A";
+      });
+      await started;
+      releaseB();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(bDone, false, "scope B must not resolve while the owed drain is still running");
+      if (outcome === "resolves") {
+        finish();
+        assert.equal(await scopeA, "A");
+        assert.equal(await scopeB, "B");
+      } else {
+        fail(new Error("drain failed"));
+        await assert.rejects(scopeA, /drain failed/);
+        await assert.rejects(scopeB, /drain failed/);
+      }
+    } finally {
+      await engine.close();
+    }
+  });
+}
+
 test("operationsForSpec enumerates a spec text once per process (#720)", () => {
   const first = operationsForSpec(SPEC);
   assert.equal(operationsForSpec(SPEC), first, "the same text hits the memo");

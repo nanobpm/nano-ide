@@ -1214,6 +1214,9 @@ export class WasmEngineClient implements EngineClient {
   /** A registration inside an open {@link deferDrains} scope skipped its drain; the next
    *  successful scope exit drains it. */
   #drainOwed = false;
+  /** The owed drain a successful scope exit is currently running: an overlapping scope that exits
+   *  successfully meanwhile awaits it too, so it never resolves over unfinished jobs or a failed drain. */
+  #scopeDrain: Promise<void> | undefined;
 
   /**
    * Run `run` with the per-registration drain deferred: every {@link registerWorker} call inside
@@ -1242,7 +1245,17 @@ export class WasmEngineClient implements EngineClient {
     // undrained. (A nested scope draining early only costs an extra pass, never correctness.)
     if (this.#drainOwed) {
       this.#drainOwed = false;
-      await this.drain();
+      const pending = this.drain();
+      this.#scopeDrain = pending;
+      try {
+        await pending;
+      } finally {
+        if (this.#scopeDrain === pending) this.#scopeDrain = undefined;
+      }
+    } else if (this.#scopeDrain !== undefined) {
+      // Another scope cleared the owed flag and is still draining (possibly our registrations too):
+      // share its outcome rather than resolving early.
+      await this.#scopeDrain;
     }
     return result;
   }

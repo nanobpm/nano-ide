@@ -791,7 +791,7 @@ function buildDebugTools(app: AppApi): DebugTool[] {
     {
       name: `${DEBUG_PREFIX}instance_state`,
       description:
-        "Engine truth: the live lifecycle state of a process instance (ACTIVE/COMPLETED/TERMINATED) via searchProcessInstances, plus `waitingOnHuman` from its open user tasks. `null` means the engine has no such instance (not merely 'not yet terminal').",
+        `Engine truth: the live lifecycle state of a process instance (${PROCESS_INSTANCE_STATES.join("/")}) via searchProcessInstances, plus \`waitingOnHuman\` from its open user tasks. \`null\` means the engine has no such instance (not merely 'not yet terminal').`,
       inputSchema: {
         type: "object",
         properties: { processInstanceKey: OPTIONAL_STRING },

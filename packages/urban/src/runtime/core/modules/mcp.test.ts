@@ -664,11 +664,21 @@ test("urban_debug_search_process_instances advertises and forwards every Process
   const props = Reflect.get(Reflect.get(tool ?? {}, "inputSchema") ?? {}, "properties");
   assert.deepEqual(Reflect.get(Reflect.get(props ?? {}, "state") ?? {}, "enum"), [...PROCESS_INSTANCE_STATES]);
 
-  await rpc(router, session, "tools/call", {
-    name: "urban_debug_search_process_instances",
-    arguments: { state: "SUSPENDED" },
-  });
-  assert.deepEqual(seen, [{ state: "SUSPENDED" }]);
+  for (const state of PROCESS_INSTANCE_STATES) {
+    await rpc(router, session, "tools/call", {
+      name: "urban_debug_search_process_instances",
+      arguments: { state },
+    });
+  }
+  assert.deepEqual(
+    seen,
+    PROCESS_INSTANCE_STATES.map((state) => ({ state })),
+  );
+
+  const debugTool = tools.find((t) => Reflect.get(t, "name") === "urban_debug_instance_state");
+  const description = Reflect.get(debugTool ?? {}, "description");
+  assert.equal(typeof description, "string");
+  assert.ok(String(description).includes(`(${PROCESS_INSTANCE_STATES.join("/")})`));
 });
 
 test("urban_debug_search_variables / search_jobs / get_process_definition_xml are read tools returning engine truth", async () => {

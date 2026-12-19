@@ -13,7 +13,7 @@ import { deployModels } from "./modules/deploy.ts";
 import { provisionData, DataLayer } from "./modules/datasource.ts";
 import { installExecStore, type JobExecContext } from "./execContext.ts";
 import { createLogger, type Logger } from "./logger.ts";
-import { mountWorkers } from "./modules/workers.ts";
+import { mountWorkers, WorkerSettlementError } from "./modules/workers.ts";
 import { mountConnectors } from "./modules/connectors.ts";
 import { mountSurfaces } from "./modules/surfaces.ts";
 import { mountTriggers } from "./modules/triggers.ts";
@@ -87,6 +87,13 @@ export interface CreateUrbanAppOptions {
    * (no per-module wiring, no drift).
    */
   scheduler?: SchedulerDeps;
+  /**
+   * Real-time bound (ms) on how long `stop()` awaits in-flight worker handlers (issue #449). On
+   * expiry `stop()` rejects with a `WorkerSettlementError` and leaves the data layer and the engine
+   * open (the handlers are still alive), so the caller can retry. Defaults to
+   * `DEFAULT_WORKER_SETTLE_TIMEOUT_MS`.
+   */
+  workerSettleTimeoutMs?: number;
   /**
    * Pluggable Urban {@link UrbanExtension}s — the agentic families and connector
    * packs that extend the app lifecycle through the typed extension-event taxonomy
@@ -196,7 +203,39 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
 
   // Release every mounted resource and reset internal state so a subsequent
   // start() begins clean. Used by stop() and by start()'s failure path.
+  // Each teardown retires per-teardown module state (a self-stopping handler's exclusion) when IT
+  // ends, in its caller's async context — not when the last overlapping teardown ends, which would
+  // keep a handler that caught its own failure and resumed excluded from an external stop's wait.
+  //
+  // Shared close-outcome barrier across overlapping teardowns: each in-flight SELF-STOP teardown
+  // (one a handler started via app.stop()) is tracked until it has fully ended — its engine close
+  // decided and its exclusion retired. An EXTERNAL teardown waits on all of them before closing the
+  // engine: if a self-stopper's close fails, its handler catches the failure and resumes using
+  // `app.engine`, so an external close racing ahead (with an engine that handles concurrent close()
+  // calls separately) would release the engine underneath it. After the barrier the external stop's
+  // re-settle awaits the resumed handler. Self-stop teardowns never wait on each other (or on an
+  // external one): the handler that would be awaited may itself be awaiting them, so that would
+  // deadlock (two self-stoppers whose engine closes each await the other's handler).
+  const selfTeardowns = new Set<Promise<void>>();
   const teardown = async () => {
+    const mine = [...mounted];
+    let endSelf: (() => void) | undefined;
+    const markSelf = () => {
+      if (endSelf !== undefined) return;
+      const done = new Promise<void>((resolve) => {
+        endSelf = resolve;
+      });
+      selfTeardowns.add(done);
+      void done.then(() => selfTeardowns.delete(done));
+    };
+    try {
+      await teardownOnce(mine, markSelf);
+    } finally {
+      for (const m of mine) m.retire?.();
+      endSelf?.();
+    }
+  };
+  const teardownOnce = async (mine: readonly Mounted[], markSelf: () => void) => {
     // Notify lifecycle listeners before we start tearing seams down (issue #262).
     events.lifecycle.emit({ app: manifest.id, phase: "stopping" });
     if (server) {
@@ -205,20 +244,83 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
       } catch (e) {
         host.log("warn", "error stopping http server", { error: String(e) });
       }
+      server = undefined;
     }
+    // A settlement failure (issue #449) means handlers are STILL in flight and may still use
+    // `app.data`/`app.engine`: releasing either underneath them would recreate the use-after-close
+    // this ordering exists to prevent. Fail closed — keep the data layer, the engine, and the modules
+    // whose stop failed (so a retried stop() re-attempts exactly those), and propagate the failure
+    // instead of reporting a completed stop.
+    let settlementFailure: unknown;
+    const stillMounted: Mounted[] = [];
     for (const m of mounted) {
       try {
         await m.stop();
       } catch (e) {
+        if (e instanceof WorkerSettlementError) {
+          settlementFailure ??= e;
+          stillMounted.push(m);
+          continue;
+        }
         host.log("warn", "error stopping module", { error: String(e) });
       }
+      // A module whose stop() returned while its handlers are still live (a self-stopper that may
+      // catch the failure below and keep working) stays tracked for the retry too.
+      if (m.settled?.() === false) stillMounted.push(m);
     }
-    if (data) data.closeAll();
+    if (settlementFailure !== undefined) {
+      mounted.length = 0;
+      mounted.push(...stillMounted);
+      throw settlementFailure;
+    }
+    // Close the engine BEFORE the data layer (issue #449). Engine teardown settles any handler
+    // still in flight (the test kit awaits real-time handlers before freeing its engine), and such a
+    // handler may still use `app.data` — closing the data layer first would turn an otherwise-valid
+    // in-flight handler into a job failure against a closed database. The workers module's `stop()`
+    // above already awaited the handlers it dispatched; this ordering covers whatever the engine
+    // still settles itself. An engine close() failure (e.g. the test kit's bounded settlement timing
+    // out with handlers alive, the engine deliberately NOT freed) is a settlement failure too: keep
+    // the data layer open and propagate it, so the caller can retry.
+    //
+    // Only an INCOMPLETE settlement (`WorkerSettlementError`: handlers still alive, engine not
+    // released) fails closed. Any other close() error is terminal — e.g. the test kit freed the
+    // engine and then surfaced a late handler completion error, memoizing that rejection — so
+    // keeping state would wedge every retry on the same rejection: finish the data-layer and
+    // lifecycle cleanup, then still propagate the error.
+    // Keep live self-stoppers tracked across an engine settlement failure too: a handler that caught
+    // the failure keeps working, so a retry must re-await its module before closing the data layer.
+    mounted.length = 0;
+    mounted.push(...stillMounted);
+    // Re-await every still-live module whose handlers are no longer excluded: a self-stopper whose
+    // own teardown failed (e.g. a connector settlement timeout) retires its exclusion and may resume
+    // using `app.engine`/`app.data` after this stop already passed its module. Run before releasing
+    // EACH resource — an injected SDK client without `stopAllWorkers` closes the transport without
+    // awaiting handlers, so a recheck only before the data layer would leave engine access unguarded.
+    // Still-excluded concurrent self-stoppers are skipped by the module; a timeout fails closed.
+    const resettle = async () => {
+      for (const m of stillMounted) {
+        if (m.settled?.() !== false) continue;
+        await m.stop();
+      }
+    };
+    if (mine.some((m) => m.selfStopping?.() === true)) {
+      markSelf();
+    } else {
+      // External stop: wait out every overlapping self-stop teardown's close outcome first.
+      while (selfTeardowns.size > 0) await Promise.all([...selfTeardowns]);
+    }
+    await resettle();
+    let terminalEngineError: { error: unknown } | undefined;
     try {
       await engine.close();
     } catch (e) {
       host.log("warn", "error closing engine", { error: String(e) });
+      if (e instanceof WorkerSettlementError) throw e;
+      terminalEngineError = { error: e };
     }
+    // Re-check again after the engine settled: an exclusion may have retired while this awaited it.
+    await resettle();
+    if (data) data.closeAll();
     mounted.length = 0;
     for (const k of Object.keys(describe)) delete describe[k];
     server = undefined;
@@ -232,6 +334,7 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
     // down, so a subsequent start() — or a dev-server HMR reload — leaks nothing.
     events.lifecycle.emit({ app: manifest.id, phase: "stopped" });
     bus.dispose();
+    if (terminalEngineError !== undefined) throw terminalEngineError.error;
   };
 
   const app: UrbanApp = {
@@ -292,12 +395,12 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
         };
 
         if (flags.workers) {
-          const w = await mountWorkers(ctx, api, scheduler);
+          const w = await mountWorkers(ctx, api, scheduler, { settleTimeoutMs: opts.workerSettleTimeoutMs });
           mounted.push(w);
           describe.workers = w.describe?.();
           // Connector-pack workers share the `workers` flag: same lifecycle, same
           // engine, distinguished only by a `connector` field on the declaration.
-          const c = await mountConnectors(ctx, api);
+          const c = await mountConnectors(ctx, api, { settleTimeoutMs: opts.workerSettleTimeoutMs });
           mounted.push(c);
           if (c.jobTypes.length > 0) describe.connectors = c.describe?.();
         }
@@ -408,8 +511,13 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
         events.lifecycle.emit({ app: manifest.id, phase: "started" });
       } catch (err) {
         // A failed start must not leave the app half-mounted (leaked workers,
-        // a bound port) or wedged in the "already started" state.
-        await teardown();
+        // a bound port) or wedged in the "already started" state. A teardown settlement failure
+        // must not mask the start failure that caused it, so it is logged and the original rethrown.
+        try {
+          await teardown();
+        } catch (e) {
+          host.log("warn", "teardown after failed start did not complete", { error: String(e) });
+        }
         throw err;
       }
     },

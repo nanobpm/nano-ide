@@ -25,6 +25,7 @@ import {
   type DefinedConnectorWorker,
 } from "../../connector-worker-sdk.ts";
 import { runInJobContext } from "../execContext.ts";
+import { DEFAULT_WORKER_SETTLE_TIMEOUT_MS, WorkerSettlementError } from "./workers.ts";
 
 /** A config field a pack declares (subset of ext-types `ConfigField`): an env
  *  pointer with an optional default. */
@@ -208,11 +209,27 @@ function validateConnectorTimeout(
  * required env is unset (so a missing credential does not crash the app), or when
  * the host cannot host connector workers (`importConnectorModule` absent).
  */
-export async function mountConnectors(ctx: RuntimeContext, app: AppApi): Promise<ConnectorsHandle> {
+export interface MountConnectorsOptions {
+  /** Real-time bound for `stop()`'s settlement of in-flight connector handlers and subscription
+   *  drains. Defaults to {@link DEFAULT_WORKER_SETTLE_TIMEOUT_MS} — the same bound the workers module
+   *  applies (issue #449), so `app.stop()` has ONE settlement lifecycle for every worker kind. */
+  settleTimeoutMs?: number;
+}
+
+export async function mountConnectors(
+  ctx: RuntimeContext,
+  app: AppApi,
+  opts: MountConnectorsOptions = {},
+): Promise<ConnectorsHandle> {
   const decls: Worker[] = (ctx.manifest.workers ?? []).filter((w) => Boolean(w.connector));
   const subs: WorkerSubscription[] = [];
   const jobTypes: string[] = [];
-  if (decls.length === 0) return makeHandle(subs, jobTypes);
+  const settleTimeoutMs = opts.settleTimeoutMs ?? DEFAULT_WORKER_SETTLE_TIMEOUT_MS;
+  // In-flight connector handler invocations (issue #449): `stop()` awaits them (bounded) so the
+  // runtime never closes the data layer / engine underneath a still-running connector handler.
+  const active = new Set<Promise<unknown>>();
+  const state = { stopping: false };
+  if (decls.length === 0) return makeHandle(subs, jobTypes, active, state, settleTimeoutMs);
 
   const packs = await resolveInstalledConnectors(ctx);
   // Cache drained workers per imported entry (an entry may register several).
@@ -283,11 +300,22 @@ export async function mountConnectors(ctx: RuntimeContext, app: AppApi): Promise
     }
 
     const inner = adaptConnectorHandler(worker);
-    const wrapped: JobHandler = (job) =>
-      runInJobContext(
-        { instanceKey: job.processInstanceKey, elementId: job.elementId, jobType },
-        () => inner(job),
-      );
+    const wrapped: JobHandler = (job) => {
+      // A delivery landing after stop() began fails back to the engine for redelivery instead of
+      // running against resources that are being torn down.
+      if (state.stopping) return Promise.reject(new Error("connectors stopping: delivery rejected"));
+      const p = (async () =>
+        runInJobContext(
+          { instanceKey: job.processInstanceKey, elementId: job.elementId, jobType },
+          () => inner(job),
+        ))();
+      active.add(p);
+      const forget = () => {
+        active.delete(p);
+      };
+      p.then(forget, forget);
+      return p;
+    };
     // Job lock timeout (issue #596) precedence, first declared wins:
     //   1. the pack's `defineWorker({ timeoutMs })`  — the authoritative runtime value
     //   2. the pack's `nano-ide.ext.json` spec        — the pack's design-time default
@@ -313,15 +341,45 @@ export async function mountConnectors(ctx: RuntimeContext, app: AppApi): Promise
     ctx.host.log("info", "connector worker registered", { jobType, connector: packId });
   }
 
-  return makeHandle(subs, jobTypes);
+  return makeHandle(subs, jobTypes, active, state, settleTimeoutMs);
 }
 
-function makeHandle(subs: WorkerSubscription[], jobTypes: string[]): ConnectorsHandle {
+function makeHandle(
+  subs: WorkerSubscription[],
+  jobTypes: string[],
+  active: Set<Promise<unknown>>,
+  state: { stopping: boolean },
+  settleTimeoutMs: number,
+): ConnectorsHandle {
+  // Memoized unsubscribe drains: a retried stop() (after a settlement timeout) re-awaits the SAME
+  // outstanding drains instead of unsubscribing twice or forgetting a drain that is still running.
+  let drains: Promise<unknown> | undefined;
   return {
     name: "connectors",
     jobTypes,
     async stop() {
-      await Promise.allSettled(subs.map((s) => s.unsubscribe()));
+      state.stopping = true;
+      // An SDK unsubscribe (`stopGracefully`) awaits its in-flight handlers, so a stalled connector
+      // handler would otherwise hang app.stop() before it ever reaches the bounded engine close.
+      // Bound the drain + handler settlement and fail closed with WorkerSettlementError (the runtime
+      // then keeps the data layer and engine open and lets the caller retry) — issue #449.
+      drains ??= Promise.allSettled(subs.map((s) => (async () => s.unsubscribe())()));
+      const settled = Promise.all([drains, Promise.allSettled([...active])]).then(() => true);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), settleTimeoutMs);
+      });
+      try {
+        if (!(await Promise.race([settled, deadline]))) {
+          throw new WorkerSettlementError(settleTimeoutMs, Math.max(active.size, 1), {
+            message:
+              `connectors stop() timed out after ${settleTimeoutMs}ms with ${Math.max(active.size, 1)} ` +
+              "connector handler(s)/drain(s) still in flight; resources were NOT released",
+          });
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     },
     describe: () => ({ jobTypes }),
   };

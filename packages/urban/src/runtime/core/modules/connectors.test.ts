@@ -8,6 +8,7 @@ import type { AppManifest } from "../manifest.ts";
 import { defineWorker } from "../../connector-worker-sdk.ts";
 import { adaptConnectorHandler, mountConnectors, resolveInstalledConnectors } from "./connectors.ts";
 import { DataLayer } from "./datasource.ts";
+import { WorkerSettlementError } from "./workers.ts";
 
 /** A tiny engine that records registrations and can deliver a job to a handler. */
 class MiniEngine implements EngineClient {
@@ -426,4 +427,54 @@ test("adaptConnectorHandler fails loud on a job with no processInstanceKey (no m
   // An empty-string key is the exact masking source and is rejected too.
   const emptyKey: EngineJob = { jobKey: "j", jobType: "t", processInstanceKey: "", variables: {} };
   await assert.rejects(() => Promise.resolve(h(emptyKey)), /no processInstanceKey/);
+});
+
+// Issue #449 (PR review): connector workers must share the bounded, fail-closed settlement lifecycle
+// of app workers. An SDK unsubscribe (`stopGracefully`) awaits its in-flight handlers, so an
+// unbounded `stop()` would hang `app.stop()` on a stalled connector handler.
+test("mountConnectors stop() is bounded and fails closed on a stalled connector handler; a retry completes (issue #449)", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const inflight = new Set<Promise<unknown>>();
+  const engine = new (class extends MiniEngine {
+    override async registerWorker(jobType: string, handler: JobHandler): Promise<WorkerSubscription> {
+      // Mirror the SDK: unsubscribe awaits every in-flight handler before resolving.
+      await super.registerWorker(jobType, (job) => {
+        const p = Promise.resolve(handler(job));
+        inflight.add(p);
+        return p;
+      });
+      return { jobType, unsubscribe: async () => void (await Promise.allSettled([...inflight])) };
+    }
+  })();
+  const { ctx } = makeCtx({ workers: [{ taskType: "slack:send-message", connector: PACK_ID }] }, engine, {
+    files: slackFiles(),
+    onImport: () => {
+      defineWorker({
+        type: "slack:send-message",
+        async handle(job) {
+          await gate;
+          await job.complete({ ok: true });
+        },
+      });
+    },
+  });
+  const handle = await mountConnectors(ctx, makeApp({ SLACK_BOT_TOKEN: "x" }), { settleTimeoutMs: 20 });
+  const job = engine.deliver("slack:send-message", {
+    jobKey: "j1",
+    jobType: "slack:send-message",
+    processInstanceKey: "pi1",
+    variables: {},
+  });
+  await assert.rejects(handle.stop(), WorkerSettlementError);
+  await assert.rejects(
+    Promise.resolve(engine.deliver("slack:send-message", { jobKey: "j2", jobType: "slack:send-message", processInstanceKey: "pi2", variables: {} })),
+    /connectors stopping/,
+    "a delivery after stop() began must be rejected, not run",
+  );
+  release();
+  assert.deepEqual(await job, { ok: true });
+  await handle.stop();
 });

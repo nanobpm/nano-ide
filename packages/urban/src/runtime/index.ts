@@ -248,7 +248,12 @@ export {
 } from "./core/modules/auth.ts";
 export type { AuthService, Caller, OidcConfig } from "./core/modules/auth.ts";
 export type { AppJobHandler } from "./core/modules/workers.ts";
-export { resolveHandler, sdkDecisionEvaluator } from "./core/modules/workers.ts";
+export {
+  DEFAULT_WORKER_SETTLE_TIMEOUT_MS,
+  resolveHandler,
+  sdkDecisionEvaluator,
+  WorkerSettlementError,
+} from "./core/modules/workers.ts";
 export {
   buildMessages,
   callLlm,

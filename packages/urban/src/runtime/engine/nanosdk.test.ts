@@ -19,6 +19,7 @@ import {
 } from "./nanosdk.ts";
 import { BpmnError } from "../core/host.ts";
 import { requireVar } from "../core/required-vars.ts";
+import { WorkerSettlementError } from "../core/modules/workers.ts";
 import { RETRY_LATER_UNTIL_VARIABLE, RetryLaterError } from "../core/retry-later.ts";
 import {
   assertDeployedWaitStateType,
@@ -2289,3 +2290,279 @@ test("splitUserTaskVariableFilter keeps userTaskKey off the generated filter and
   assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "11", name: { $like: "a*" } }), /plain-string `name`/);
   assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "11", value: "1" }), /cannot be combined with value/);
 });
+
+test("close() does not re-await a worker whose unsubscribe is already draining (issue #449 self-stop)", async () => {
+  // A handler that awaits app.stop() keeps its worker's graceful stop pending; the module's bounded
+  // unsubscribe owns that wait. close() must not await the same draining worker a second time, or
+  // the self-stopping handler deadlocks teardown outside the settlement deadline.
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let gracefulStops = 0;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          gracefulStops++;
+          return draining;
+        },
+      };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  const sub = await engine.registerWorker("svc", () => ({}));
+  const unsubscribing = sub.unsubscribe();
+  const closed = await Promise.race([
+    engine.close().then(() => "closed"),
+    new Promise((resolve) => setTimeout(() => resolve("hung"), 200)),
+  ]);
+  assert.equal(closed, "closed");
+  assert.equal(gracefulStops, 1);
+  release();
+  await unsubscribing;
+});
+
+test("close() skips a worker unsubscribed while it was draining an earlier one (issue #449 self-stop)", async () => {
+  let releaseFirst!: () => void;
+  const firstDrain = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondDrain = new Promise<void>(() => {}); // owned by unsubscribe; never re-awaited by close()
+  const stops: number[] = [];
+  let n = 0;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      const id = n++;
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          stops.push(id);
+          return id === 0 ? firstDrain : secondDrain;
+        },
+      };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("a", () => ({}));
+  const second = await engine.registerWorker("b", () => ({}));
+  const closing = engine.close().then(() => "closed");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  void second.unsubscribe(); // ownership of worker b's drain transfers to unsubscribe()
+  releaseFirst();
+  const closed = await Promise.race([closing, new Promise((resolve) => setTimeout(() => resolve("hung"), 200))]);
+  assert.equal(closed, "closed");
+  assert.deepEqual(stops, [0, 1]);
+});
+
+test("a concurrent close() shares the in-flight shutdown instead of closing the transport under a drain (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let transportClosed = false;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return { start() {}, stop() {}, stopGracefully: () => draining };
+    },
+    close() {
+      transportClosed = true;
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", () => ({}));
+  const first = engine.close();
+  const second = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(transportClosed, false, "no close may close the transport while a close-owned drain is pending");
+  release();
+  await Promise.all([first, second]);
+  assert.equal(transportClosed, true);
+});
+
+test("a close() re-entered synchronously from a worker drain shares the shutdown (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let transportClosed = false;
+  let engine!: SdkEngineClient;
+  let reentered: Promise<void> | undefined;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return {
+        start() {},
+        stop() {},
+        stopGracefully: () => {
+          reentered = engine.close(); // synchronous re-entry before the outer close() returned
+          return draining;
+        },
+      };
+    },
+    close() {
+      transportClosed = true;
+    },
+  });
+  engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", () => ({}));
+  const first = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(transportClosed, false, "a re-entered close() must not close the transport under the drain");
+  release();
+  await Promise.all([first, reentered]);
+  assert.equal(transportClosed, true);
+});
+
+test("close() also drains a worker registered while an earlier drain was pending (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const stops: number[] = [];
+  let n = 0;
+  let stoppedBeforeTransportClose: number[] = [];
+  const client = fakeSdkClient({
+    createJobWorker() {
+      const id = n++;
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          stops.push(id);
+          return id === 0 ? draining : Promise.resolve();
+        },
+      };
+    },
+    close() {
+      stoppedBeforeTransportClose = [...stops];
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("a", () => ({}));
+  const closing = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await engine.registerWorker("late", () => ({}));
+  release();
+  await closing;
+  assert.deepEqual(stoppedBeforeTransportClose, [0, 1]);
+});
+
+for (const phase of ["stopAllWorkers", "close"] as const) {
+  test(`registerWorker() is rejected once close() reaches the final ${phase}() await (issue #449)`, async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached!: () => void;
+    const atPhase = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let created = 0;
+    const block = () => {
+      reached();
+      return blocked;
+    };
+    const client = fakeSdkClient({
+      createJobWorker() {
+        created++;
+        return { start() {}, stop() {} };
+      },
+      ...(phase === "stopAllWorkers" ? { stopAllWorkers: block } : { close: block }),
+    });
+    const engine = new SdkEngineClient(client);
+    const closing = engine.close();
+    await atPhase;
+    await assert.rejects(engine.registerWorker("late", () => ({})), /closing|closed/);
+    assert.equal(created, 0, "no SDK worker may be created once shutdown is sealed");
+    release();
+    await closing;
+  });
+}
+
+// A handler awaiting its own shutdown (app.stop() → engine.close()) keeps the drain that close()
+// awaits pending — through a per-worker stopGracefully() (external close draining the worker) or the
+// SDK's bulk stopAllWorkers() (worker already unsubscribed). Both must fail closed within the
+// settlement deadline instead of deadlocking, leave the transport open, and let a retry finish.
+for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
+  test(`close() bounds a ${via}() drain that waits on a handler awaiting close() (issue #449)`, async () => {
+    let engine!: SdkEngineClient;
+    let handlerJoin: Promise<unknown> | undefined;
+    let drainCalls = 0;
+    // The "handler": joins close() and only lets the drain finish once its close() call settled.
+    const drain = () => {
+      drainCalls++;
+      if (drainCalls > 1) return Promise.resolve(); // the handler is gone on retry
+      handlerJoin ??= engine.close().then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+      return handlerJoin.then(() => undefined);
+    };
+    let transportClosed = false;
+    const client = fakeSdkClient({
+      createJobWorker() {
+        return via === "stopGracefully"
+          ? { start() {}, stop() {}, stopGracefully: drain }
+          : { start() {}, stop() {} };
+      },
+      ...(via === "stopAllWorkers" ? { stopAllWorkers: drain } : {}),
+      close() {
+        transportClosed = true;
+      },
+    });
+    engine = new SdkEngineClient(client, () => {}, { settleTimeoutMs: 30 });
+    await engine.registerWorker("svc", () => ({}));
+    const outcome = await Promise.race([
+      engine.close().then(() => "closed", (e: unknown) => e),
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 500)),
+    ]);
+    assert.ok(outcome instanceof WorkerSettlementError, `expected a settlement error, got ${String(outcome)}`);
+    assert.ok((await handlerJoin) instanceof WorkerSettlementError, "the self-stopping handler is released too");
+    assert.equal(transportClosed, false, "the transport stays open while the handler may still use it");
+    await engine.close(); // retry: the drain has settled, so shutdown completes
+    assert.equal(transportClosed, true);
+  });
+}
+
+// A close() retry after a timed-out first close must not forget the outstanding drain: the worker
+// left the live set when the first close started draining it, so a fresh drain would find nothing
+// and close the transport/data layer under a still-running handler (issue #449).
+for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
+  test(`a close() retry awaits the timed-out ${via}() drain before closing the transport (issue #449)`, async () => {
+    let finishHandler!: () => void;
+    const handlerRunning = new Promise<void>((resolve) => {
+      finishHandler = resolve;
+    });
+    let handlerDone = false;
+    void handlerRunning.then(() => {
+      handlerDone = true;
+    });
+    const drain = () => handlerRunning;
+    let closedWhileHandlerRunning: boolean | undefined;
+    const client = fakeSdkClient({
+      createJobWorker() {
+        return via === "stopGracefully"
+          ? { start() {}, stop() {}, stopGracefully: drain }
+          : { start() {}, stop() {} };
+      },
+      ...(via === "stopAllWorkers" ? { stopAllWorkers: drain } : {}),
+      close() {
+        closedWhileHandlerRunning = !handlerDone;
+      },
+    });
+    const engine = new SdkEngineClient(client, () => {}, { settleTimeoutMs: 20 });
+    await engine.registerWorker("svc", () => ({}));
+    await assert.rejects(engine.close(), WorkerSettlementError);
+    const retry = engine.close().then(() => "closed", (e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(closedWhileHandlerRunning, undefined, "the retry must not close while the handler runs");
+    finishHandler();
+    // The retry may itself time out first; keep retrying until the drain is observed settled.
+    let outcome = await retry;
+    while (outcome !== "closed") outcome = await engine.close().then(() => "closed", (e: unknown) => e);
+    assert.equal(closedWhileHandlerRunning, false, "the transport closes only after the handler finished");
+  });
+}

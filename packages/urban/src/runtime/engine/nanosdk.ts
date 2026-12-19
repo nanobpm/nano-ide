@@ -72,6 +72,7 @@ import {
 } from "../core/form-contract.ts";
 import type { EngineSdkClient } from "./sdk.ts";
 import { isRecord } from "../core/guards.ts";
+import { DEFAULT_WORKER_SETTLE_TIMEOUT_MS, WorkerSettlementError } from "../core/modules/workers.ts";
 import { applyAmbientLineage } from "../core/lineage.ts";
 import { isNonRetryableError } from "../core/required-vars.ts";
 import { isRetryLaterError, planRetryLater, RETRY_LATER_UNTIL_VARIABLE, retryLaterHandlerVariables } from "../core/retry-later.ts";
@@ -1145,6 +1146,12 @@ export interface SdkEngineClientOptions {
    *  a preserved-retries failure would re-activate the job immediately in a hot loop, so
    *  retry-later fails closed to a normal, retry-consuming failure instead. */
   retryBackOff?: boolean;
+  /** Real-time bound on close()'s worker drain (issue #449). Defaults to
+   *  {@link DEFAULT_WORKER_SETTLE_TIMEOUT_MS}. A handler that awaits `app.stop()`/`engine.close()`
+   *  keeps its own drain (and the SDK's bulk `stopAllWorkers()`) pending, so an unbounded close
+   *  would deadlock; on expiry close() rejects with {@link WorkerSettlementError}, leaves the
+   *  transport open, and a later close() retries. */
+  settleTimeoutMs?: number;
 }
 
 /** Page size / page cap for the paged effective-variables read (#704). */
@@ -1173,7 +1180,11 @@ export class SdkEngineClient implements EngineClient {
     this.client = toOcaClient(client);
     this.log = log;
     this.retryBackOff = options.retryBackOff === true;
+    this.settleTimeoutMs = options.settleTimeoutMs ?? DEFAULT_WORKER_SETTLE_TIMEOUT_MS;
   }
+
+  /** Real-time bound on close()'s drain (see {@link SdkEngineClientOptions.settleTimeoutMs}). */
+  private readonly settleTimeoutMs: number;
 
   /**
    * The underlying oca-js client — the full Camunda orchestration-cluster
@@ -1670,6 +1681,12 @@ export class SdkEngineClient implements EngineClient {
     handler: JobHandler,
     options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
   ): Promise<WorkerSubscription> {
+    // Fail closed once shutdown has passed its last drain of the live set: a worker admitted
+    // during the final stopAllWorkers()/close() awaits would outlive the transport, and the
+    // memoised close() promise would never drain it.
+    if (this.sealed) {
+      throw new Error(`cannot register worker ${jobType}: engine client is closing or closed`);
+    }
     const worker = this.client.createJobWorker({
       jobType,
       workerName: options?.workerName ?? `urban:${jobType}`,
@@ -1785,8 +1802,13 @@ export class SdkEngineClient implements EngineClient {
     return {
       jobType,
       unsubscribe: async () => {
-        await this.stopWorker(worker);
+        // Hand the worker's drain to this caller BEFORE awaiting it (issue #449): a handler that
+        // awaits `app.stop()` keeps `stopGracefully` pending until it settles, and the workers
+        // module bounds THIS wait by its settlement deadline. Leaving the worker in `workers`
+        // would make `close()` await the very same draining handler a second time — unbounded —
+        // deadlocking a self-stopping handler's teardown.
         this.workers.delete(worker);
+        await this.stopWorker(worker);
       },
     };
   }
@@ -1870,15 +1892,71 @@ export class SdkEngineClient implements EngineClient {
     }
   }
 
-  async close(): Promise<void> {
-    for (const w of this.workers) await this.stopWorker(w);
-    this.workers.clear();
+  /** The single in-flight shutdown run, shared by every external close() caller so a concurrent
+   *  close() never closes the transport while an earlier call's close-owned drain is pending. */
+  private closing: Promise<void> | undefined;
+
+  /** The single drain of the live worker set, kept across a timed-out close() so a retry awaits
+   *  the SAME outstanding drain (its workers already left `workers`) instead of starting a fresh,
+   *  empty one that would close the transport under a still-running handler (issue #449). */
+  private draining: Promise<void> | undefined;
+
+  /** Set once close() has drained the live worker set; registerWorker() rejects from then on. */
+  private sealed = false;
+
+  close(): Promise<void> {
+    // Publish the shared promise BEFORE any drain runs: deferring runClose() to a microtask means a
+    // worker whose stopGracefully() synchronously re-enters close() gets this same promise.
+    this.closing ??= Promise.resolve().then(() => this.runClose());
+    return this.closing;
+  }
+
+  /** Drain every live worker, seal admission, then the SDK's own (REST-fallback) workers. */
+  private async drainWorkers(): Promise<void> {
+    // Only workers nobody is already draining: an unsubscribed worker's (bounded) drain is owned by
+    // its unsubscribe caller, see `registerWorker`. Read the live set each step (no snapshot): a
+    // worker unsubscribed while an earlier one drained has left it (its unsubscribe owns the drain),
+    // and one registered meanwhile is in it and is drained before the transport closes.
+    for (let next = this.workers.values().next(); !next.done; next = this.workers.values().next()) {
+      const w = next.value;
+      this.workers.delete(w);
+      await this.stopWorker(w);
+    }
+    // Seal admission synchronously after the last drain (no await in between), so no worker can
+    // slip in while the final SDK shutdown awaits are pending.
+    this.sealed = true;
     try {
       // Also drain any REST-fallback worker the SDK started internally (its handle is
       // not the one we hold), which `stopWorker` above cannot reach.
       await this.client.stopAllWorkers?.();
     } catch {
       /* no workers running / already stopped */
+    }
+  }
+
+  private async runClose(): Promise<void> {
+    // Every drain await below — per-worker stopGracefully() AND the SDK's bulk stopAllWorkers() —
+    // can wait on a handler that is itself awaiting this close (directly, or via app.stop()), so the
+    // whole drain is bounded fail-closed (issue #449): on expiry reject with a settlement error,
+    // keep the transport open (handlers are still alive), and drop the memoised promise so a later
+    // close() retries the remaining drain and the transport close.
+    this.draining ??= this.drainWorkers();
+    const drain = this.draining;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), this.settleTimeoutMs);
+    });
+    try {
+      const outcome = await Promise.race([drain.then(() => "drained" as const), deadline]);
+      if (outcome === "timeout") {
+        this.closing = undefined;
+        throw new WorkerSettlementError(this.settleTimeoutMs, 1, {
+          message: `engine close() timed out after ${this.settleTimeoutMs}ms draining job workers ` +
+            "(a handler awaiting its own shutdown?); the transport was NOT closed",
+        });
+      }
+    } finally {
+      clearTimeout(timer);
     }
     try {
       await this.client.close?.();
@@ -1943,6 +2021,8 @@ export interface OcaEngineOptions {
    *  OAuth settings), merged under the address/token/transport keys this function derives.
    *  oca-js also reads `CAMUNDA_*` from the process environment itself. */
   config?: Record<string, string | undefined>;
+  /** Real-time bound on close()'s worker drain (see {@link SdkEngineClientOptions.settleTimeoutMs}). */
+  settleTimeoutMs?: number;
   /** Test seam: provide the SDK client factory instead of importing oca-js. */
   createClient?: (opts: { restAddress: string; token?: string; transport?: string }) => OcaClient | EngineSdkClient;
 }
@@ -2005,7 +2085,10 @@ export async function createOcaEngineClient(
     const createCamundaClient = await importOca();
     client = createCamundaClient({ config });
   }
-  return new SdkEngineClient(client, log, { retryBackOff: opts.retryBackOff ?? normalizeTransport(opts.transport) === "rest" });
+  return new SdkEngineClient(client, log, {
+    retryBackOff: opts.retryBackOff ?? normalizeTransport(opts.transport) === "rest",
+    ...(opts.settleTimeoutMs !== undefined ? { settleTimeoutMs: opts.settleTimeoutMs } : {}),
+  });
 }
 
 // ── Deprecated nano-sdk names (kept for one minor release so injecting apps don't break) ──

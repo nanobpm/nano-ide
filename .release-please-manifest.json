@@ -1,14 +1,14 @@
 {
-  "packages/agentic": "0.16.1",
+  "packages/agentic": "0.16.2",
   "packages/app-deno-gui": "1.2.0",
   "packages/app-embedded-graalvm-native": "1.3.0",
   "packages/app-embedded-jvm": "1.3.0",
   "packages/app-embedded-nano": "1.3.0",
-  "packages/app-urban": "1.1.92",
+  "packages/app-urban": "1.1.93",
   "packages/app-workflow": "1.3.0",
-  "packages/components-agents": "0.2.0",
-  "packages/connector-slack": "1.1.0",
-  "packages/create-urban-app": "0.15.3",
+  "packages/components-agents": "0.2.1",
+  "packages/connector-slack": "1.1.1",
+  "packages/create-urban-app": "0.15.4",
   "packages/example-csharp-throughput": "1.1.0",
   "packages/example-java-throughput": "1.6.0",
   "packages/example-node-throughput": "1.0.1",
@@ -24,8 +24,8 @@
   "packages/theme-solarized": "1.1.0",
   "packages/theme-synthwave": "1.1.0",
   "packages/trigger-mqtt": "1.2.0",
-  "packages/urban": "0.107.0",
-  "packages/urban-agent-client": "0.1.19",
-  "packages/urban-testkit": "1.12.1",
-  "packages/workflow": "0.20.0"
+  "packages/urban": "0.107.1",
+  "packages/urban-agent-client": "0.1.20",
+  "packages/urban-testkit": "1.12.2",
+  "packages/workflow": "0.20.1"
 }

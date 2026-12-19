@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.12.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.1...@nanobpm/urban-testkit-1.12.2) (2026-12-19)
+
+
+### Performance Improvements
+
+* **test:** bound test concurrency, fix build-order failures and document targeted runs ([#731](https://github.com/nanobpm/nano-ide/issues/731)) ([ff497e2](https://github.com/nanobpm/nano-ide/commit/ff497e2573252723c4b0b58c5eac57c8e114d7cd))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.0 to ^0.107.1
+
 ## [1.12.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.0...@nanobpm/urban-testkit-1.12.1) (2026-12-18)
 
 

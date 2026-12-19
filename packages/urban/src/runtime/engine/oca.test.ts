@@ -9,6 +9,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { HttpResponseMetrics } from "./transport-metrics.ts";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createCamundaClient } from "@camunda8/orchestration-cluster-api";
@@ -75,6 +76,9 @@ function activatedJob(job: StubJob): Record<string, unknown> {
   };
 }
 
+/** The stub's body for every paged agent-instance search (an empty page). */
+const EMPTY_PAGE_BODY = JSON.stringify({ items: [], page: { totalItems: 0 } });
+
 /** A stub engine. `jobs` are handed out once each, on the first activations. */
 async function startStub(jobs: StubJob[] = []): Promise<Stub> {
   const pending = [...jobs];
@@ -111,6 +115,10 @@ async function startStub(jobs: StubJob[] = []): Promise<Stub> {
       // An empty long poll resolves after a short wait, like the engine's request timeout.
       if (job) respond();
       else setTimeout(respond, 50);
+      return;
+    }
+    if (req.method === "POST" && (url === "/v2/agent-instances/search" || /^\/v2\/agent-instances\/[^/]+\/history\/search$/.test(url))) {
+      res.end(EMPTY_PAGE_BODY);
       return;
     }
     if (req.method === "POST" && url.startsWith("/v2/jobs/")) {
@@ -298,6 +306,34 @@ test("default client, static token: the Falcon upgrade carries the bearer token"
     await engine.registerWorker("bearer-job", async () => ({}));
     await until(() => stub.upgrades.length >= 1, "the Falcon upgrade");
     assert.equal(stub.upgrades[0].authorization, "Bearer s3cr3t-token");
+  } finally {
+    await engine.close();
+    await stub.close();
+  }
+});
+
+test("default client: both paged agent-instance searches report transport bytes and the onHttpResponse hook (#749)", async () => {
+  const stub = await startStub();
+  const seen: HttpResponseMetrics[] = [];
+  const engine = await createOcaEngineClient({
+    restAddress: stub.base,
+    config: { CAMUNDA_SDK_LOG_LEVEL: "silent" },
+    onHttpResponse: (m) => seen.push(m),
+  });
+  try {
+    const bytes = Buffer.byteLength(EMPTY_PAGE_BODY);
+    const instances = await engine.searchAgentInstancesPage();
+    assert.equal(instances.responseBytes, bytes);
+    const history = await engine.searchAgentInstanceHistoryPage("42");
+    assert.equal(history.responseBytes, bytes);
+    const searches = seen.filter((m) => m.url.includes("/agent-instances"));
+    assert.deepEqual(
+      searches.map((m) => [m.method, new URL(m.url).pathname, m.status, m.bytes]),
+      [
+        ["POST", "/v2/agent-instances/search", 200, bytes],
+        ["POST", "/v2/agent-instances/42/history/search", 200, bytes],
+      ],
+    );
   } finally {
     await engine.close();
     await stub.close();

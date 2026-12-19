@@ -77,6 +77,8 @@ import { applyAmbientLineage } from "../core/lineage.ts";
 import { isNonRetryableError } from "../core/required-vars.ts";
 import { isRetryLaterError, planRetryLater, RETRY_LATER_UNTIL_VARIABLE, retryLaterHandlerVariables } from "../core/retry-later.ts";
 import type { RetryLaterLike } from "../core/retry-later.ts";
+import { measuringFetch, meterResponses } from "./transport-metrics.ts";
+import type { HttpResponseHook } from "./transport-metrics.ts";
 
 /** Coerce an engine response's process-instance key to a non-empty string, or
  * throw — a missing key means a malformed/partial response, not a real instance. */
@@ -1575,10 +1577,15 @@ export class SdkEngineClient implements EngineClient {
     // generic `normalizeSearchFilter` — no per-field mapping to drift behind the spec (#630).
     // Zero-wait consistency (an agent-instance search is eventually consistent); each row goes
     // through the single `mapAgentInstanceRow` gate, dropping malformed rows.
-    const body = await this.client.searchAgentInstances(agentInstanceSearchRequest(query), {
-      consistency: { waitUpToMs: 0 },
-    });
-    return mapAgentInstancePage(body, this.log);
+    // Metered: when the client was built over `measuringFetch`, the transport bytes of every HTTP
+    // response behind this page (SDK-internal retries included) surface as `responseBytes` (#749).
+    const { value: body, responseBytes } = await meterResponses(() =>
+      this.client.searchAgentInstances(agentInstanceSearchRequest(query), {
+        consistency: { waitUpToMs: 0 },
+      }),
+    );
+    const page = mapAgentInstancePage(body, this.log);
+    return responseBytes === undefined ? page : { ...page, responseBytes };
   }
 
   async searchAgentInstanceHistory(
@@ -1598,11 +1605,14 @@ export class SdkEngineClient implements EngineClient {
     // padded-but-valid key so `" 5 "` addresses the same instance, mirroring `getElementInstance`.
     const key = presentEngineKey(agentInstanceKey);
     if (key === undefined) return { items: [], page: emptySearchPageInfo() };
-    const body = await this.client.searchAgentInstanceHistory(
-      { agentInstanceKey: key, ...agentHistorySearchRequest(query) },
-      { consistency: { waitUpToMs: 0 } },
+    const { value: body, responseBytes } = await meterResponses(() =>
+      this.client.searchAgentInstanceHistory(
+        { agentInstanceKey: key, ...agentHistorySearchRequest(query) },
+        { consistency: { waitUpToMs: 0 } },
+      ),
     );
-    return mapAgentHistoryPage(body, this.log);
+    const page = mapAgentHistoryPage(body, this.log);
+    return responseBytes === undefined ? page : { ...page, responseBytes };
   }
 
   async getAgentInstance(agentInstanceKey: string): Promise<AgentInstanceSummary | null> {
@@ -2015,8 +2025,18 @@ export interface OcaEngineOptions {
   config?: Record<string, string | undefined>;
   /** Real-time bound on close()'s worker drain (see {@link SdkEngineClientOptions.settleTimeoutMs}). */
   settleTimeoutMs?: number;
-  /** Test seam: provide the SDK client factory instead of importing oca-js. */
-  createClient?: (opts: { restAddress: string; token?: string; transport?: string }) => OcaClient | EngineSdkClient;
+  /** Per-request transport metrics hook: called once per HTTP response of the client this function
+   *  builds (not of an injected `client`) with its method, URL, status and body size. The same
+   *  measurement also fills `SearchPage.responseBytes` on paged agent-instance searches (#749). */
+  onHttpResponse?: HttpResponseHook;
+  /** Test seam: provide the SDK client factory instead of importing oca-js. `fetch` is the measuring
+   *  fetch the built client should use for `SearchPage.responseBytes`/`onHttpResponse`. */
+  createClient?: (opts: {
+    restAddress: string;
+    token?: string;
+    transport?: string;
+    fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  }) => OcaClient | EngineSdkClient;
 }
 
 async function importOca(): Promise<
@@ -2071,11 +2091,15 @@ export async function createOcaEngineClient(
       restAddress: opts.restAddress,
       token: opts.token,
       transport: opts.transport,
+      fetch: measuringFetch((input, init) => fetch(input, init), opts.onHttpResponse),
     });
   } else {
     const config = ocaClientConfig(opts);
     const createCamundaClient = await importOca();
-    client = createCamundaClient({ config });
+    client = createCamundaClient({
+      config,
+      fetch: measuringFetch((input, init) => fetch(input, init), opts.onHttpResponse),
+    });
   }
   return new SdkEngineClient(client, log, {
     retryBackOff: opts.retryBackOff ?? normalizeTransport(opts.transport) === "rest",

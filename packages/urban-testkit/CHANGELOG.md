@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.12.3](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.2...@nanobpm/urban-testkit-1.12.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** lifecycle-lock app teardown so in-flight work never hits a closed data layer or freed engine ([#715](https://github.com/nanobpm/nano-ide/issues/715)) ([499b2ad](https://github.com/nanobpm/nano-ide/commit/499b2ad2ca7cbd0b52a974640e3d66b16a26bda5))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.1 to ^0.107.2
+
 ## [1.12.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.1...@nanobpm/urban-testkit-1.12.2) (2026-12-19)
 
 

@@ -64,6 +64,9 @@ function countingBody(
   const reader = body.getReader();
   let total = 0;
   let ended = false;
+  // The source read currently in flight (read + count), so a cancel that races it can wait for that
+  // chunk to be counted before reporting — the hook then never under-reports what the meter saw.
+  let inflight: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
   const end = (): void => {
     if (ended) return;
     ended = true;
@@ -73,8 +76,16 @@ function countingBody(
     {
       async pull(controller) {
         let chunk: ReadableStreamReadResult<Uint8Array>;
+        const read = reader.read().then((r) => {
+          if (!r.done) {
+            total += r.value.byteLength;
+            onChunk(r.value.byteLength);
+          }
+          return r;
+        });
+        inflight = read;
         try {
-          chunk = await reader.read();
+          chunk = await read;
         } catch (err) {
           end();
           controller.error(err);
@@ -85,13 +96,16 @@ function countingBody(
           controller.close();
           return;
         }
-        total += chunk.value.byteLength;
-        onChunk(chunk.value.byteLength);
         controller.enqueue(chunk.value);
       },
-      cancel(reason) {
-        end();
-        return reader.cancel(reason);
+      async cancel(reason) {
+        try {
+          await reader.cancel(reason);
+        } finally {
+          // Count a chunk whose read fulfilled concurrently with this cancel before reporting.
+          await inflight?.catch(() => undefined);
+          end();
+        }
       },
     },
     { highWaterMark: 0 },

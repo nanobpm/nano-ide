@@ -164,3 +164,24 @@ test("an awaited res.body.cancel() of an unread stalled chunked body settles (#7
   );
   assert.equal(out.value, "ok");
 });
+
+test("a cancel racing an in-flight source read reports that chunk to the hook, matching the meter (#749)", async () => {
+  let ctl: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const source = new ReadableStream<Uint8Array>({ start: (c) => { ctl = c; } });
+  const seen: number[] = [];
+  const f = measuringFetch(async () => new Response(source), (m) => seen.push(m.bytes));
+  const out = await withDeadline(
+    meterResponses(async () => {
+      const res = await f("http://x/r");
+      const reader = res.body?.getReader();
+      const pending = reader?.read();
+      await new Promise((r) => setTimeout(r, 5));
+      ctl?.enqueue(new Uint8Array(3));
+      await reader?.cancel();
+      await pending?.catch(() => undefined);
+      return "ok";
+    }),
+  );
+  assert.equal(out.responseBytes, 3);
+  assert.deepEqual(seen, [3]);
+});

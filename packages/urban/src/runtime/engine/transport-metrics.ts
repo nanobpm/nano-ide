@@ -52,14 +52,20 @@ function declaredLength(res: Response): number | undefined {
   return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 }
 
+/** Count the body's bytes. Resolves with the total read — also when the stream fails part-way, so
+ *  bytes already delivered before a disconnect are never discarded (they crossed the wire). */
 async function countBody(res: Response): Promise<number> {
   if (res.body === null) return 0;
-  const reader = res.body.getReader();
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return total;
-    total += value.byteLength;
+  try {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return total;
+      total += value.byteLength;
+    }
+  } catch {
+    return total;
   }
 }
 
@@ -102,7 +108,7 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
       return res;
     }
     // No Content-Length (chunked): count a tee of the body as the SDK consumes the original.
-    const counting = countBody(res.clone()).then(record, () => record(0));
+    const counting = countBody(res.clone()).then(record);
     meter?.pending.push(counting);
     return res;
   };

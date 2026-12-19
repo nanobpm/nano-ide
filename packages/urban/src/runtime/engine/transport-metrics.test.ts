@@ -103,8 +103,7 @@ test("meterResponses never waits on a stalled chunked body once the caller resol
       const reader = res.body?.getReader();
       await reader?.read();
       await new Promise((r) => setTimeout(r, 10));
-      // A tee branch's cancel() settles only once both branches are cancelled, so do not await it.
-      void reader?.cancel();
+      await reader?.cancel();
       ac.abort();
       return "done";
     }),
@@ -135,4 +134,33 @@ test("measuringFetch removes its abort listener once a chunked body is counted, 
     assert.equal(responseBytes, 3);
   }
   assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+});
+
+test("an awaited cancel of a stalled chunked body settles without an abort signal (no tee deadlock) (#749)", async () => {
+  const seen: HttpResponseMetrics[] = [];
+  const f = measuringFetch(stalledChunkedFetch(new Uint8Array(4)), (m) => seen.push(m));
+  const out = await withDeadline(
+    meterResponses(async () => {
+      const res = await f("http://x/s");
+      const reader = res.body?.getReader();
+      await reader?.read();
+      await reader?.cancel();
+      return "cancelled";
+    }),
+  );
+  assert.equal(out.value, "cancelled");
+  assert.equal(out.responseBytes, 4);
+  assert.equal(seen[0]?.bytes, 4);
+});
+
+test("an awaited res.body.cancel() of an unread stalled chunked body settles (#749)", async () => {
+  const f = measuringFetch(stalledChunkedFetch(new Uint8Array(2)));
+  const out = await withDeadline(
+    meterResponses(async () => {
+      const res = await f("http://x/s");
+      await res.body?.cancel();
+      return "ok";
+    }),
+  );
+  assert.equal(out.value, "ok");
 });

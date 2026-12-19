@@ -32,41 +32,17 @@ type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respons
 interface Meter {
   bytes: number;
   responses: number;
-  /** Cancels the body tees still being counted; called once the metered call settles. */
-  cancels: (() => void)[];
-  /** The body tee counts still in flight. */
-  pending: Promise<unknown>[];
 }
 
 const meterStore = new AsyncLocalStorage<Meter>();
 
 /** Run `fn`, attributing every response the measuring fetch observes inside it. `responseBytes` is
- *  `undefined` when no measured response was seen (e.g. an injected client without the wrapper). */
+ *  `undefined` when no measured response was seen (e.g. an injected client without the wrapper).
+ *  Never waits on a response body: chunked bytes are counted as the caller reads them. */
 export async function meterResponses<T>(fn: () => Promise<T>): Promise<{ value: T; responseBytes?: number }> {
-  const meter: Meter = { bytes: 0, responses: 0, cancels: [], pending: [] };
-  try {
-    const value = await meterStore.run(meter, fn);
-    await settleTees(meter);
-    return meter.responses > 0 ? { value, responseBytes: meter.bytes } : { value };
-  } finally {
-    // Never let a body tee outlive the call: a chunked stream the caller stopped reading (abort,
-    // timeout, cancelled body) may never close. Keep the bytes counted so far and cancel the tees.
-    for (const cancel of meter.cancels.splice(0)) cancel();
-  }
-}
-
-/** Let the tees drain what is already buffered, bounded to one macrotask turn — never unboundedly.
- *  A body the caller read to the end has every chunk (and the close) already queued on its tee,
- *  and draining a queue takes only microtasks, so its count is complete; a stalled stream is not
- *  waited on. */
-async function settleTees(meter: Meter): Promise<void> {
-  if (meter.pending.length === 0) return;
-  let timer: NodeJS.Immediate | undefined;
-  const turn = new Promise<void>((resolve) => {
-    timer = setImmediate(resolve);
-  });
-  await Promise.race([Promise.all(meter.pending), turn]);
-  clearImmediate(timer);
+  const meter: Meter = { bytes: 0, responses: 0 };
+  const value = await meterStore.run(meter, fn);
+  return meter.responses > 0 ? { value, responseBytes: meter.bytes } : { value };
 }
 
 function declaredLength(res: Response): number | undefined {
@@ -76,30 +52,50 @@ function declaredLength(res: Response): number | undefined {
   return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 }
 
-/** Count the body's bytes, reporting each chunk to `onChunk` as it arrives. Resolves with the total
- *  read — also when the stream fails part-way or is cancelled via `register`'s canceller, so bytes
- *  already delivered are never discarded (they crossed the wire). */
-async function countBody(
-  res: Response,
+/** Wrap `body` in a pass-through stream that counts each chunk as the caller reads it. There is no
+ *  second (tee) branch: the caller's cancel goes straight to the source and settles as the source's
+ *  does, and no counting reader outlives the caller. `onEnd` fires once with the bytes read, on
+ *  close, error or cancel — bytes already delivered are never discarded (they crossed the wire). */
+function countingBody(
+  body: ReadableStream<Uint8Array>,
   onChunk: (n: number) => void,
-  register: (cancel: () => void) => void,
-): Promise<number> {
-  if (res.body === null) return 0;
+  onEnd: (total: number) => void,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
   let total = 0;
-  try {
-    const reader = res.body.getReader();
-    register(() => {
-      reader.cancel().then(undefined, () => {});
-    });
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return total;
-      total += value.byteLength;
-      onChunk(value.byteLength);
-    }
-  } catch {
-    return total;
-  }
+  let ended = false;
+  const end = (): void => {
+    if (ended) return;
+    ended = true;
+    onEnd(total);
+  };
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        let chunk: ReadableStreamReadResult<Uint8Array>;
+        try {
+          chunk = await reader.read();
+        } catch (err) {
+          end();
+          controller.error(err);
+          return;
+        }
+        if (chunk.done) {
+          end();
+          controller.close();
+          return;
+        }
+        total += chunk.value.byteLength;
+        onChunk(chunk.value.byteLength);
+        controller.enqueue(chunk.value);
+      },
+      cancel(reason) {
+        end();
+        return reader.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
 }
 
 function isThenable(v: unknown): v is PromiseLike<unknown> {
@@ -118,7 +114,8 @@ function urlOf(input: RequestInfo | URL): string {
 }
 
 /** Wrap `base` so every response is measured: reported to `onResponse` (when given) and added to the
- *  ambient {@link meterResponses} meter (when one is open). The response handed back is untouched. */
+ *  ambient {@link meterResponses} meter (when one is open). A chunked response is handed back with a
+ *  counting pass-through body; otherwise the response is untouched. */
 export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): FetchFn {
   return async (input, init) => {
     const res = await base(input, init);
@@ -146,34 +143,27 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
       report(declared);
       return res;
     }
-    // No Content-Length (chunked): count a tee of the body as the SDK consumes the original. Bytes
-    // land in the meter as they arrive; the tee is cancelled when the metered call settles or the
-    // request aborts, so it never outlives (or blocks) the caller.
+    // No Content-Length (chunked): hand back a counting pass-through of the body. Bytes land in the
+    // meter as the SDK reads them; cancellation and aborts propagate straight to the source.
     if (meter !== undefined) meter.responses += 1;
-    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    let onAbort: (() => void) | undefined;
-    const counting = countBody(
-      res.clone(),
+    if (res.body === null) {
+      report(0);
+      return res;
+    }
+    const counted = countingBody(
+      res.body,
       (n) => {
         if (meter !== undefined) meter.bytes += n;
       },
-      (cancel) => {
-        meter?.cancels.push(cancel);
-        if (signal) {
-          if (signal.aborted) cancel();
-          else {
-            onAbort = cancel;
-            signal.addEventListener("abort", cancel, { once: true });
-          }
-        }
-      },
-    ).then((bytes) => {
-      // A long-lived signal shared across requests must not accumulate one listener (and a
-      // retained reader) per completed response.
-      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-      report(bytes);
+      report,
+    );
+    const wrapped = new Response(counted, { status: res.status, statusText: res.statusText, headers: res.headers });
+    // `url`/`redirected`/`type` are not constructor options; mirror them so the response is otherwise untouched.
+    Object.defineProperties(wrapped, {
+      url: { value: res.url },
+      redirected: { value: res.redirected },
+      type: { value: res.type },
     });
-    meter?.pending.push(counting);
-    return res;
+    return wrapped;
   };
 }

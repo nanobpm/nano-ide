@@ -185,3 +185,21 @@ test("a cancel racing an in-flight source read reports that chunk to the hook, m
   assert.equal(out.responseBytes, 3);
   assert.deepEqual(seen, [3]);
 });
+
+test("measuringFetch reports 0 bytes for bodyless HEAD/204/304 responses despite a Content-Length (#749)", async () => {
+  const cases: Array<{ method: string; status: number }> = [
+    { method: "HEAD", status: 200 },
+    { method: "GET", status: 304 },
+    { method: "GET", status: 204 },
+  ];
+  for (const c of cases) {
+    const seen: HttpResponseMetrics[] = [];
+    const f = measuringFetch(
+      async () => new Response(null, { status: c.status, headers: { "content-length": "1234" } }),
+      (m) => seen.push(m),
+    );
+    const { responseBytes } = await meterResponses(async () => (await f("http://x/h", { method: c.method })).status);
+    assert.equal(responseBytes, 0, `${c.method} ${c.status}`);
+    assert.equal(seen[0]?.bytes, 0, `${c.method} ${c.status}`);
+  }
+});

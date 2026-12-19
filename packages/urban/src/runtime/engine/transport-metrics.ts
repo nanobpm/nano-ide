@@ -45,6 +45,9 @@ export async function meterResponses<T>(fn: () => Promise<T>): Promise<{ value: 
   return meter.responses > 0 ? { value, responseBytes: meter.bytes } : { value };
 }
 
+/** Statuses that never carry a response body (RFC 9110 §6.4.1). */
+const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([101, 103, 204, 205, 304]);
+
 function declaredLength(res: Response): number | undefined {
   const raw = res.headers.get("content-length");
   if (raw === null || raw.trim() === "") return undefined;
@@ -148,6 +151,13 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
         }
       }
     };
+    // A bodyless response (HEAD, 204/205/304) transfers nothing, even when its Content-Length
+    // describes the representation that would have been sent — check it before the header.
+    if (res.body === null || method === "HEAD" || NULL_BODY_STATUSES.has(res.status)) {
+      if (meter !== undefined) meter.responses += 1;
+      report(0);
+      return res;
+    }
     const declared = declaredLength(res);
     if (declared !== undefined) {
       if (meter !== undefined) {
@@ -160,10 +170,6 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
     // No Content-Length (chunked): hand back a counting pass-through of the body. Bytes land in the
     // meter as the SDK reads them; cancellation and aborts propagate straight to the source.
     if (meter !== undefined) meter.responses += 1;
-    if (res.body === null) {
-      report(0);
-      return res;
-    }
     const counted = countingBody(
       res.body,
       (n) => {

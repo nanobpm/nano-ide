@@ -23,7 +23,7 @@ import { constants as fsConstants, rmSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { applyMigrations, resolveAppPath, resolveSqlitePath } from "@nanobpm/urban/runtime";
+import { applyMigrations, openSqliteSource, resolveAppPath, resolveSqlitePath } from "@nanobpm/urban/runtime";
 import type { AppManifest, HostContext } from "@nanobpm/urban/runtime";
 import { createManualScheduler, type ManualScheduler } from "./manual-scheduler.ts";
 import {
@@ -224,7 +224,8 @@ async function buildMigrationTemplate(host: HostContext, migrationsDir: string):
   const dir = await mkdtemp(join(tmpdir(), "urban-testkit-migrated-"));
   const path = join(dir, "template.db");
   try {
-    const db = host.openSqlite(path);
+    // Open exactly as runtime provisioning does (WAL journalling) so migrations behave identically.
+    const db = await openSqliteSource(host, dir, "template.db");
     try {
       // `migrationsDir` is already resolved against the host's cwd (the app root).
       await applyMigrations(host, db, ".", migrationsDir);

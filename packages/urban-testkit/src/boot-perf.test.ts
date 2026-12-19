@@ -284,6 +284,24 @@ test("migrationTemplate seeds the database from a migrated template instead of r
   }
 });
 
+test("migrationTemplate opens the template like runtime provisioning: WAL migrations work (#720)", async () => {
+  for (const migrationTemplate of [false, true]) {
+    const dir = await makeFixture();
+    try {
+      await writeFile(join(dir, "db", "migrations", "000_wal.sql"), "PRAGMA journal_mode=WAL;");
+      const app = await bootTestApp(dir, { migrationTemplate });
+      try {
+        const mode = app.db.source().db.all<{ journal_mode: string }>("PRAGMA journal_mode");
+        assert.equal(mode[0]?.journal_mode, "wal", `seeded DB is WAL (migrationTemplate=${migrationTemplate})`);
+      } finally {
+        await app.stop();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 /** A one-service-task process (with DI) whose task has job type `type`. */
 function oneTaskProcess(type: string): { name: string; content: string; contentType: string } {
   return {

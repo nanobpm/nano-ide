@@ -103,8 +103,8 @@ export function normalizeProcessInstanceState(
  *  {@link ElementInstanceState} union, or `undefined` for an unrecognized value (which the
  *  caller skips rather than surfacing a malformed row). Case-insensitive so a future casing
  *  tweak on the engine side doesn't silently drop element instances. Kept separate from
- *  {@link normalizeProcessInstanceState} — the two model distinct engine enums that only
- *  coincide today — so element and process state can diverge without a hidden coupling. */
+ *  {@link normalizeProcessInstanceState} — the two model distinct engine enums (process state
+ *  adds the process-only `SUSPENDED`), so element and process state evolve without a hidden coupling. */
 export function normalizeElementInstanceState(
   raw: unknown,
 ): ElementInstanceState | undefined {

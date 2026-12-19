@@ -275,8 +275,8 @@ export interface RegisterWorkerOptions {
  * `ACTIVE` (still running), `COMPLETED` (ended normally at an end event), `TERMINATED`
  * (cancelled/terminated — via a row-cancel, an operator, or a crash), or `SUSPENDED` (paused by
  * the engine; non-terminal, so the instance-tracking reconciler — which acts only on
- * `TERMINATED` — leaves it alone). Not the richer element-instance state set (which adds
- * SKIPPED/CANCELED/FAILED for tokens).
+ * `TERMINATED` — leaves it alone). `SUSPENDED` is process-only: it is not an element-instance
+ * state — see {@link ElementInstanceState} for the (distinct) state set Urban surfaces for tokens.
  */
 // Frozen: the runtime guard and the row normalizer read this exported array, so a consumer must not be
 // able to mutate it (e.g. drop SUSPENDED) and silently change validation.
@@ -450,9 +450,9 @@ export type ProcessInstanceSearchQuery = Omit<EngineSearch.ProcessInstanceSearch
  * An element instance's lifecycle state, as the engine reports it on a
  * `/v2/element-instances/search` result. Mirrors the engine's `ElementInstanceStateEnum`:
  * `ACTIVE` (a token is currently *at* this element), `COMPLETED` (the token has left it), or
- * `TERMINATED` (the element was interrupted). Structurally the same state set as
- * {@link ProcessInstanceState} (one active state plus the `COMPLETED`/`TERMINATED` terminals),
- * but a distinct concept — element instances are the tokens *within* a process instance — so it
+ * `TERMINATED` (the element was interrupted). Not the same state set as
+ * {@link ProcessInstanceState}: process instances can additionally be `SUSPENDED` (process-only),
+ * and element instances are a distinct concept — the tokens *within* a process instance — so it
  * is kept as its own type rather than aliased.
  */
 export type ElementInstanceState = "ACTIVE" | "COMPLETED" | "TERMINATED";

@@ -6,8 +6,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { bootTestApp, operationsForSpec } from "./boot-app.ts";
+import { dirname, join } from "node:path";
+import { bootTestApp, buildMigrationTemplate, hasConnectionLocalEffect, operationsForSpec } from "./boot-app.ts";
+import { createTestHost } from "./test-host.ts";
+import { openSqliteSource } from "@nanobpm/urban/runtime";
 import { createWasmEngineClient } from "./wasm-engine.ts";
 
 const WORKERS = 12;
@@ -466,6 +468,66 @@ test("migrationTemplate opens the template like runtime provisioning: WAL migrat
       try {
         const mode = app.db.source().db.all<{ journal_mode: string }>("PRAGMA journal_mode");
         assert.equal(mode[0]?.journal_mode, "wal", `seeded DB is WAL (migrationTemplate=${migrationTemplate})`);
+      } finally {
+        await app.stop();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("buildMigrationTemplate builds from the hashed snapshot, never re-reading the app's files (#720)", async () => {
+  const dir = await makeFixture();
+  try {
+    // The app's migration file on disk now differs from the snapshot (an edit landing mid-build).
+    await writeFile(join(dir, "db", "migrations", "001_snap.sql"), "CREATE TABLE on_disk (id INTEGER);");
+    const host = createTestHost({ cwd: dir, now: () => 0 }).host;
+    const template = await buildMigrationTemplate(host, [
+      { name: "001_snap.sql", sql: "CREATE TABLE from_snapshot (id INTEGER);" },
+    ]);
+    const db = await openSqliteSource(host, dirname(template), "template.db");
+    try {
+      const tables = db
+        .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .map((r) => r.name);
+      assert.ok(tables.includes("from_snapshot"), "the template holds the snapshotted schema");
+      assert.ok(!tables.includes("on_disk"), "the template never re-read the edited file");
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("hasConnectionLocalEffect flags every connection-scoped statement class (#720)", () => {
+  for (const sql of [
+    "PRAGMA foreign_keys=ON;",
+    "pragma main.cache_size = 10;",
+    "CREATE TEMP TABLE t (x);",
+    "CREATE TEMPORARY VIEW v AS SELECT 1;",
+    "ATTACH DATABASE 'x.db' AS x;",
+    "DETACH x;",
+  ]) {
+    assert.equal(hasConnectionLocalEffect(sql), true, sql);
+  }
+  for (const sql of ["PRAGMA journal_mode=WAL;", "CREATE TABLE t (x);"]) {
+    assert.equal(hasConnectionLocalEffect(sql), false, sql);
+  }
+});
+
+test("migrationTemplate keeps connection-local migration effects identical to replay (#720)", async () => {
+  for (const migrationTemplate of [false, true]) {
+    const dir = await makeFixture();
+    try {
+      await writeFile(join(dir, "db", "migrations", "003_temp.sql"), "CREATE TEMP TABLE scratch (x INTEGER);");
+      const app = await bootTestApp(dir, { migrationTemplate });
+      try {
+        const temp = app.db
+          .source()
+          .db.all<{ name: string }>("SELECT name FROM sqlite_temp_master WHERE type='table'");
+        assert.deepEqual(temp.map((r) => r.name), ["scratch"], `TEMP table present (migrationTemplate=${migrationTemplate})`);
       } finally {
         await app.stop();
       }

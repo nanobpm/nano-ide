@@ -20,7 +20,7 @@ import { createUrbanApp, type UrbanApp } from "@nanobpm/urban/runtime";
 import type { DataLayer, HttpResponse } from "@nanobpm/urban/runtime";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, rmSync } from "node:fs";
-import { copyFile, link, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { applyMigrations, openSqliteSource, resolveAppPath, resolveSqlitePath } from "@nanobpm/urban/runtime";
@@ -88,6 +88,13 @@ export interface BootTestAppOptions {
    * scratch database, then copied to the source's file before the app starts. The runtime's
    * migration pass then finds every migration already recorded and applies nothing. A source whose
    * database file already exists is left untouched. Off by default.
+   *
+   * The key and the template are derived from ONE snapshot of the migration files (read once), so
+   * a file edited mid-build can never leave a template that disagrees with its key. A template
+   * carries only what is persisted in the database file, so a migration set containing a
+   * connection-local statement (any `PRAGMA` other than `journal_mode`, `CREATE TEMP`/`TEMPORARY`,
+   * or `ATTACH`/`DETACH`) is never templated: that source falls back to the runtime's normal replay
+   * so the effect lands on the app's own connection.
    */
   migrationTemplate?: boolean;
 }
@@ -194,15 +201,15 @@ async function seedFromMigrationTemplates(root: string, manifest: AppManifest, h
     if (await host.exists(target)) continue;
     const dir = resolveAppPath(".", src.migrations);
     if (!(await host.exists(dir))) continue;
-    const files = (await host.listDir(dir)).filter((f) => f.endsWith(".sql")).sort();
+    const snapshot = await snapshotMigrations(host, dir);
+    // A template cannot carry connection-local effects: let the runtime replay this source.
+    if (snapshot.some((m) => hasConnectionLocalEffect(m.sql))) continue;
     const hash = createHash("sha256");
-    for (const file of files) {
-      hash.update(`${file}\0${await host.readTextFile(resolveAppPath(dir, file))}\0`);
-    }
+    for (const m of snapshot) hash.update(`${m.name}\0${m.sql}\0`);
     const key = hash.digest("hex");
     let template = migrationTemplates.get(key);
     if (template === undefined) {
-      template = buildMigrationTemplate(host, dir);
+      template = buildMigrationTemplate(host, snapshot);
       migrationTemplates.set(key, template);
       // A failed build must not poison later boots: forget it so the next boot retries (and
       // surfaces the migration error itself).
@@ -229,16 +236,47 @@ export async function publishCopyExclusive(src: string, dest: string): Promise<v
   }
 }
 
-/** Apply every migration in `migrationsDir` to a scratch database with the runtime's own
- *  `applyMigrations` (one source of truth for migration semantics) and return its path. */
-async function buildMigrationTemplate(host: HostContext, migrationsDir: string): Promise<string> {
+/** One migration file captured by {@link snapshotMigrations}. */
+export interface MigrationFile {
+  readonly name: string;
+  readonly sql: string;
+}
+
+/** Read every `.sql` migration in `dir` once, in apply order. Both the template key and the
+ *  template itself are derived from this single read, so they cannot disagree. */
+async function snapshotMigrations(host: HostContext, dir: string): Promise<MigrationFile[]> {
+  const names = (await host.listDir(dir)).filter((f) => f.endsWith(".sql")).sort();
+  const out: MigrationFile[] = [];
+  for (const name of names) out.push({ name, sql: await host.readTextFile(resolveAppPath(dir, name)) });
+  return out;
+}
+
+/** True when `sql` has an effect scoped to the connection that runs it rather than persisted in
+ *  the database file (so a copied template would silently drop it). Errs on the side of `true`:
+ *  a false positive only costs the replay the template would have saved. Exported for tests. */
+export function hasConnectionLocalEffect(sql: string): boolean {
+  return (
+    /\bPRAGMA\s+(?!journal_mode\b)/i.test(sql) ||
+    /\bCREATE\s+(?:TEMP|TEMPORARY)\b/i.test(sql) ||
+    /\b(?:ATTACH|DETACH)\b/i.test(sql)
+  );
+}
+
+/** Apply the snapshotted `migrations` to a scratch database with the runtime's own
+ *  `applyMigrations` (one source of truth for migration semantics) and return its path. The
+ *  snapshot is written to a private migrations directory first, so the build never re-reads the
+ *  app's files. Exported for tests. */
+export async function buildMigrationTemplate(host: HostContext, migrations: readonly MigrationFile[]): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "urban-testkit-migrated-"));
   const path = join(dir, "template.db");
+  const migrationsDir = join(dir, "migrations");
   try {
     // Open exactly as runtime provisioning does (WAL journalling) so migrations behave identically.
+    await mkdir(migrationsDir);
+    for (const m of migrations) await writeFile(join(migrationsDir, m.name), m.sql);
     const db = await openSqliteSource(host, dir, "template.db");
     try {
-      // `migrationsDir` is already resolved against the host's cwd (the app root).
+      // `migrationsDir` is absolute, so the root argument is unused.
       await applyMigrations(host, db, ".", migrationsDir);
     } finally {
       db.close();

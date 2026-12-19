@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.107.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.1...@nanobpm/urban-0.107.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** lifecycle-lock app teardown so in-flight work never hits a closed data layer or freed engine ([#715](https://github.com/nanobpm/nano-ide/issues/715)) ([499b2ad](https://github.com/nanobpm/nano-ide/commit/499b2ad2ca7cbd0b52a974640e3d66b16a26bda5))
+
 ## [0.107.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.0...@nanobpm/urban-0.107.1) (2026-12-19)
 
 

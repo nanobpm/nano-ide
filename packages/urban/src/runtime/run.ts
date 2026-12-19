@@ -40,17 +40,18 @@ export async function runFromEnv(opts: RunOptions = {}): Promise<UrbanApp> {
       log: host.log,
     }));
 
+  // Forward every CreateUrbanAppOptions field verbatim (workerSettleTimeoutMs, scheduler,
+  // extensions, …): strip only the run-only keys, so a newly added app option can never be
+  // silently dropped by a hand-maintained allow-list.
+  const { root: _root, restAddress: _rest, transport: _transport, handleSignals: _signals, ...appOpts } = opts;
   const app = await createUrbanApp({
+    ...appOpts,
     host,
     engine,
     // The host is anchored at opts.root (cwd), so its APIs are already
     // root-relative; passing opts.root here as well would double-prefix every
     // path (e.g. "<root>/<root>/nano.app.json"). Keep root "." for the app.
     root: ".",
-    manifest: opts.manifest,
-    manifestPath: opts.manifestPath,
-    port: opts.port,
-    mount: opts.mount,
   });
   await app.start();
 

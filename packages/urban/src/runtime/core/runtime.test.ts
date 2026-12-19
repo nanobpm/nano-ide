@@ -548,6 +548,41 @@ test("runFromEnv anchors the host at a non-'.' root without double-prefixing pat
   }
 });
 
+test("runFromEnv forwards workerSettleTimeoutMs to createUrbanApp instead of silently using the default (issue #449)", async () => {
+  const dir = await makeFixture();
+  await writeFile(
+    join(dir, "workers", "handlers.ts"),
+    `export const handlers = {
+      "wf.claim": async () => {
+        await globalThis.__issue449RunStall;
+        return { claimed: true };
+      },
+    };`,
+  );
+  let release!: () => void;
+  Reflect.set(
+    globalThis,
+    "__issue449RunStall",
+    new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+  );
+  const engine = new FakeEngine();
+  const app = await runFromEnv({ root: dir, engine, port: 0, handleSignals: false, workerSettleTimeoutMs: 20 });
+  try {
+    const job = engine.deliver("wf.claim", { jobKey: "j1", jobType: "wf.claim", variables: {} });
+    const started = Date.now();
+    await assert.rejects(app.stop(), WorkerSettlementError);
+    assert.ok(Date.now() - started < 5_000, "stop() must honour the forwarded 20ms bound, not the 30s default");
+    release();
+    await job;
+    await app.stop();
+  } finally {
+    Reflect.deleteProperty(globalThis, "__issue449RunStall");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // Captures console.log for the duration of `fn`, restoring it after.
 async function captureStdout(fn: () => Promise<void>): Promise<string[]> {
   const lines: string[] = [];

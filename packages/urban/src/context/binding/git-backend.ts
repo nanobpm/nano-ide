@@ -58,6 +58,24 @@ export const hardenedGitArgs = (args: readonly string[]): string[] => [
   ...args,
 ];
 
+/**
+ * Build a `git checkout` argv that names `ref` safely on EVERY supported git.
+ *
+ * `git checkout … --end-of-options <ref>` is rejected by git < 2.44 (e.g. the
+ * 2.43 shipped by Ubuntu 24.04 LTS) with "Cannot update paths and switch to
+ * branch at the same time": checkout did not learn `--end-of-options` until
+ * 2.44, so it treats the marker as a pathspec separator. The portable form puts
+ * `ref` before a trailing `--` (so it is never read as a path) and refuses a ref
+ * that starts with `-` (so it is never read as a flag). Single source of truth
+ * for every checkout that names a caller/manifest-controlled ref.
+ */
+export const checkoutArgs = (options: readonly string[], ref: string): string[] => {
+  if (ref.startsWith("-")) {
+    throw new Error(`refusing to check out an option-like ref: ${JSON.stringify(ref)}`);
+  }
+  return ["checkout", ...options, ref, "--"];
+};
+
 const defaultGitRunner: GitRunner = async (args, cwd) => {
   const hardened = hardenedGitArgs(args);
   try {
@@ -345,9 +363,9 @@ export class GitSubstrateBackend implements SubstrateBackend {
       await this.#git(["checkout", "--force", "-B", ref, `origin/${ref}`], cwd);
     } else {
       // `--detach` pins to the exact commit rather than attaching to any local
-      // branch that happens to share `ref`'s name; `--end-of-options` stops an
-      // option-style `ref` from being parsed as a git flag.
-      await this.#git(["checkout", "--force", "--detach", "--end-of-options", ref], cwd);
+      // branch that happens to share `ref`'s name; {@link checkoutArgs} refuses an
+      // option-style `ref` so it can never be parsed as a git flag.
+      await this.#git(checkoutArgs(["--force", "--detach"], ref), cwd);
     }
   }
 

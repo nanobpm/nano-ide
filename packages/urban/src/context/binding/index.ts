@@ -30,6 +30,7 @@ export {
 } from "./backend.ts";
 
 export {
+  checkoutArgs,
   GitSubstrateBackend,
   type GitRunner,
   GIT_SAFETY_CONFIG,

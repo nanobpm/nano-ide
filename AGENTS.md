@@ -92,8 +92,9 @@ packages use — copy it rather than inventing a variant:
   the `build` script (`tsc -p tsconfig.build.json`).
 - **Import siblings with the explicit `.ts` extension** (NodeNext +
   `rewriteRelativeImportExtensions` rewrites them to `.js` on build).
-- **Tests are `src/**/*.test.ts`**, run with
-  `node --test --experimental-strip-types "src/**/*.test.ts"`. Build a
+- **Tests are `src/**/*.test.ts`**, run through the shared runner:
+  `"test": "node ../../scripts/run-tests.mjs \"src/**/*.test.ts\""` (see
+  [Running Tests](#running-tests); CI guards that every workspace uses it). Build a
   runtime-invalid fixture via `JSON.parse(...)` (returns `any`), never an
   `as`-cast — the `as T` ban (see above) applies in tests too.
 - **Register the workspace** by committing the `package-lock.json` delta that
@@ -107,6 +108,38 @@ packages use — copy it rather than inventing a variant:
   workspace (e.g. `packages/urban` → `@nanobpm/workflow`) fails `npm run typecheck`
   with `Cannot find module @nanobpm/workflow` until root `npm run build` has emitted
   the dependency's `dist/`. Working order: **build → typecheck → test → lint**.
+
+## Running Tests
+
+Every workspace's `test` script goes through **one** runner,
+`scripts/run-tests.mjs` (core in `scripts/lib/test-runner.mjs`). Do not add a
+bare `node --test …` `test` script — a guard test fails on it.
+
+- **Iterate on what you changed, not the whole repo.** Run one workspace with
+  `npm test -w packages/<x>`, or one file with
+  `node --test --experimental-strip-types path/to/x.test.ts` (from that
+  package's directory). Run the full root `npm test` **once**, before opening
+  the PR — not after every edit.
+- **Concurrency is capped.** The runner runs at most `TEST_CONCURRENCY` test
+  files at once (default: half the cores, at least 1). On a shared host, lower
+  it: `TEST_CONCURRENCY=2 npm test`. (Node rejects `--test-concurrency` in
+  `NODE_OPTIONS`, which is why the cap lives in the runner.)
+- **Hung files are killed and named** after `TEST_FILE_TIMEOUT_MS` (default
+  300000); the per-test timeout is `TEST_TIMEOUT_MS` (default 60000).
+  `--test-force-exit` is kept; there are no retries. The slowest files are
+  printed at the end.
+- **Builds are handled for you.** Before running, the runner builds (in
+  dependency order) every intra-repo dependency whose `dist/` is missing or
+  older than its sources — plus the workspace itself when its tests import its
+  own `dist/` (e.g. `packages/workflow`). So `npm ci && npm test` works on a
+  clean checkout, and an up-to-date build is reused, not repeated. Set
+  `TEST_BUILD=0` to fail fast with "run `npm run build` first" instead. A
+  single-file `node --test` run does **not** build: if it fails with
+  `Cannot find module …/dist/…`, run `npm run build` (or the workspace's
+  `npm test` once) first.
+- **Keep fixtures cheap.** Build expensive fixtures (e.g. a seeded git repo)
+  once per file at module load and give each test a private copy, rather than
+  rebuilding per test.
 
 ## Database Migrations
 

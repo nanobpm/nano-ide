@@ -48,7 +48,10 @@ jobs:
       - run: npm run validate
       - run: npm run build
       - run: npm run typecheck
-      - run: npm test --if-present
+      # A GitHub-hosted runner is a dedicated VM, not a shared agent host, so use
+      # every core rather than the runner's shared-host default of half of them
+      # (scripts/run-tests.mjs; nano-ide#730).
+      - run: TEST_CONCURRENCY=$(nproc) npm test --if-present
 
       # The served browser page runtime lives as real, type-checked/linted source
       # (packages/urban/src/runtime/browser/runtime.browser.js) and is emitted into

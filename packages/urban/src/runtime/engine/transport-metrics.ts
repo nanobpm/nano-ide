@@ -32,7 +32,10 @@ type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respons
 interface Meter {
   bytes: number;
   responses: number;
-  pending: Promise<void>[];
+  /** Cancels the body tees still being counted; called once the metered call settles. */
+  cancels: (() => void)[];
+  /** The body tee counts still in flight. */
+  pending: Promise<unknown>[];
 }
 
 const meterStore = new AsyncLocalStorage<Meter>();
@@ -40,10 +43,30 @@ const meterStore = new AsyncLocalStorage<Meter>();
 /** Run `fn`, attributing every response the measuring fetch observes inside it. `responseBytes` is
  *  `undefined` when no measured response was seen (e.g. an injected client without the wrapper). */
 export async function meterResponses<T>(fn: () => Promise<T>): Promise<{ value: T; responseBytes?: number }> {
-  const meter: Meter = { bytes: 0, responses: 0, pending: [] };
-  const value = await meterStore.run(meter, fn);
-  await Promise.all(meter.pending);
-  return meter.responses > 0 ? { value, responseBytes: meter.bytes } : { value };
+  const meter: Meter = { bytes: 0, responses: 0, cancels: [], pending: [] };
+  try {
+    const value = await meterStore.run(meter, fn);
+    await settleTees(meter);
+    return meter.responses > 0 ? { value, responseBytes: meter.bytes } : { value };
+  } finally {
+    // Never let a body tee outlive the call: a chunked stream the caller stopped reading (abort,
+    // timeout, cancelled body) may never close. Keep the bytes counted so far and cancel the tees.
+    for (const cancel of meter.cancels.splice(0)) cancel();
+  }
+}
+
+/** Let the tees drain what is already buffered, bounded to one macrotask turn — never unboundedly.
+ *  A body the caller read to the end has every chunk (and the close) already queued on its tee,
+ *  and draining a queue takes only microtasks, so its count is complete; a stalled stream is not
+ *  waited on. */
+async function settleTees(meter: Meter): Promise<void> {
+  if (meter.pending.length === 0) return;
+  let timer: NodeJS.Immediate | undefined;
+  const turn = new Promise<void>((resolve) => {
+    timer = setImmediate(resolve);
+  });
+  await Promise.race([Promise.all(meter.pending), turn]);
+  clearImmediate(timer);
 }
 
 function declaredLength(res: Response): number | undefined {
@@ -53,17 +76,26 @@ function declaredLength(res: Response): number | undefined {
   return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 }
 
-/** Count the body's bytes. Resolves with the total read — also when the stream fails part-way, so
- *  bytes already delivered before a disconnect are never discarded (they crossed the wire). */
-async function countBody(res: Response): Promise<number> {
+/** Count the body's bytes, reporting each chunk to `onChunk` as it arrives. Resolves with the total
+ *  read — also when the stream fails part-way or is cancelled via `register`'s canceller, so bytes
+ *  already delivered are never discarded (they crossed the wire). */
+async function countBody(
+  res: Response,
+  onChunk: (n: number) => void,
+  register: (cancel: () => void) => void,
+): Promise<number> {
   if (res.body === null) return 0;
   let total = 0;
   try {
     const reader = res.body.getReader();
+    register(() => {
+      reader.cancel().then(undefined, () => {});
+    });
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return total;
       total += value.byteLength;
+      onChunk(value.byteLength);
     }
   } catch {
     return total;
@@ -94,11 +126,7 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
     if (meter === undefined && onResponse === undefined) return res;
     const method = methodOf(input, init);
     const url = urlOf(input);
-    const record = (bytes: number): void => {
-      if (meter !== undefined) {
-        meter.bytes += bytes;
-        meter.responses += 1;
-      }
+    const report = (bytes: number): void => {
       if (onResponse !== undefined) {
         try {
           const out: unknown = onResponse({ method, url, status: res.status, bytes });
@@ -111,11 +139,31 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
     };
     const declared = declaredLength(res);
     if (declared !== undefined) {
-      record(declared);
+      if (meter !== undefined) {
+        meter.bytes += declared;
+        meter.responses += 1;
+      }
+      report(declared);
       return res;
     }
-    // No Content-Length (chunked): count a tee of the body as the SDK consumes the original.
-    const counting = countBody(res.clone()).then(record);
+    // No Content-Length (chunked): count a tee of the body as the SDK consumes the original. Bytes
+    // land in the meter as they arrive; the tee is cancelled when the metered call settles or the
+    // request aborts, so it never outlives (or blocks) the caller.
+    if (meter !== undefined) meter.responses += 1;
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const counting = countBody(
+      res.clone(),
+      (n) => {
+        if (meter !== undefined) meter.bytes += n;
+      },
+      (cancel) => {
+        meter?.cancels.push(cancel);
+        if (signal) {
+          if (signal.aborted) cancel();
+          else signal.addEventListener("abort", cancel, { once: true });
+        }
+      },
+    ).then(report);
     meter?.pending.push(counting);
     return res;
   };

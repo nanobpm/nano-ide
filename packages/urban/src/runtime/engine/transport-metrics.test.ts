@@ -72,3 +72,56 @@ test("measuringFetch swallows an async hook's rejection on both the declared and
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+function stalledChunkedFetch(chunk: Uint8Array): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> {
+  // A chunked body that delivers one chunk and then never closes.
+  return async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(chunk);
+        },
+      }),
+    );
+}
+
+function withDeadline<T>(p: Promise<T>, ms = 2000): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("meterResponses hung on a stalled chunked body")), ms);
+  });
+  return Promise.race([p, deadline]).finally(() => clearTimeout(timer));
+}
+
+test("meterResponses never waits on a stalled chunked body once the caller resolves (#749)", async () => {
+  const f = measuringFetch(stalledChunkedFetch(new Uint8Array(5)));
+  const ac = new AbortController();
+  const out = await withDeadline(
+    meterResponses(async () => {
+      const res = await f("http://x/s", { signal: ac.signal });
+      const reader = res.body?.getReader();
+      await reader?.read();
+      await new Promise((r) => setTimeout(r, 10));
+      // A tee branch's cancel() settles only once both branches are cancelled, so do not await it.
+      void reader?.cancel();
+      ac.abort();
+      return "done";
+    }),
+  );
+  assert.equal(out.value, "done");
+  assert.equal(out.responseBytes, 5);
+});
+
+test("meterResponses propagates the caller's rejection promptly on a stalled chunked body (#749)", async () => {
+  const f = measuringFetch(stalledChunkedFetch(new Uint8Array(3)));
+  await assert.rejects(
+    withDeadline(
+      meterResponses(async () => {
+        await f("http://x/s");
+        await new Promise((r) => setTimeout(r, 10));
+        throw new Error("sdk timeout");
+      }),
+    ),
+    /sdk timeout/,
+  );
+});

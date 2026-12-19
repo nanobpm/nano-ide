@@ -83,23 +83,33 @@ export function engineAuthConfig(env: (key: string) => string | undefined): Reco
   return config;
 }
 
-export function installSignalHandlers(stop: () => Promise<void>): void {
+/** The SIGINT/SIGTERM callback: ignores signals while a stop is in flight, and re-arms when
+ *  stop() rejects (e.g. a retryable `WorkerSettlementError`) so a later signal retries teardown. */
+export function createShutdownSignalHandler(stop: () => Promise<void>): () => Promise<void> {
   let stopping = false;
-  const onSignal = () => {
-    if (stopping) return;
+  return () => {
+    if (stopping) return Promise.resolve();
     stopping = true;
     // Neither Deno.addSignalListener nor process.on awaits the callback, so a
     // rejection from stop() would surface as an unhandled rejection during
-    // shutdown. Register a non-async listener and swallow/log any rejection.
-    Promise.resolve()
+    // shutdown. Swallow/log any rejection, and re-arm so the next signal retries.
+    return Promise.resolve()
       .then(stop)
       .catch((err) => {
+        stopping = false;
         try {
           console.error("error during shutdown:", err);
         } catch {
           /* ignore logging failures during teardown */
         }
       });
+  };
+}
+
+export function installSignalHandlers(stop: () => Promise<void>): void {
+  const handle = createShutdownSignalHandler(stop);
+  const onSignal = () => {
+    void handle();
   };
   const deno = denoGlobal();
   const proc = processGlobal();

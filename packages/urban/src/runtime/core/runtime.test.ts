@@ -8,6 +8,7 @@ import { createNodeHost } from "../adapters/node.ts";
 import { createUrbanApp, resolvePort } from "./runtime.ts";
 import type { SchedulerDeps } from "./modules/scheduler.ts";
 import { WorkerSettlementError } from "./modules/workers.ts";
+import { defineWorker } from "../connector-worker-sdk.ts";
 import { runFromEnv } from "../run.ts";
 import { isRecord } from "./guards.ts";
 import type {
@@ -1100,6 +1101,82 @@ test("an overlapping external stop re-awaits a self-stopper that caught its own 
     assert.equal(app.data, undefined);
   } finally {
     for (const k of ["__issue449Stop", "__issue449Resume", "__issue449DataOpen"]) Reflect.deleteProperty(globalThis, k);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an overlapping external stop re-awaits a self-stopper resumed after a connector settlement timeout before closing the engine (issue #449)", async () => {
+  const dir = await makeFixture({
+    workers: [
+      { taskType: "wf.claim", handler: "workers/handlers.ts" },
+      { taskType: "c449:stall", connector: "pack-449" },
+    ],
+  });
+  await writeFile(join(dir, "package.json"), JSON.stringify({ dependencies: { "pack-449": "1.0.0" } }));
+  await mkdir(join(dir, "node_modules", "pack-449"), { recursive: true });
+  await writeFile(
+    join(dir, "node_modules", "pack-449", "nano-ide.ext.json"),
+    JSON.stringify({ id: "pack-449", workers: [{ type: "c449:stall", entry: "worker.ts" }] }),
+  );
+  await writeFile(
+    join(dir, "workers", "handlers.ts"),
+    `export const handlers = {
+      "wf.claim": async () => {
+        try {
+          await globalThis.__issue449Stop();
+        } catch {}
+        await globalThis.__issue449Resume;
+        return { engineOpen: globalThis.__issue449EngineOpen() };
+      },
+    };`,
+  );
+  let releaseStall!: () => void;
+  const stall = new Promise<void>((resolve) => {
+    releaseStall = resolve;
+  });
+  let releaseResume!: () => void;
+  const resume = new Promise<void>((resolve) => {
+    releaseResume = resolve;
+  });
+  const host = {
+    ...createNodeHost({ cwd: dir, log: () => {} }),
+    importConnectorModule: async () => {
+      defineWorker({ type: "c449:stall", handle: async () => {
+        await stall;
+        return {};
+      } });
+    },
+  };
+  // An injected client without `stopAllWorkers`: close() frees the transport without awaiting handlers.
+  let engineClosed = false;
+  const engine = new (class extends FakeEngine {
+    override async close() {
+      engineClosed = true;
+    }
+  })();
+  const app = await createUrbanApp({ host, engine, root: ".", port: 0, workerSettleTimeoutMs: 60 });
+  Reflect.set(globalThis, "__issue449Stop", () => app.stop());
+  Reflect.set(globalThis, "__issue449Resume", resume);
+  Reflect.set(globalThis, "__issue449EngineOpen", () => !engineClosed);
+  try {
+    await app.start();
+    const stalled = engine.deliver("c449:stall", { jobKey: "s", jobType: "c449:stall", processInstanceKey: "pi", elementId: "e", variables: {} });
+    const job = engine.deliver("wf.claim", { jobKey: "1", jobType: "wf.claim", variables: {} });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const external = app.stop();
+    // The self-stopper's connector wait times out (~60ms); it catches and resumes. The external
+    // stop's later deadline has not passed when the connector then settles.
+    await new Promise((resolve) => setTimeout(resolve, 55));
+    releaseStall();
+    await stalled;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(engineClosed, false, "the engine must stay open while the resumed self-stopper is live");
+    releaseResume();
+    assert.deepEqual(await job, { engineOpen: true });
+    await external;
+    assert.equal(engineClosed, true);
+  } finally {
+    for (const k of ["__issue449Stop", "__issue449Resume", "__issue449EngineOpen"]) Reflect.deleteProperty(globalThis, k);
     await rm(dir, { recursive: true, force: true });
   }
 });

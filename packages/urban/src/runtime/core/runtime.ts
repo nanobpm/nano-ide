@@ -270,6 +270,19 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
     // the failure keeps working, so a retry must re-await its module before closing the data layer.
     mounted.length = 0;
     mounted.push(...stillMounted);
+    // Re-await every still-live module whose handlers are no longer excluded: a self-stopper whose
+    // own teardown failed (e.g. a connector settlement timeout) retires its exclusion and may resume
+    // using `app.engine`/`app.data` after this stop already passed its module. Run before releasing
+    // EACH resource — an injected SDK client without `stopAllWorkers` closes the transport without
+    // awaiting handlers, so a recheck only before the data layer would leave engine access unguarded.
+    // Still-excluded concurrent self-stoppers are skipped by the module; a timeout fails closed.
+    const resettle = async () => {
+      for (const m of stillMounted) {
+        if (m.settled?.() !== false) continue;
+        await m.stop();
+      }
+    };
+    await resettle();
     let terminalEngineError: { error: unknown } | undefined;
     try {
       await engine.close();
@@ -278,14 +291,8 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
       if (e instanceof WorkerSettlementError) throw e;
       terminalEngineError = { error: e };
     }
-    // Re-check handler settlement after the engine settled: a self-stopper whose own teardown ended
-    // (its exclusion retired) while this one awaited the engine may have resumed work, so re-await
-    // every still-live module before closing the data layer underneath it. Still-excluded concurrent
-    // self-stoppers are skipped by the module itself; a timeout fails closed like any settlement.
-    for (const m of stillMounted) {
-      if (m.settled?.() !== false) continue;
-      await m.stop();
-    }
+    // Re-check again after the engine settled: an exclusion may have retired while this awaited it.
+    await resettle();
     if (data) data.closeAll();
     mounted.length = 0;
     for (const k of Object.keys(describe)) delete describe[k];

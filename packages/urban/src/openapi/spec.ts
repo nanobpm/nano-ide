@@ -232,6 +232,26 @@ function isSchema(v: unknown): v is OpenApiSchema {
  *  JSON is a strict subset of YAML 1.2, so JSON is tried first for a precise error + fast path,
  *  then the text is parsed as YAML. Throws with a clear message on malformed input. */
 export function parseSpec(text: string): OpenApiDoc {
+  // Memoised per process, keyed by the spec's exact text (issue #720): one app boot parses its spec
+  // in several modules (api, mcp), and a test suite boots the same app many times — YAML parsing a
+  // large spec dominated that cost. Each caller gets its own deep copy, so a caller that mutates
+  // the document can never leak the change into another caller's (or a later boot's) view.
+  const cached = parsedSpecs.get(text);
+  if (cached !== undefined) return structuredClone(cached);
+  const doc = parseSpecUncached(text);
+  if (parsedSpecs.size >= PARSED_SPEC_CACHE_LIMIT) {
+    const oldest = parsedSpecs.keys().next();
+    if (!oldest.done) parsedSpecs.delete(oldest.value);
+  }
+  parsedSpecs.set(text, doc);
+  return structuredClone(doc);
+}
+
+/** Bound on {@link parseSpec}'s per-process memo (distinct spec texts kept; oldest evicted first). */
+const PARSED_SPEC_CACHE_LIMIT = 32;
+const parsedSpecs = new Map<string, OpenApiDoc>();
+
+function parseSpecUncached(text: string): OpenApiDoc {
   let doc: unknown;
   try {
     // Fast path + precise diagnostics for JSON (and the generated `openapi.json` interchange file).

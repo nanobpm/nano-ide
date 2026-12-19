@@ -1,0 +1,209 @@
+// Issue #720 — guards on bootTestApp's per-boot overhead, so the defect classes stay fixed:
+//   1. worker registration must not drain once per worker (quadratic `activateJobs`);
+//   2. the OpenAPI spec is enumerated at most once per process for the same text;
+//   3. `migrationTemplate` seeds the database from a migrated template instead of replaying.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { bootTestApp, operationsForSpec } from "./boot-app.ts";
+import { createWasmEngineClient } from "./wasm-engine.ts";
+
+const WORKERS = 12;
+const TYPES = Array.from({ length: WORKERS }, (_, i) => `perf.w${i}`);
+
+const MIGRATIONS: Record<string, string> = {
+  "001_items.sql": "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);",
+  "002_tags.sql": "CREATE TABLE tags (id INTEGER PRIMARY KEY, label TEXT);",
+};
+
+const SPEC = `openapi: 3.1.0
+info: { title: perf, version: "1" }
+paths:
+  /items:
+    get: { operationId: listItems, responses: { "200": { description: ok } } }
+`;
+
+/** An app with {@link WORKERS} workers, a SQLite source with migrations and an OpenAPI binding. */
+async function makeFixture(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "urban-testkit-perf-"));
+  await mkdir(join(dir, "workers"), { recursive: true });
+  await mkdir(join(dir, "db", "migrations"), { recursive: true });
+  await mkdir(join(dir, "api", "operations"), { recursive: true });
+  const handlers = TYPES.map((t) => `  ${JSON.stringify(t)}: async () => ({}),`).join("\n");
+  await writeFile(join(dir, "workers", "handlers.ts"), `export const handlers = {\n${handlers}\n};\n`);
+  for (const [name, sql] of Object.entries(MIGRATIONS)) {
+    await writeFile(join(dir, "db", "migrations", name), sql);
+  }
+  await writeFile(join(dir, "api", "openapi.yaml"), SPEC);
+  await writeFile(
+    join(dir, "api", "operations", "listItems.ts"),
+    "export default async () => ({ status: 200, body: [] });\n",
+  );
+  const manifest = {
+    schemaVersion: 1,
+    id: "testkit-perf-fixture",
+    name: "Testkit Perf Fixture",
+    data: {
+      default: "app",
+      sources: { app: { driver: "sqlite", url: "file:./db/app.db", migrations: "db/migrations" } },
+    },
+    api: { spec: "api/openapi.yaml" },
+    workers: TYPES.map((taskType) => ({ taskType, handler: "workers/handlers.ts" })),
+  };
+  await writeFile(join(dir, "nano.app.json"), JSON.stringify(manifest, null, 2));
+  return dir;
+}
+
+/** Count `TestEngine.activateJobs` calls made while `run` executes. */
+async function countActivations(run: () => Promise<void>): Promise<number> {
+  const mod = await import("@nanobpm/engine-wasm/readmodel");
+  const proto = mod.TestEngine.prototype;
+  const original = proto.activateJobs;
+  let calls = 0;
+  proto.activateJobs = function (...args: Parameters<typeof original>) {
+    calls++;
+    return original.apply(this, args);
+  };
+  try {
+    await run();
+  } finally {
+    proto.activateJobs = original;
+  }
+  return calls;
+}
+
+test("bootTestApp mounts N workers with one drain, not one per registration (#720)", async () => {
+  const dir = await makeFixture();
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    const calls = await countActivations(async () => {
+      const app = await bootTestApp(dir);
+      stop = app.stop;
+    });
+    // One drain = one activation pass over every registered type. A drain per registration
+    // would cost WORKERS·(WORKERS+1)/2 = 78 calls here.
+    assert.ok(calls <= WORKERS, `expected at most ${WORKERS} activateJobs calls during boot, got ${calls}`);
+  } finally {
+    await stop?.();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("deferDrains still serves a job that was waiting before its worker registered", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([oneTaskProcess("waiting")]);
+    const { processInstanceKey } = await engine.createInstance({ processDefinitionId: "waiting" });
+    const served: string[] = [];
+    const calls = await countActivations(() =>
+      engine.deferDrains(async () => {
+        for (const t of ["a", "b", "c", "waiting"]) {
+          await engine.registerWorker(t, () => {
+            served.push(t);
+            return {};
+          });
+        }
+        assert.deepEqual(served, [], "no drain runs inside the deferral scope");
+      }),
+    );
+    assert.deepEqual(served, ["waiting"], "the owed drain at scope exit served the waiting job");
+    assert.ok(calls <= 8, `one drain (two passes over 4 types) at most, got ${calls}`);
+    const [row] = await engine.searchProcessInstances({ processInstanceKey });
+    assert.equal(row?.state, "COMPLETED");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("deferDrains propagates a rejection without draining, and later registrations drain again", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([oneTaskProcess("late")]);
+    await engine.createInstance({ processDefinitionId: "late" });
+    const served: string[] = [];
+    await assert.rejects(
+      engine.deferDrains(async () => {
+        await engine.registerWorker("other", () => ({}));
+        throw new Error("boot failed");
+      }),
+      /boot failed/,
+    );
+    await engine.registerWorker("late", () => {
+      served.push("late");
+      return {};
+    });
+    assert.deepEqual(served, ["late"], "outside a scope registration drains immediately again");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("operationsForSpec enumerates a spec text once per process (#720)", () => {
+  const first = operationsForSpec(SPEC);
+  assert.equal(operationsForSpec(SPEC), first, "the same text hits the memo");
+  assert.deepEqual(
+    first.map((op) => op.operationId),
+    ["listItems"],
+  );
+  assert.ok(Object.isFrozen(first) && first.every((op) => Object.isFrozen(op)), "shared result is immutable");
+});
+
+test("migrationTemplate seeds the database from a migrated template instead of replaying (#720)", async () => {
+  const dirs = [await makeFixture(), await makeFixture()];
+  try {
+    for (const dir of dirs) {
+      const app = await bootTestApp(dir, { migrationTemplate: true, captureLogs: true });
+      try {
+        const provisioned = app.logs.find((l) => l.msg.startsWith("datasource: provisioned"));
+        assert.deepEqual(
+          provisioned?.fields?.migrationsApplied,
+          [],
+          "every migration was already recorded in the template",
+        );
+        const items = app.db.table<{ id: number; name: string }>("items", "id");
+        await items.insert({ name: "x" });
+        assert.equal((await items.all()).length, 1, "the migrated schema is usable");
+        const ledger = app.db
+          .source()
+          .db.all<{ name: string }>("SELECT name FROM _urban_migrations ORDER BY name");
+        assert.deepEqual(ledger.map((r) => r.name), Object.keys(MIGRATIONS));
+      } finally {
+        await app.stop();
+      }
+    }
+  } finally {
+    for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/** A one-service-task process (with DI) whose task has job type `type`. */
+function oneTaskProcess(type: string): { name: string; content: string; contentType: string } {
+  return {
+    name: `${type}.bpmn`,
+    content: `<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+             xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+             xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+             xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+             targetNamespace="http://nanobpm/testkit">
+  <process id="${type}" isExecutable="true">
+    <startEvent id="s"/><sequenceFlow id="f" sourceRef="s" targetRef="t"/>
+    <serviceTask id="t"><extensionElements><zeebe:taskDefinition type="${type}"/></extensionElements></serviceTask>
+    <sequenceFlow id="f2" sourceRef="t" targetRef="e"/><endEvent id="e"/>
+  </process>
+  <bpmndi:BPMNDiagram id="diagram">
+    <bpmndi:BPMNPlane id="plane" bpmnElement="${type}">
+      <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="150" y="100" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_di" bpmnElement="t"><dc:Bounds x="240" y="78" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="400" y="100" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f_di" bpmnElement="f"><di:waypoint x="186" y="118"/><di:waypoint x="240" y="118"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="340" y="118"/><di:waypoint x="400" y="118"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</definitions>`,
+    contentType: "text/xml",
+  };
+}

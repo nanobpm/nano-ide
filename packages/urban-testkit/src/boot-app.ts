@@ -18,6 +18,12 @@
 import * as urbanRuntime from "@nanobpm/urban/runtime";
 import { createUrbanApp, type UrbanApp } from "@nanobpm/urban/runtime";
 import type { DataLayer, HttpResponse } from "@nanobpm/urban/runtime";
+import { createHash } from "node:crypto";
+import { copyFile, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { applyMigrations, resolveAppPath, resolveSqlitePath } from "@nanobpm/urban/runtime";
+import type { AppManifest, HostContext } from "@nanobpm/urban/runtime";
 import { createManualScheduler, type ManualScheduler } from "./manual-scheduler.ts";
 import {
   type ApiDriver,
@@ -73,6 +79,16 @@ export interface BootTestAppOptions {
    * declared element. Off by default (zero overhead when unused).
    */
   coverage?: boolean;
+  /**
+   * Seed each SQLite data source from a per-process **migrated template** instead of replaying
+   * every migration into a fresh database on each boot (issue #720). The template is built once
+   * per distinct migration set (keyed by a hash of every `.sql` file's name and content, so editing
+   * or adding a migration builds a new one) by running the runtime's own `applyMigrations` into a
+   * scratch database, then copied to the source's file before the app starts. The runtime's
+   * migration pass then finds every migration already recorded and applies nothing. A source whose
+   * database file already exists is left untouched. Off by default.
+   */
+  migrationTemplate?: boolean;
 }
 
 /** The booted app harness returned by {@link bootTestApp}. */
@@ -147,6 +163,73 @@ function toSearchParams(query: RouteRequest["query"]): URLSearchParams {
 function toHeaders(headers: RouteRequest["headers"]): Headers {
   if (headers instanceof Headers) return headers;
   return new Headers(headers ?? {});
+}
+
+/** Per-process memo of built migration templates: migration-set hash → template database path.
+ *  The promise is cached so concurrent boots of one app share a single build. */
+const migrationTemplates = new Map<string, Promise<string>>();
+
+/** Copy a migrated template database into every SQLite source of `manifest` whose file does not
+ *  exist yet (see {@link BootTestAppOptions.migrationTemplate}). */
+async function seedFromMigrationTemplates(root: string, manifest: AppManifest, host: HostContext): Promise<void> {
+  for (const src of Object.values(manifest.data?.sources ?? {})) {
+    if (src.driver !== "sqlite" || !src.migrations || !src.url) continue;
+    // The host is anchored at `root` (its cwd), so — exactly like the runtime, which runs with
+    // root "." — app paths are resolved against "." for host calls and against `root` for the
+    // direct filesystem copy.
+    const target = resolveSqlitePath(".", src.url);
+    if (await host.exists(target)) continue;
+    const dir = resolveAppPath(".", src.migrations);
+    if (!(await host.exists(dir))) continue;
+    const files = (await host.listDir(dir)).filter((f) => f.endsWith(".sql")).sort();
+    const hash = createHash("sha256");
+    for (const file of files) {
+      hash.update(`${file}\0${await host.readTextFile(resolveAppPath(dir, file))}\0`);
+    }
+    const key = hash.digest("hex");
+    let template = migrationTemplates.get(key);
+    if (template === undefined) {
+      template = buildMigrationTemplate(host, dir);
+      migrationTemplates.set(key, template);
+      // A failed build must not poison later boots: forget it so the next boot retries (and
+      // surfaces the migration error itself).
+      template.catch(() => migrationTemplates.delete(key));
+    }
+    await copyFile(await template, resolve(root, target));
+  }
+}
+
+/** Apply every migration in `migrationsDir` to a scratch database with the runtime's own
+ *  `applyMigrations` (one source of truth for migration semantics) and return its path. */
+async function buildMigrationTemplate(host: HostContext, migrationsDir: string): Promise<string> {
+  const path = join(await mkdtemp(join(tmpdir(), "urban-testkit-migrated-")), "template.db");
+  const db = host.openSqlite(path);
+  try {
+    // `migrationsDir` is already resolved against the host's cwd (the app root).
+    await applyMigrations(host, db, ".", migrationsDir);
+  } finally {
+    db.close();
+  }
+  return path;
+}
+
+/** Per-process memo of the operations enumerated from a spec text (issue #720): a suite boots the
+ *  same app many times, and YAML-parsing a large spec on every boot was a large share of the boot.
+ *  The enumerated operations are immutable, so cached arrays are frozen and shared safely. */
+const OPERATIONS_CACHE_LIMIT = 32;
+const operationsBySpec = new Map<string, readonly ApiOperation[]>();
+
+/** The operations of the spec `text`, parsed at most once per process for a given text. */
+export function operationsForSpec(text: string): readonly ApiOperation[] {
+  const cached = operationsBySpec.get(text);
+  if (cached !== undefined) return cached;
+  const ops = Object.freeze(collectOperations(parseOpenApi(text)).map((op) => Object.freeze({ ...op })));
+  if (operationsBySpec.size >= OPERATIONS_CACHE_LIMIT) {
+    const oldest = operationsBySpec.keys().next();
+    if (!oldest.done) operationsBySpec.delete(oldest.value);
+  }
+  operationsBySpec.set(text, ops);
+  return ops;
 }
 
 /** The `api` spec path for a manifest — read through urban's own `readApiBinding` (defaults
@@ -271,7 +354,15 @@ export async function bootTestApp(root: string, opts: BootTestAppOptions = {}): 
     await engine.close();
     throw err;
   });
-  await app.start();
+  if (opts.migrationTemplate === true) {
+    await seedFromMigrationTemplates(root, app.manifest, testHost.host).catch(async (err: unknown) => {
+      await engine.close();
+      throw err;
+    });
+  }
+  // Mount every worker, then drain ONCE (issue #720): a drain per registration would cost
+  // ~N²/2 `activateJobs` calls for N workers on an engine that has no jobs yet.
+  await engine.deferDrains(() => app.start());
 
   // Past this point the app is running (workers subscribed, engine live, router captured),
   // so any failure must stop it before rethrowing or it leaks across tests. `app.stop()`
@@ -306,11 +397,11 @@ export async function bootTestApp(root: string, opts: BootTestAppOptions = {}): 
     // operations the app mounted — no second source of truth (AGENTS.md "Derivation Over Duplication").
     // With no `api` binding the driver still backs `callRoute` (which needs no operations), but
     // `api` itself is left undefined so a generic harness can detect the absence of an API surface.
-    let operations: ApiOperation[] = [];
+    let operations: readonly ApiOperation[] = [];
     const specPath = readApiSpecPath(app.manifest);
     if (specPath) {
       const text = await testHost.host.readTextFile(resolveSpecPath(app.root, specPath));
-      operations = collectOperations(parseOpenApi(text));
+      operations = operationsForSpec(text);
     }
     const driver = createApiDriver(operations, uiCall);
 

@@ -1193,8 +1193,12 @@ export class WasmEngineClient implements EngineClient {
         timeoutMs: options?.timeoutMs,
         fetchVariables: options?.fetchVariables,
       });
-      // A freshly-registered worker picks up any jobs already waiting for its type.
-      await this.drain();
+      // A freshly-registered worker picks up any jobs already waiting for its type — unless a
+      // {@link deferDrains} scope is open, which owes one drain on exit instead (issue #720: a
+      // drain per registration activates every registered type, so mounting N workers would
+      // otherwise cost ~N²/2 `activateJobs` calls on an engine that has no jobs yet).
+      if (this.#drainDeferrals > 0) this.#drainOwed = true;
+      else await this.drain();
       const workers = this.#workers;
       return {
         jobType,
@@ -1203,6 +1207,39 @@ export class WasmEngineClient implements EngineClient {
         },
       };
     });
+  }
+
+  /** Open {@link deferDrains} scopes (nested scopes count). */
+  #drainDeferrals = 0;
+  /** A registration inside an open {@link deferDrains} scope skipped its drain; the outermost
+   *  scope owes one drain on exit. */
+  #drainOwed = false;
+
+  /**
+   * Run `run` with the per-registration drain deferred: every {@link registerWorker} call inside
+   * the scope skips its own drain, and the outermost scope runs ONE {@link drain} when `run`
+   * resolves (a rejection propagates undrained), so jobs already waiting for a just-registered type are still
+   * served before this resolves. Mounting N workers this way costs one activation pass instead of
+   * ~N²/2 `activateJobs` calls (issue #720). Only the registration drain is deferred: every other
+   * operation (createInstance, publishMessage, …) still drains as usual. `bootTestApp` wraps the
+   * app's `start()` in this scope.
+   */
+  async deferDrains<T>(run: () => Promise<T>): Promise<T> {
+    this.#drainDeferrals++;
+    let result: T;
+    try {
+      result = await run();
+    } catch (err) {
+      this.#drainDeferrals--;
+      if (this.#drainDeferrals === 0) this.#drainOwed = false;
+      throw err;
+    }
+    this.#drainDeferrals--;
+    if (this.#drainDeferrals === 0 && this.#drainOwed) {
+      this.#drainOwed = false;
+      await this.drain();
+    }
+    return result;
   }
 
   /** Options for {@link close}. `settleTimeoutMs` bounds (in real time) the wait for in-flight

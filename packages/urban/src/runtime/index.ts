@@ -209,7 +209,7 @@ export {
 export type { ConnectorsHandle } from "./core/modules/connectors.ts";
 
 // Data layer
-export { DataLayer, TypeRepo } from "./core/modules/datasource.ts";
+export { applyMigrations, DataLayer, resolveAppPath, resolveSqlitePath, TypeRepo } from "./core/modules/datasource.ts";
 export type { ProvisionedSource } from "./core/modules/datasource.ts";
 export { runDataOp } from "./core/modules/dataops.ts";
 export type { DataOp, DataRequest, ResolvedSource } from "./core/modules/dataops.ts";

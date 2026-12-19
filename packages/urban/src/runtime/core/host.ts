@@ -285,6 +285,21 @@ export const PROCESS_INSTANCE_STATES = Object.freeze(["ACTIVE", "COMPLETED", "TE
 /** A process instance's lifecycle state, as the engine reports it — see {@link PROCESS_INSTANCE_STATES}. */
 export type ProcessInstanceState = (typeof PROCESS_INSTANCE_STATES)[number];
 
+/**
+ * Compile-time drift guard (#723): the tuple must equal the engine's generated row state in BOTH
+ * directions, so an engine upgrade that adds (or removes) a process-instance state fails typecheck
+ * instead of letting the adapters silently drop rows in the new state.
+ */
+type EngineProcessInstanceState = EngineSearch.ProcessInstanceResult["state"];
+type AssertTrue<T extends true> = T;
+export type ProcessInstanceStatesMatchEngine = AssertTrue<
+  [EngineProcessInstanceState] extends [ProcessInstanceState]
+    ? [ProcessInstanceState] extends [EngineProcessInstanceState]
+      ? true
+      : false
+    : false
+>;
+
 /** Narrow an arbitrary value to a {@link ProcessInstanceState} (exact, case-sensitive match). */
 export function isProcessInstanceState(value: unknown): value is ProcessInstanceState {
   return PROCESS_INSTANCE_STATES.some((state) => state === value);

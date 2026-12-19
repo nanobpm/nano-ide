@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PROCESS_INSTANCE_STATES } from "../core/host.ts";
+import { isRecord } from "../core/guards.ts";
+import { measuringFetch } from "./transport-metrics.ts";
+import type { HttpResponseMetrics } from "./transport-metrics.ts";
 import {
   agentInstanceSearchRequest,
   createOcaEngineClient,
@@ -1493,7 +1496,7 @@ test("createOcaEngineClient uses an injected client", async () => {
 });
 
 test("createOcaEngineClient uses an injected client factory with the resolved transport", async () => {
-  let seen: { restAddress: string; token?: string; transport?: string } | undefined;
+  let seen: { restAddress: string; token?: string; transport?: string; fetch?: unknown } | undefined;
   const client = fakeSdkClient();
   const engine = await createOcaEngineClient({
     restAddress: "http://x/v2",
@@ -1504,7 +1507,9 @@ test("createOcaEngineClient uses an injected client factory with the resolved tr
       return client;
     },
   });
-  assert.deepEqual(seen, { restAddress: "http://x/v2", token: "t", transport: "falcon" });
+  const { fetch: measured, ...rest } = seen ?? { restAddress: "" };
+  assert.deepEqual(rest, { restAddress: "http://x/v2", token: "t", transport: "falcon" });
+  assert.equal(typeof measured, "function", "the built client is handed a measuring fetch (#749)");
   assert.ok(engine);
 });
 
@@ -2607,4 +2612,40 @@ for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
 test("PROCESS_INSTANCE_STATES is frozen so consumers cannot mutate runtime validation", () => {
   assert.equal(Object.isFrozen(PROCESS_INSTANCE_STATES), true);
   assert.throws(() => Reflect.apply(Array.prototype.pop, PROCESS_INSTANCE_STATES, []), TypeError);
+});
+
+test("searchAgentInstancesPage reports responseBytes over every metered response, retries included, isolated per call (#749)", async () => {
+  const sizes = new Map<string, number[]>([["a", [10, 32]], ["b", [5]]]);
+  const hook: HttpResponseMetrics[] = [];
+  const wire = measuringFetch(async (input) => {
+    const u = String(input);
+    return new Response("{}", { status: 200, headers: { "content-length": u.endsWith("/1") ? "32" : u.endsWith("/0") ? "10" : "5" } });
+  }, (m) => hook.push(m));
+  const client = fakeSdkClient({
+    searchAgentInstances: async (input) => {
+      const tenant = String(isRecord(input.filter) ? input.filter.tenantId : "");
+      // Tenant "a" retries once (two responses); "b" answers in one.
+      const n = sizes.get(tenant)?.length ?? 0;
+      for (let i = 0; i < n; i++) {
+        await new Promise((r) => setTimeout(r, 1));
+        await wire(tenant === "a" ? `http://x/${i}` : "http://x/b", { method: "post" });
+      }
+      return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  const [a, b] = await Promise.all([
+    engine.searchAgentInstancesPage({ filter: { tenantId: "a" } }),
+    engine.searchAgentInstancesPage({ filter: { tenantId: "b" } }),
+  ]);
+  assert.equal(a.responseBytes, 42);
+  assert.equal(b.responseBytes, 5);
+  assert.equal(hook.length, 3);
+  assert.deepEqual(hook.find((m) => m.url === "http://x/b"), { method: "POST", url: "http://x/b", status: 200, bytes: 5 });
+});
+
+test("searchAgentInstancesPage omits responseBytes when the transport is not metered (#749)", async () => {
+  const engine = new SdkEngineClient(fakeSdkClient());
+  const out = await engine.searchAgentInstancesPage();
+  assert.equal("responseBytes" in out, false);
 });

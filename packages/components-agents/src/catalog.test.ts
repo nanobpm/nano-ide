@@ -105,6 +105,7 @@ test("envelope bindings use the worker's reserved names", () => {
       if (b.type === "zeebe:output") {
         assert.ok(!b.source.includes(AGENT_RESULT_KEY), `${def.slug}: FEEL cannot address ${AGENT_RESULT_KEY}`);
         if (!def.decide) {
+          for (const f of ["toolchain", "image"]) assert.ok(b.source.includes(`${f}: ${f}`), `${def.slug}: provenance field ${f}`);
           for (const f of RESULT_FIELDS) assert.ok(b.source.includes(`${f}: ${f}`), `${def.slug}: result field ${f}`);
         }
       }

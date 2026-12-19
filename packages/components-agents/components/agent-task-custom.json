@@ -152,13 +152,13 @@
     },
     {
       "label": "Result variable",
-      "description": "Process variable that receives the agent's result: { status, summary, pr, branch, commits, pushed, pullRequest, agent, exitCode }.",
+      "description": "Process variable that receives the agent's result: { status, summary, pr, branch, commits, pushed, pullRequest, agent, exitCode, toolchain, image }.",
       "group": "output",
       "type": "String",
       "value": "agentResult",
       "binding": {
         "type": "zeebe:output",
-        "source": "= { status: status, summary: summary, pr: pr, branch: branch, commits: commits, pushed: pushed, pullRequest: pullRequest, agent: agent, exitCode: exitCode }"
+        "source": "= { status: status, summary: summary, pr: pr, branch: branch, commits: commits, pushed: pushed, pullRequest: pullRequest, agent: agent, exitCode: exitCode, toolchain: toolchain, image: image }"
       }
     }
   ]

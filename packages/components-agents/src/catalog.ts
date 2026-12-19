@@ -261,7 +261,7 @@ function repositoryProperties(): Prop[] {
 function agentOutput(): Prop {
   return {
     label: "Result variable",
-    description: "Process variable that receives the agent's result: { status, summary, pr, branch, commits, pushed, pullRequest, agent, exitCode }.",
+    description: `Process variable that receives the agent's result: { ${RESULT_FIELDS.join(", ")} }.`,
     group: "output",
     type: "String",
     value: "agentResult",

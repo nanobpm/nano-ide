@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.12.6](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.5...@nanobpm/urban-testkit-1.12.6) (2026-12-19)
+
+
+### Performance Improvements
+
+* **urban-testkit:** cut bootTestApp per-boot overhead ([#746](https://github.com/nanobpm/nano-ide/issues/746)) ([a8239b8](https://github.com/nanobpm/nano-ide/commit/a8239b829d79a076343965453da258568de3fefd))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.4 to ^0.107.5
+
 ## [1.12.5](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.4...@nanobpm/urban-testkit-1.12.5) (2026-12-19)
 
 

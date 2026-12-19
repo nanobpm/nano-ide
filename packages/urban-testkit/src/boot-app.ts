@@ -19,9 +19,10 @@ import * as urbanRuntime from "@nanobpm/urban/runtime";
 import { createUrbanApp, type UrbanApp } from "@nanobpm/urban/runtime";
 import type { DataLayer, HttpResponse } from "@nanobpm/urban/runtime";
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp } from "node:fs/promises";
+import { constants as fsConstants, rmSync } from "node:fs";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { applyMigrations, resolveAppPath, resolveSqlitePath } from "@nanobpm/urban/runtime";
 import type { AppManifest, HostContext } from "@nanobpm/urban/runtime";
 import { createManualScheduler, type ManualScheduler } from "./manual-scheduler.ts";
@@ -168,6 +169,18 @@ function toHeaders(headers: RouteRequest["headers"]): Headers {
 /** Per-process memo of built migration templates: migration-set hash → template database path.
  *  The promise is cached so concurrent boots of one app share a single build. */
 const migrationTemplates = new Map<string, Promise<string>>();
+/** Directories of successfully built templates, removed when the process exits so cached
+ *  templates do not accumulate in the OS temp dir across test runs. */
+const templateDirs = new Set<string>();
+let templateCleanupRegistered = false;
+function trackTemplateDir(dir: string): void {
+  templateDirs.add(dir);
+  if (templateCleanupRegistered) return;
+  templateCleanupRegistered = true;
+  process.once("exit", () => {
+    for (const d of templateDirs) rmSync(d, { recursive: true, force: true });
+  });
+}
 
 /** Copy a migrated template database into every SQLite source of `manifest` whose file does not
  *  exist yet (see {@link BootTestAppOptions.migrationTemplate}). */
@@ -195,21 +208,35 @@ async function seedFromMigrationTemplates(root: string, manifest: AppManifest, h
       // surfaces the migration error itself).
       template.catch(() => migrationTemplates.delete(key));
     }
-    await copyFile(await template, resolve(root, target));
+    // Exclusive copy: a concurrent boot may have created (and opened) the database since the
+    // existence check above. Never overwrite a live database — an existing file means "skip".
+    try {
+      await copyFile(await template, resolve(root, target), fsConstants.COPYFILE_EXCL);
+    } catch (err) {
+      if (!(err instanceof Error && Reflect.get(err, "code") === "EEXIST")) throw err;
+    }
   }
 }
 
 /** Apply every migration in `migrationsDir` to a scratch database with the runtime's own
  *  `applyMigrations` (one source of truth for migration semantics) and return its path. */
 async function buildMigrationTemplate(host: HostContext, migrationsDir: string): Promise<string> {
-  const path = join(await mkdtemp(join(tmpdir(), "urban-testkit-migrated-")), "template.db");
-  const db = host.openSqlite(path);
+  const dir = await mkdtemp(join(tmpdir(), "urban-testkit-migrated-"));
+  const path = join(dir, "template.db");
   try {
-    // `migrationsDir` is already resolved against the host's cwd (the app root).
-    await applyMigrations(host, db, ".", migrationsDir);
-  } finally {
-    db.close();
+    const db = host.openSqlite(path);
+    try {
+      // `migrationsDir` is already resolved against the host's cwd (the app root).
+      await applyMigrations(host, db, ".", migrationsDir);
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    // A failed build is never cached, so remove its partial database now.
+    await rm(dir, { recursive: true, force: true });
+    throw err;
   }
+  trackTemplateDir(dirname(path));
   return path;
 }
 
@@ -219,11 +246,21 @@ async function buildMigrationTemplate(host: HostContext, migrationsDir: string):
 const OPERATIONS_CACHE_LIMIT = 32;
 const operationsBySpec = new Map<string, readonly ApiOperation[]>();
 
+/** Recursively freeze plain objects/arrays so cached metadata shared across boots (including
+ *  nested arrays such as `pathParams`) cannot be mutated by one boot and observed by the next. */
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Reflect.ownKeys(value)) deepFreeze(Reflect.get(value, key));
+  }
+  return value;
+}
+
 /** The operations of the spec `text`, parsed at most once per process for a given text. */
 export function operationsForSpec(text: string): readonly ApiOperation[] {
   const cached = operationsBySpec.get(text);
   if (cached !== undefined) return cached;
-  const ops = Object.freeze(collectOperations(parseOpenApi(text)).map((op) => Object.freeze({ ...op })));
+  const ops = deepFreeze(collectOperations(parseOpenApi(text)));
   if (operationsBySpec.size >= OPERATIONS_CACHE_LIMIT) {
     const oldest = operationsBySpec.keys().next();
     if (!oldest.done) operationsBySpec.delete(oldest.value);
@@ -362,7 +399,18 @@ export async function bootTestApp(root: string, opts: BootTestAppOptions = {}): 
   }
   // Mount every worker, then drain ONCE (issue #720): a drain per registration would cost
   // ~N²/2 `activateJobs` calls for N workers on an engine that has no jobs yet.
-  await engine.deferDrains(() => app.start());
+  // The owed drain runs inside `deferDrains`, AFTER `app.start()` resolved: if it rejects the app
+  // is already running, so stop it (which closes the engine) before rethrowing.
+  let started = false;
+  await engine
+    .deferDrains(async () => {
+      await app.start();
+      started = true;
+    })
+    .catch(async (err: unknown) => {
+      if (started) await app.stop().catch(() => {});
+      throw err;
+    });
 
   // Past this point the app is running (workers subscribed, engine live, router captured),
   // so any failure must stop it before rethrowing or it leaks across tests. `app.stop()`

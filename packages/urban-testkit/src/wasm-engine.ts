@@ -1211,13 +1211,13 @@ export class WasmEngineClient implements EngineClient {
 
   /** Open {@link deferDrains} scopes (nested scopes count). */
   #drainDeferrals = 0;
-  /** A registration inside an open {@link deferDrains} scope skipped its drain; the outermost
-   *  scope owes one drain on exit. */
+  /** A registration inside an open {@link deferDrains} scope skipped its drain; the next
+   *  successful scope exit drains it. */
   #drainOwed = false;
 
   /**
    * Run `run` with the per-registration drain deferred: every {@link registerWorker} call inside
-   * the scope skips its own drain, and the outermost scope runs ONE {@link drain} when `run`
+   * the scope skips its own drain, and each scope that owes one runs ONE {@link drain} when `run`
    * resolves (a rejection propagates undrained), so jobs already waiting for a just-registered type are still
    * served before this resolves. Mounting N workers this way costs one activation pass instead of
    * ~N²/2 `activateJobs` calls (issue #720). Only the registration drain is deferred: every other
@@ -1231,11 +1231,16 @@ export class WasmEngineClient implements EngineClient {
       result = await run();
     } catch (err) {
       this.#drainDeferrals--;
+      // Only the last open scope may forget the owed drain: with an overlapping scope still open,
+      // that scope's exit drains it, so no waiting job is stranded by this rejection.
       if (this.#drainDeferrals === 0) this.#drainOwed = false;
       throw err;
     }
     this.#drainDeferrals--;
-    if (this.#drainDeferrals === 0 && this.#drainOwed) {
+    // Drain on EVERY successful exit that owes one, not only the outermost: an independent
+    // overlapping scope sharing the counter must not let this one resolve with its registrations
+    // undrained. (A nested scope draining early only costs an extra pass, never correctness.)
+    if (this.#drainOwed) {
       this.#drainOwed = false;
       await this.drain();
     }

@@ -140,6 +140,43 @@ test("deferDrains propagates a rejection without draining, and later registratio
   }
 });
 
+test("overlapping independent deferDrains scopes each drain their own registrations (#720)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([oneTaskProcess("first"), oneTaskProcess("second")]);
+    const a = await engine.createInstance({ processDefinitionId: "first" });
+    const b = await engine.createInstance({ processDefinitionId: "second" });
+    const served: string[] = [];
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((r) => {
+      releaseB = r;
+    });
+    const scopeB = engine.deferDrains(async () => {
+      await engine.registerWorker("second", () => {
+        served.push("second");
+        return {};
+      });
+      await gateB;
+      throw new Error("B failed");
+    });
+    await engine.deferDrains(async () => {
+      await engine.registerWorker("first", () => {
+        served.push("first");
+        return {};
+      });
+    });
+    assert.ok(served.includes("first"), "scope A resolved only after its registration was drained");
+    releaseB();
+    await assert.rejects(scopeB, /B failed/);
+    for (const key of [a.processInstanceKey, b.processInstanceKey]) {
+      const [row] = await engine.searchProcessInstances({ processInstanceKey: key });
+      assert.equal(row?.state, "COMPLETED", "no waiting job is stranded by the overlapping rejection");
+    }
+  } finally {
+    await engine.close();
+  }
+});
+
 test("operationsForSpec enumerates a spec text once per process (#720)", () => {
   const first = operationsForSpec(SPEC);
   assert.equal(operationsForSpec(SPEC), first, "the same text hits the memo");
@@ -148,6 +185,20 @@ test("operationsForSpec enumerates a spec text once per process (#720)", () => {
     ["listItems"],
   );
   assert.ok(Object.isFrozen(first) && first.every((op) => Object.isFrozen(op)), "shared result is immutable");
+  const nested = operationsForSpec(`openapi: 3.1.0
+info: { title: nested, version: "1" }
+paths:
+  /items/{id}:
+    get: { operationId: getItem, responses: { "200": { description: ok } } }
+`);
+  assert.deepEqual(nested[0]?.pathParams, ["id"]);
+  for (const op of nested) {
+    for (const value of Object.values(op)) {
+      if (value !== null && typeof value === "object") {
+        assert.ok(Object.isFrozen(value), "nested metadata (e.g. pathParams) is frozen too");
+      }
+    }
+  }
 });
 
 test("migrationTemplate seeds the database from a migrated template instead of replaying (#720)", async () => {

@@ -151,6 +151,7 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
     // request aborts, so it never outlives (or blocks) the caller.
     if (meter !== undefined) meter.responses += 1;
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    let onAbort: (() => void) | undefined;
     const counting = countBody(
       res.clone(),
       (n) => {
@@ -160,10 +161,18 @@ export function measuringFetch(base: FetchFn, onResponse?: HttpResponseHook): Fe
         meter?.cancels.push(cancel);
         if (signal) {
           if (signal.aborted) cancel();
-          else signal.addEventListener("abort", cancel, { once: true });
+          else {
+            onAbort = cancel;
+            signal.addEventListener("abort", cancel, { once: true });
+          }
         }
       },
-    ).then(report);
+    ).then((bytes) => {
+      // A long-lived signal shared across requests must not accumulate one listener (and a
+      // retained reader) per completed response.
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      report(bytes);
+    });
     meter?.pending.push(counting);
     return res;
   };

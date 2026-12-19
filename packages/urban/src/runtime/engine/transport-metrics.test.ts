@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import { measuringFetch, meterResponses } from "./transport-metrics.ts";
 import type { HttpResponseMetrics } from "./transport-metrics.ts";
@@ -124,4 +125,14 @@ test("meterResponses propagates the caller's rejection promptly on a stalled chu
     ),
     /sdk timeout/,
   );
+});
+
+test("measuringFetch removes its abort listener once a chunked body is counted, so a shared signal does not accumulate listeners (#749)", async () => {
+  const f = measuringFetch(async () => new Response(new Blob(["abc"]).stream()));
+  const ac = new AbortController();
+  for (let i = 0; i < 3; i++) {
+    const { responseBytes } = await meterResponses(async () => (await f("http://x/a", { signal: ac.signal })).text());
+    assert.equal(responseBytes, 3);
+  }
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
 });

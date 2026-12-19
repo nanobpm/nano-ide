@@ -546,6 +546,10 @@ export async function mountWorkers(
       selfExcluded.delete(own);
       stopAwaiters.delete(own);
     },
+    selfStopping() {
+      const own = ownStore?.current()?.own;
+      return own !== undefined && selfExcluded.has(own);
+    },
     settled: () => active.size === 0,
     describe: () => ({ jobTypes }),
   };

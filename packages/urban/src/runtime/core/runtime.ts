@@ -206,15 +206,36 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
   // Each teardown retires per-teardown module state (a self-stopping handler's exclusion) when IT
   // ends, in its caller's async context — not when the last overlapping teardown ends, which would
   // keep a handler that caught its own failure and resumed excluded from an external stop's wait.
+  //
+  // Shared close-outcome barrier across overlapping teardowns: each in-flight SELF-STOP teardown
+  // (one a handler started via app.stop()) is tracked until it has fully ended — its engine close
+  // decided and its exclusion retired. An EXTERNAL teardown waits on all of them before closing the
+  // engine: if a self-stopper's close fails, its handler catches the failure and resumes using
+  // `app.engine`, so an external close racing ahead (with an engine that handles concurrent close()
+  // calls separately) would release the engine underneath it. After the barrier the external stop's
+  // re-settle awaits the resumed handler. Self-stop teardowns never wait on each other (or on an
+  // external one): the handler that would be awaited may itself be awaiting them, so that would
+  // deadlock (two self-stoppers whose engine closes each await the other's handler).
+  const selfTeardowns = new Set<Promise<void>>();
   const teardown = async () => {
     const mine = [...mounted];
+    let endSelf: (() => void) | undefined;
+    const markSelf = () => {
+      if (endSelf !== undefined) return;
+      const done = new Promise<void>((resolve) => {
+        endSelf = resolve;
+      });
+      selfTeardowns.add(done);
+      void done.then(() => selfTeardowns.delete(done));
+    };
     try {
-      await teardownOnce();
+      await teardownOnce(mine, markSelf);
     } finally {
       for (const m of mine) m.retire?.();
+      endSelf?.();
     }
   };
-  const teardownOnce = async () => {
+  const teardownOnce = async (mine: readonly Mounted[], markSelf: () => void) => {
     // Notify lifecycle listeners before we start tearing seams down (issue #262).
     events.lifecycle.emit({ app: manifest.id, phase: "stopping" });
     if (server) {
@@ -282,6 +303,12 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
         await m.stop();
       }
     };
+    if (mine.some((m) => m.selfStopping?.() === true)) {
+      markSelf();
+    } else {
+      // External stop: wait out every overlapping self-stop teardown's close outcome first.
+      while (selfTeardowns.size > 0) await Promise.all([...selfTeardowns]);
+    }
     await resettle();
     let terminalEngineError: { error: unknown } | undefined;
     try {

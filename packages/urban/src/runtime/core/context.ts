@@ -26,6 +26,10 @@ export interface Mounted {
   /** Optional: called once the outermost app teardown that called `stop()` ends (success or
    *  failure), to drop per-teardown state such as self-stop exclusions. */
   retire?(): void;
+  /** Optional: true when the CURRENT async context is a handler this module dispatched that has
+   *  called the app's stop() itself (a self-stopper). Teardown uses it to tell a handler-initiated
+   *  stop from an external one: only an external stop may wait on another teardown's outcome. */
+  selfStopping?(): boolean;
   /** Optional human-readable summary for `inspect()`. */
   describe?(): Record<string, unknown>;
 }

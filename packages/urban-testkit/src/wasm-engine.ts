@@ -1217,6 +1217,10 @@ export class WasmEngineClient implements EngineClient {
   /** The owed drain a successful scope exit is currently running: an overlapping scope that exits
    *  successfully meanwhile awaits it too, so it never resolves over unfinished jobs or a failed drain. */
   #scopeDrain: Promise<void> | undefined;
+  /** Per open {@link deferDrains} scope: the first owed-drain failure it has not yet observed. A
+   *  shared owed drain that rejects while other scopes are still open records its error for each of
+   *  them (and re-owes the drain), so none resolves successfully over a failed drain. */
+  #openScopes = new Map<symbol, { error?: unknown }>();
 
   /**
    * Run `run` with the per-registration drain deferred: every {@link registerWorker} call inside
@@ -1229,6 +1233,17 @@ export class WasmEngineClient implements EngineClient {
    */
   async deferDrains<T>(run: () => Promise<T>): Promise<T> {
     this.#drainDeferrals++;
+    const scope = Symbol("deferDrains");
+    const state: { error?: unknown } = {};
+    this.#openScopes.set(scope, state);
+    try {
+      return await this.#runDeferred(run, state);
+    } finally {
+      this.#openScopes.delete(scope);
+    }
+  }
+
+  async #runDeferred<T>(run: () => Promise<T>, state: { error?: unknown }): Promise<T> {
     let result: T;
     try {
       result = await run();
@@ -1262,6 +1277,14 @@ export class WasmEngineClient implements EngineClient {
       this.#scopeDrain = pending;
       try {
         await pending;
+      } catch (err) {
+        // Scopes still open registered under this drain's owed flag: they must not later resolve
+        // as if it had succeeded. Hand each its failure and re-owe the drain so its exit retries it.
+        for (const other of this.#openScopes.values()) {
+          if (other !== state && !("error" in other)) other.error = err;
+        }
+        if (this.#drainDeferrals > 0) this.#drainOwed = true;
+        throw err;
       } finally {
         if (this.#scopeDrain === pending) this.#scopeDrain = undefined;
       }
@@ -1275,6 +1298,7 @@ export class WasmEngineClient implements EngineClient {
         await seen;
       }
     }
+    if ("error" in state) throw state.error;
     return result;
   }
 

@@ -272,6 +272,36 @@ test("a scope that registers during a pending owed drain chains behind it, shari
   }
 });
 
+test("a scope still open when a shared owed drain rejects observes the failure and re-drains (#720)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    let calls = 0;
+    engine.drain = async () => {
+      calls++;
+      if (calls === 1) throw new Error("drain failed"); // A's owed drain fails; later drains succeed
+    };
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((r) => {
+      releaseB = r;
+    });
+    const scopeB = engine.deferDrains(async () => {
+      await engine.registerWorker("b", () => ({}));
+      await gateB;
+      return "B";
+    });
+    const scopeA = engine.deferDrains(async () => {
+      await engine.registerWorker("a", () => ({}));
+      return "A";
+    });
+    await assert.rejects(scopeA, /drain failed/);
+    releaseB(); // B exits only after A's shared drain has rejected and settled
+    await assert.rejects(scopeB, /drain failed/, "B observes the failure of the drain that owed its registration");
+    assert.equal(calls, 2, "B re-runs the drain its registration is still owed");
+  } finally {
+    await engine.close();
+  }
+});
+
 test("operationsForSpec enumerates a spec text once per process (#720)", () => {
   const first = operationsForSpec(SPEC);
   assert.equal(operationsForSpec(SPEC), first, "the same text hits the memo");

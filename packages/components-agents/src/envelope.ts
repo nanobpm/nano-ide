@@ -71,4 +71,9 @@ export const RESULT_FIELDS = [
   "pullRequest",
   "agent",
   "exitCode",
+  /** Resolved toolchain provenance (nanobpm/nano-ide#711): which toolchain
+   * ran and the container image (digest) it ran in. The worker sets these as
+   * flat variables because FEEL cannot read the dotted `io.nanobpm.agentResult`. */
+  "toolchain",
+  "image",
 ] as const;

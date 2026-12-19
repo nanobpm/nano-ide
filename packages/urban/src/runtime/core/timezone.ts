@@ -35,12 +35,16 @@ function canonicalZoneSet(): ReadonlySet<string> {
  *  accepts them. Links (`Asia/Kolkata`, `US/Eastern`) are canonicalised to the id Intl resolves
  *  them to, which must be in `Intl.supportedValuesOf('timeZone')` or an `Etc/GMT±N` fixed-offset zone. */
 export function canonicalTimeZone(value: unknown): string | null {
-  if (typeof value !== "string" || value.length === 0 || value.length > 64) return null;
-  if (value !== "UTC" && !(IANA_NAME.test(value) && value.includes("/"))) return null;
-  const fmt = dayFormatter(value);
-  if (fmt === null) return null;
-  const canonical = fmt.resolvedOptions().timeZone;
-  return canonicalZoneSet().has(canonical) || ETC_OFFSET_ZONE.test(canonical) ? canonical : null;
+  return checkedZoneEntry(value).canonical;
+}
+
+/** The single grammar-checked accessor: the memoised entry for `value`, or REJECTED without
+ *  touching the cache when it fails the length/IANA grammar. Validation and formatting both go
+ *  through here, so a `localDay` call performs exactly one cache lookup. */
+function checkedZoneEntry(value: unknown): ZoneEntry {
+  if (typeof value !== "string" || value.length === 0 || value.length > 64) return REJECTED;
+  if (value !== "UTC" && !(IANA_NAME.test(value) && value.includes("/"))) return REJECTED;
+  return zoneEntry(value);
 }
 
 // The IANA `Etc/GMT±N` fixed-offset zones are canonical tzdb ids (and valid PostgreSQL zone names)
@@ -56,26 +60,48 @@ export function isIanaTimeZone(value: unknown): value is string {
 
 /** Max distinct zones whose formatter is kept; the oldest entry is evicted beyond this. */
 export const DAY_FORMATTER_CACHE_MAX = 64;
-const dayFormatters = new Map<string, Intl.DateTimeFormat | null>();
+/** A memoised zone: its day formatter and canonical id (both `null` when the zone is rejected). */
+interface ZoneEntry {
+  readonly fmt: Intl.DateTimeFormat | null;
+  readonly canonical: string | null;
+}
+const zoneEntries = new Map<string, ZoneEntry>();
+const REJECTED: ZoneEntry = { fmt: null, canonical: null };
 
-/** The `YYYY-MM-DD` day formatter for `zone`, built once per zone and reused for both validation
- *  and formatting through a bounded insertion-ordered cache (`null` = Intl rejects the zone).
- *  Callers must have checked the IANA grammar and length first, so the cache keys stay bounded. */
-function dayFormatter(zone: string): Intl.DateTimeFormat | null {
-  if (dayFormatters.has(zone)) return dayFormatters.get(zone) ?? null;
-  let fmt: Intl.DateTimeFormat | null;
+/** The number of zones currently memoised (for the bounded-cache regression guard). */
+export function zoneCacheSize(): number {
+  return zoneEntries.size;
+}
+
+let zoneLookups = 0;
+/** Total zone-cache lookups so far (for the single-lookup hot-path regression guard). */
+export function zoneCacheLookups(): number {
+  return zoneLookups;
+}
+
+/** The validated `YYYY-MM-DD` day formatter and canonical id for `zone`, built and validated once
+ *  per zone through a bounded insertion-ordered cache, so per-row `localDay` bucketing pays one
+ *  Map lookup instead of constructing Intl formatters. Callers must have checked the IANA grammar
+ *  and length first, so the cache keys stay bounded; the size cap bounds hostile header churn. */
+function zoneEntry(zone: string): ZoneEntry {
+  zoneLookups++;
+  const hit = zoneEntries.get(zone);
+  if (hit !== undefined) return hit;
+  let entry: ZoneEntry = REJECTED;
   try {
     // en-CA formats as YYYY-MM-DD; localDay assembles from parts so the shape never depends on locale data.
-    fmt = new Intl.DateTimeFormat("en-CA", { timeZone: zone, era: "short", year: "numeric", month: "2-digit", day: "2-digit" });
+    const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: zone, era: "short", year: "numeric", month: "2-digit", day: "2-digit" });
+    const canonical = fmt.resolvedOptions().timeZone;
+    if (canonicalZoneSet().has(canonical) || ETC_OFFSET_ZONE.test(canonical)) entry = { fmt, canonical };
   } catch {
-    fmt = null;
+    // Intl rejects the zone: memoise the rejection too.
   }
-  if (dayFormatters.size >= DAY_FORMATTER_CACHE_MAX) {
-    const oldest = dayFormatters.keys().next().value;
-    if (oldest !== undefined) dayFormatters.delete(oldest);
+  if (zoneEntries.size >= DAY_FORMATTER_CACHE_MAX) {
+    const oldest = zoneEntries.keys().next().value;
+    if (oldest !== undefined) zoneEntries.delete(oldest);
   }
-  dayFormatters.set(zone, fmt);
-  return fmt;
+  zoneEntries.set(zone, entry);
+  return entry;
 }
 
 /** The host process zone — the fallback when the viewer's zone is absent or invalid. Validated
@@ -97,7 +123,7 @@ export function viewerTimeZone(req: { headers: Headers }): string {
 export function localDay(instant: number | string | Date, timeZone: string): string {
   const d = instant instanceof Date ? instant : new Date(instant);
   if (Number.isNaN(d.getTime())) throw new RangeError(`localDay: invalid instant ${String(instant)}`);
-  const fmt = isIanaTimeZone(timeZone) ? dayFormatter(timeZone) : null;
+  const fmt = checkedZoneEntry(timeZone).fmt;
   if (fmt === null) throw new RangeError(`localDay: invalid IANA timezone ${timeZone}`);
   const parts = fmt.formatToParts(d);
   const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";

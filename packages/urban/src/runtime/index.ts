@@ -522,6 +522,7 @@ export type {
   OcaJobWorkerConfig,
 } from "./engine/nanosdk.ts";
 export type { EngineSdkClient } from "./engine/sdk.ts";
+export type { HttpResponseHook, HttpResponseMetrics } from "./engine/transport-metrics.ts";
 export { engineAuthConfig, installSignalHandlers, runFromEnv } from "./run.ts";
 export type { RunOptions } from "./run.ts";
 export { runDev, shouldReload } from "./devserver.ts";

@@ -9,6 +9,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { HttpResponseMetrics } from "./transport-metrics.ts";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createCamundaClient } from "@camunda8/orchestration-cluster-api";
@@ -75,9 +76,16 @@ function activatedJob(job: StubJob): Record<string, unknown> {
   };
 }
 
+/** The stub's body for every paged agent-instance search (an empty page). */
+const EMPTY_PAGE_BODY = JSON.stringify({ items: [], page: { totalItems: 0 } });
+
+/** The stub's body for a backpressure (503 RESOURCE_EXHAUSTED) search failure. */
+const RETRYABLE_ERROR_BODY = JSON.stringify({ type: "about:blank", title: "RESOURCE_EXHAUSTED", status: 503, detail: "backpressure" });
+
 /** A stub engine. `jobs` are handed out once each, on the first activations. */
-async function startStub(jobs: StubJob[] = []): Promise<Stub> {
+async function startStub(jobs: StubJob[] = [], failFirstSearches = 0): Promise<Stub> {
   const pending = [...jobs];
+  let searchFailuresLeft = failFirstSearches;
   const upgrades: IncomingHttpHeaders[] = [];
   const topologyAuth: (string | undefined)[] = [];
   const commands: { path: string; body: unknown }[] = [];
@@ -111,6 +119,16 @@ async function startStub(jobs: StubJob[] = []): Promise<Stub> {
       // An empty long poll resolves after a short wait, like the engine's request timeout.
       if (job) respond();
       else setTimeout(respond, 50);
+      return;
+    }
+    if (req.method === "POST" && (url === "/v2/agent-instances/search" || /^\/v2\/agent-instances\/[^/]+\/history\/search$/.test(url))) {
+      if (searchFailuresLeft > 0) {
+        searchFailuresLeft--;
+        res.statusCode = 503;
+        res.end(RETRYABLE_ERROR_BODY);
+        return;
+      }
+      res.end(EMPTY_PAGE_BODY);
       return;
     }
     if (req.method === "POST" && url.startsWith("/v2/jobs/")) {
@@ -298,6 +316,63 @@ test("default client, static token: the Falcon upgrade carries the bearer token"
     await engine.registerWorker("bearer-job", async () => ({}));
     await until(() => stub.upgrades.length >= 1, "the Falcon upgrade");
     assert.equal(stub.upgrades[0].authorization, "Bearer s3cr3t-token");
+  } finally {
+    await engine.close();
+    await stub.close();
+  }
+});
+
+test("default client: both paged agent-instance searches report transport bytes and the onHttpResponse hook (#749)", async () => {
+  const stub = await startStub();
+  const seen: HttpResponseMetrics[] = [];
+  const engine = await createOcaEngineClient({
+    restAddress: stub.base,
+    config: { CAMUNDA_SDK_LOG_LEVEL: "silent" },
+    onHttpResponse: (m) => seen.push(m),
+  });
+  try {
+    const bytes = Buffer.byteLength(EMPTY_PAGE_BODY);
+    const instances = await engine.searchAgentInstancesPage();
+    assert.equal(instances.responseBytes, bytes);
+    const history = await engine.searchAgentInstanceHistoryPage("42");
+    assert.equal(history.responseBytes, bytes);
+    const searches = seen.filter((m) => m.url.includes("/agent-instances"));
+    assert.deepEqual(
+      searches.map((m) => [m.method, new URL(m.url).pathname, m.status, m.bytes]),
+      [
+        ["POST", "/v2/agent-instances/search", 200, bytes],
+        ["POST", "/v2/agent-instances/42/history/search", 200, bytes],
+      ],
+    );
+  } finally {
+    await engine.close();
+    await stub.close();
+  }
+});
+
+test("default client: a backpressured search against the real SDK is one request whose error body the hook meters (#749)", async () => {
+  // The real oca-js SDK (11.0.0-alpha.58) runs an eventually consistent search with
+  // `waitUpToMs: 0` as a single invoke — no SDK-internal retry, even on a retryable 503
+  // RESOURCE_EXHAUSTED. Pin that against the real client: exactly one response is observed,
+  // its error body is metered once by the hook, and the error reaches the caller. If an SDK
+  // upgrade starts retrying here, this test flags it so retry metering is re-verified.
+  const stub = await startStub([], 1);
+  const seen: HttpResponseMetrics[] = [];
+  const engine = await createOcaEngineClient({
+    restAddress: stub.base,
+    config: { CAMUNDA_SDK_LOG_LEVEL: "silent" },
+    onHttpResponse: (m) => seen.push(m),
+  });
+  try {
+    await assert.rejects(engine.searchAgentInstancesPage(), (err: unknown) => isRecord(err) && err.status === 503);
+    const searches = seen.filter((m) => m.url.includes("/agent-instances"));
+    assert.deepEqual(
+      searches.map((m) => [m.method, new URL(m.url).pathname, m.status, m.bytes]),
+      [["POST", "/v2/agent-instances/search", 503, Buffer.byteLength(RETRYABLE_ERROR_BODY)]],
+    );
+    // The next call succeeds and is metered on its own — the failed response leaks nothing into it.
+    const page = await engine.searchAgentInstancesPage();
+    assert.equal(page.responseBytes, Buffer.byteLength(EMPTY_PAGE_BODY));
   } finally {
     await engine.close();
     await stub.close();

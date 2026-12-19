@@ -883,6 +883,11 @@ export type SearchPageInfo = EngineSearch.SearchQueryPageResponse;
 export interface SearchPage<T> {
   readonly items: T[];
   readonly page: SearchPageInfo;
+  /** Transport-level size, in bytes, of every HTTP response behind this page — SDK-internal retries
+   *  included; the `Content-Length` wire size (compressed when encoded) where sent, else the body
+   *  bytes read. Absent when the adapter cannot measure its transport (an injected or in-memory
+   *  client). Lets callers bound gateway traffic precisely instead of re-serialising `items` (#749). */
+  readonly responseBytes?: number;
 }
 
 /**

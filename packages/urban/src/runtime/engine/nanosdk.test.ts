@@ -617,6 +617,35 @@ test("searchProcessInstances skips keyless and unrecognized-state rows", async (
   ]);
 });
 
+test("searchProcessInstancesPage filtered to SUSPENDED keeps the suspended rows and the engine's count (issue #723)", async () => {
+  // The #723 regression: a SUSPENDED-filtered paged search returned empty `items` while the
+  // engine's `totalItems` was positive, because the row mapper dropped SUSPENDED rows.
+  let seenInput: unknown;
+  const page = { totalItems: 2, hasMoreTotalItems: false, startCursor: "s", endCursor: "e" };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchProcessInstances: async (input) => {
+        seenInput = input;
+        return {
+          items: [
+            { processInstanceKey: 21, state: "SUSPENDED" },
+            { processInstanceKey: "22", state: "suspended" },
+          ],
+          page,
+        };
+      },
+    }),
+  );
+  const out = await engine.searchProcessInstancesPage({ filter: { state: "SUSPENDED" }, page: { limit: 10 } });
+  assert.deepEqual(seenInput, { filter: { state: "SUSPENDED" }, page: { limit: 10 } });
+  assert.deepEqual(out.items, [
+    { processInstanceKey: "21", state: "SUSPENDED" },
+    { processInstanceKey: "22", state: "SUSPENDED" },
+  ]);
+  assert.deepEqual(out.page, page);
+  assert.equal(out.items.length, out.page.totalItems, "items agree with the engine's count");
+});
+
 test("searchProcessInstances normalizes the parent/root key selectors and drops blank ones", async () => {
   // Guards the request-mapping defect class for the reduced path's parent/root selectors: a padded
   // selector must be trimmed, a blank/whitespace-only selector must be dropped rather than sent as

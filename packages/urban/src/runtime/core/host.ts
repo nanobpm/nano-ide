@@ -133,7 +133,17 @@ export interface HostContext {
    * allocation-free optimization on the hot path.
    */
   statFile?(path: string): Promise<{ isFile: boolean } | null>;
-  /** Open (creating if needed) a SQLite database at a filesystem path. */
+  /**
+   * Canonicalize `path`, resolving every symlink along it — including a dangling one — even when
+   * its trailing components do not exist yet (those are appended verbatim). OPTIONAL
+   * (public seam, see `statFile`): the datasource uses it to prove a SQLite path resolves inside
+   * the app root even through symlinks; a host without it gets the lexical confinement only.
+   */
+  realPath?(path: string): Promise<string>;
+  /**
+   * Open (creating if needed) a SQLite database at a filesystem path. Built-in adapters install
+   * the `sqlite-guard.ts` policy (ATTACH/DETACH/load_extension and out-of-directory VACUUM INTO denied) on every handle.
+   */
   openSqlite(path: string): SqliteDb;
   /**
    * Dynamically import a handler/module by app-relative path. Path resolution differs

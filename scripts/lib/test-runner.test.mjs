@@ -13,6 +13,7 @@ import {
 	breakStaleLock,
 	buildClosure,
 	buildLockDir,
+	removeLegacyLockDir,
 	buildFailedMarker,
 	buildOutput,
 	buildWorkspaces,
@@ -599,4 +600,24 @@ test("acquireBuildLock: release never deletes a lock that a different owner now 
 		release();
 		assert.equal(readFileSync(lock, "utf8"), `${process.pid}:ffff`);
 	});
+});
+
+test("removeLegacyLockDir: never deletes a live file lock that replaced the legacy directory", () => {
+	const dir = mkdtempSync(join(tmpdir(), "legacy-lock-"));
+	try {
+		const lock = join(dir, "build.lock");
+		// Contender A already replaced the legacy directory with its live file lock;
+		// contender B, which observed EISDIR earlier, now runs legacy recovery.
+		writeFileSync(lock, `${process.pid}:abcd`);
+		removeLegacyLockDir(lock);
+		assert.equal(readFileSync(lock, "utf8"), `${process.pid}:abcd`);
+		// A real legacy directory (with contents) is removed.
+		rmSync(lock);
+		mkdirSync(join(lock, "nested"), { recursive: true });
+		writeFileSync(join(lock, "owner"), "x");
+		removeLegacyLockDir(lock);
+		assert.equal(existsSync(lock), false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

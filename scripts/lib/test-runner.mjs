@@ -7,7 +7,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, relative, sep } from "node:path";
 import { topologicalBuildOrder } from "./build-order.mjs";
@@ -520,6 +520,36 @@ export function breakStaleLock(ws, token) {
 }
 
 /**
+ * Remove a legacy lock *directory* without ever touching a file lock that a
+ * competing process put in its place: entries are removed by path *inside*
+ * the directory (a no-op once `lock` is a file), and the final `rmdirSync`
+ * refuses a non-directory (ENOTDIR) atomically.
+ *
+ * @param {string} lock
+ */
+export function removeLegacyLockDir(lock) {
+	let entries;
+	try {
+		entries = readdirSync(lock);
+	} catch (err) {
+		if (isCode(err, "ENOENT") || isCode(err, "ENOTDIR")) return;
+		throw err;
+	}
+	for (const e of entries) {
+		try {
+			rmSync(join(lock, e), { recursive: true, force: true });
+		} catch (err) {
+			if (!isCode(err, "ENOTDIR")) throw err;
+		}
+	}
+	try {
+		rmdirSync(lock);
+	} catch (err) {
+		if (!["ENOENT", "ENOTDIR", "ENOTEMPTY", "EEXIST"].some((c) => isCode(err, c))) throw err;
+	}
+}
+
+/**
  * Acquire the workspace build lock, blocking (synchronously) while a live
  * process holds it. A lock left by a dead (or unidentifiable) owner is broken.
  *
@@ -548,7 +578,7 @@ export function acquireBuildLock(ws) {
 			} catch (err) {
 				// A pre-existing lock *directory* (older runner layout) is ownerless.
 				if (!isCode(err, "EISDIR")) throw err;
-				rmSync(lock, { recursive: true, force: true });
+				removeLegacyLockDir(lock);
 				continue;
 			}
 			if (held === undefined) continue; // released meanwhile

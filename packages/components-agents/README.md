@@ -30,7 +30,7 @@ the project's own components in the palette and template chooser. The pack is
 | Senior · Code Review | `senior:code-review` | |
 | Principal · Architect | `principal:architecture` | |
 | Junior · Implement | `junior:implement` | |
-| Decider · Approve | `decider:approve` | Stamps `io.nanobpm.agentTask.protocol = decide`, so a decide worker serves it (see below) |
+| Decider · Approve | `decider:approve` | Stamps `io.nanobpm.agentTask.protocol = decide`, the worker must still run a `protocol: decide` profile (see below) |
 | Agent Task | dropdown: `principal` / `senior` / `junior` / `decider` | Generic, pick a rank |
 | Agent Task · Custom job type | any `rank`, `rank:cap`, `rank:cap1+cap2` | Escape hatch for job types the named set does not cover |
 
@@ -82,6 +82,28 @@ as the **decision JSON document** (e.g. `{"question": "Approve?", "options":
 evidence goes in **Decision state** (`decisionState`). The job completes with
 `decision: { answers, model, attempts }`, which the output maps into the result
 variable (`= decision`).
+
+**Serve `decider:approve` with a `protocol: decide` worker profile.** The worker
+picks its protocol from its profile (or the equivalent environment override),
+not from the job: the template's `io.nanobpm.agentTask.protocol = decide` header
+only steers `c8ctl nano work --auto` enrolment. A profile without a protocol
+defaults to `pipe`, so if you start a non-decide profile explicitly
+(`c8ctl nano work <profile>`) against `decider:approve`, the worker runs an agent
+loop on the decision JSON and never returns a `decision`. The profile also
+needs a harness `command` (the worker rejects a profile without one) and the
+`approve` capability (the worker derives its job types from `rank` ×
+`capabilities`, so `decider` alone does not subscribe to `decider:approve`).
+A minimal decider profile looks like:
+
+```yaml
+# a decider worker profile
+rank: decider
+protocol: decide
+command: <your decide harness command>
+capabilities: [approve]
+```
+
+Then start it with `c8ctl nano work <that-profile>`.
 
 ## Worked example: a review process
 

@@ -128,10 +128,13 @@ for (const transport of ["falcon", "rest"] as const) {
     // Boxed: resolving a deferred with the stop promise itself would adopt (await) it.
     const selfStopCalled = deferred<{ stopping: Promise<void> }>();
 
+    const transportLogs: string[] = [];
     const engine = await createOcaEngineClient({
       restAddress: `http://127.0.0.1:${realEngine.port}/v2`,
       transport,
-      log: () => {},
+      log: (_level, msg) => {
+        transportLogs.push(msg);
+      },
     });
     const host = createNodeHost({ cwd: dir, log: () => {} });
     const app = await createUrbanApp({
@@ -169,6 +172,21 @@ for (const transport of ["falcon", "rest"] as const) {
       // 2. A second handler stops the app from inside itself (reentrant stop) …
       await engine.createInstance({ processDefinitionId: `shutdown_self_${suffix}`, variables: {} });
       const { stopping: selfStop } = await within(selfStopCalled.promise, 20_000, "the self-stopping handler's activation");
+      // Both workers must have bound the requested transport (the SDK may otherwise fall back to
+      // REST silently, and the Falcon case would not exercise Falcon unsubscribe/drain timing).
+      for (const jobType of ["shutdown.long", "shutdown.self"]) {
+        const prefix = `worker ${jobType} transport: `;
+        const reportDeadline = Date.now() + 5_000;
+        let reported: string | undefined;
+        while (reported === undefined && Date.now() < reportDeadline) {
+          reported = transportLogs.find((l) => l.startsWith(prefix))?.slice(prefix.length);
+          if (reported === undefined) await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(reported, transport, `worker ${jobType} must run over ${transport}`);
+      }
+      // Retained so we can prove stop() actually closed SQLite, not merely dropped the reference.
+      const dataBeforeStop = app.data;
+      assert.ok(dataBeforeStop, "the data layer is open while the app runs");
       // 3. … and an external stop overlaps it.
       externalStop = app.stop();
 
@@ -185,7 +203,8 @@ for (const transport of ["falcon", "rest"] as const) {
       await within(externalStop, 30_000, "the external stop()");
       await within(selfStop, 30_000, "the self-stop");
       assert.equal(await within(selfStopOutcome.promise, 30_000, "the self-stopping handler"), "ok");
-      assert.equal(app.data, undefined, "the data layer is closed once stop() settles");
+      assert.equal(app.data, undefined, "the data layer is released once stop() settles");
+      assert.throws(() => dataBeforeStop.repo("task").all(), "the SQLite connection is closed once stop() settles");
 
       // The parked handler's completion reached the engine before the transport closed.
       const deadline = Date.now() + 20_000;
@@ -199,8 +218,9 @@ for (const transport of ["falcon", "rest"] as const) {
       assert.equal(state, "COMPLETED", `the parked job must complete (engine log:\n${realEngine.log})`);
     } finally {
       gate.resolve();
-      if (externalStop) await externalStop.catch(() => {});
-      await app.stop().catch(() => {});
+      // Bounded: a deadlocked shutdown must not hang cleanup past the targeted failure report.
+      if (externalStop) await within(externalStop, 30_000, "cleanup: the external stop()").catch(() => {});
+      await within(app.stop(), 30_000, "cleanup: stop()").catch(() => {});
       await observer.close();
       Reflect.deleteProperty(globalThis, PROBE);
       await rm(dir, { recursive: true, force: true });

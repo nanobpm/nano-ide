@@ -162,6 +162,8 @@ export type {
   CliAudience,
   CliExtension,
   CliProjection,
+  CliTable,
+  CliTableColumn,
 } from "../openapi/spec.ts";
 
 // The registry of all derivers (for discovery / IDE migration).

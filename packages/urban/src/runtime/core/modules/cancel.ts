@@ -31,7 +31,9 @@ export interface CancelInstanceResult {
   ok: boolean;
   processInstanceKey: string;
   /** The instance state as read back from the engine after the cancel attempt.
-   *  `"gone"` means the engine has no record of the key (already cleaned up / never existed). */
+   *  `SUSPENDED` is non-terminal: a failed cancel that reads back `SUSPENDED` reports `ok: false`
+   *  (like `ACTIVE`) and records nothing. `"gone"` means the engine has no record of the key
+   *  (already cleaned up / never existed). */
   state: CancelInstanceState;
   /** 1 when the immediate reconcile recorded the terminal source into the canonical instance-state
    *  projection (so the derived terminal status edge reflects it at once), else 0. */
@@ -52,7 +54,8 @@ type CancelApi = Pick<AppApi, "engine" | "data" | "log">;
  *  - `cancelInstance` throws but the instance reads back positively terminal (TERMINATED/COMPLETED)
  *    → the cancel was effectively idempotent; treat as success. A TERMINATED read records a terminal
  *    source here; a COMPLETED read intentionally records nothing.
- *  - `cancelInstance` throws and the read is NOT positively terminal — still ACTIVE, or "gone"
+ *  - `cancelInstance` throws and the read is NOT positively terminal — still ACTIVE, SUSPENDED
+ *    (paused, non-terminal), or "gone"
  *    (absent from the read model, which after an engine restart can transiently lack a live
  *    instance) → an honest failure: report it and do NOT record anything (the instance may still be
  *    running). A throw is not a committed cancel, and absence from the read model is not proof of

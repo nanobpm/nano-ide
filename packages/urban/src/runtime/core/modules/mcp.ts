@@ -547,7 +547,7 @@ function buildDebugTools(app: AppApi): DebugTool[] {
     {
       name: `${DEBUG_PREFIX}search_process_instances`,
       description:
-        "Engine truth: search process instances by key, BPMN process id (processDefinitionId, any version), and/or lifecycle state.",
+        `Engine truth: search process instances by key, BPMN process id (processDefinitionId, any version), and/or lifecycle state (${PROCESS_INSTANCE_STATES.join("/")} — SUSPENDED is a paused, non-terminal state).`,
       inputSchema: {
         type: "object",
         properties: {

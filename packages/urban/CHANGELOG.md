@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.110.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.109.0...@nanobpm/urban-0.110.0) (2026-12-20)
+
+
+### Features
+
+* **urban:** accept x-cli.table.columns in parseCliExtension ([#762](https://github.com/nanobpm/nano-ide/issues/762)) ([894a307](https://github.com/nanobpm/nano-ide/commit/894a3074371af5265feb881d64c66705fb6decff)), closes [#703](https://github.com/nanobpm/nano-ide/issues/703)
+
 ## [0.109.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.108.0...@nanobpm/urban-0.109.0) (2026-12-20)
 
 

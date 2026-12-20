@@ -865,6 +865,31 @@ test("EngineClient seam: process-instance/user-task/variable searches take gener
       [[keys[1], "label", '"item-2"']],
       "a generated VariableFilter `value` selector reaches the read-model engine",
     );
+
+    // Logical-OR (`$or`, issue #732): alternative groups of nested field filters must reach the
+    // read-model engine for each search*Page op that the spec gives an `$or` member.
+    const orInstances = await engine.searchProcessInstancesPage({
+      filter: {
+        processDefinitionId: "paged_review",
+        $or: [{ processInstanceKey: keys[0] ?? "" }, { processInstanceKey: keys[2] ?? "" }],
+      },
+    });
+    assert.deepEqual(
+      orInstances.items.map((p) => p.processInstanceKey).sort(),
+      [keys[0], keys[2]].sort(),
+      "a process-instance `$or` filter reaches the read-model engine",
+    );
+    const orTasks = await engine.searchUserTasksPage({
+      filter: {
+        state: "CREATED",
+        $or: [{ processInstanceKey: keys[1] ?? "" }, { processInstanceKey: { $in: [keys[2] ?? ""] } }],
+      },
+    });
+    assert.deepEqual(
+      orTasks.items.map((t) => t.processInstanceKey).sort(),
+      [keys[1], keys[2]].sort(),
+      "a user-task `$or` filter (with nested advanced operators) reaches the read-model engine",
+    );
   } finally {
     await engine.close();
   }

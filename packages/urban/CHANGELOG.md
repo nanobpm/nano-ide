@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.109.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.108.0...@nanobpm/urban-0.109.0) (2026-12-20)
+
+
+### Features
+
+* **urban-testkit:** assert SUSPENDED instances via engine-testkit isSuspended ([#758](https://github.com/nanobpm/nano-ide/issues/758)) ([8123e26](https://github.com/nanobpm/nano-ide/commit/8123e26d332f32d647ceb627c33c36a6c7650388))
+
 ## [0.108.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.6...@nanobpm/urban-0.108.0) (2026-12-19)
 
 

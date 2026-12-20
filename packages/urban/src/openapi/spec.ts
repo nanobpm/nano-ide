@@ -460,9 +460,66 @@ export interface CliExtension {
   positional: string[];
   /** Alternative command paths (each a kebab-case word list), e.g. `[["feature", "start"]]`. */
   aliases: string[][];
+  /** Table-rendering hint for list/status output (camunda/d8ctl#44). Absent = the CLI decides. */
+  table?: CliTable;
 }
 
-const CLI_KEYS: readonly string[] = ["command", "exclude", "audience", "positional", "aliases"];
+/** One `x-cli.table.columns` entry, normalised: the authoring shorthand `"a.b"` becomes
+ *  `{ path: "a.b" }`. `path` is a dotted field path into each result row; `header` an optional
+ *  display label (a CLI derives one from `path` when absent). */
+export interface CliTableColumn {
+  path: string;
+  header?: string;
+}
+
+/** The parsed `x-cli.table` hint. `columns` is non-empty with unique paths. */
+export interface CliTable {
+  columns: CliTableColumn[];
+}
+
+const CLI_KEYS: readonly string[] = ["command", "exclude", "audience", "positional", "aliases", "table"];
+const CLI_TABLE_KEYS: readonly string[] = ["columns"];
+const CLI_COLUMN_KEYS: readonly string[] = ["path", "header"];
+const DOTTED_PATH = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
+
+function assertKnownKeys(rec: Record<string, unknown>, allowed: readonly string[], where: string): void {
+  for (const key of Object.keys(rec)) {
+    if (!allowed.includes(key)) {
+      throw new Error(`${where}: unknown key "${key}" (allowed: ${allowed.join(", ")})`);
+    }
+  }
+}
+
+function parseDottedPath(v: unknown, where: string): string {
+  if (typeof v !== "string" || !DOTTED_PATH.test(v)) {
+    throw new Error(`${where}: ${JSON.stringify(v)} is not a dotted path (expected ${DOTTED_PATH})`);
+  }
+  return v;
+}
+
+function parseCliTable(v: unknown, where: string): CliTable {
+  if (!isRecord(v)) throw new Error(`${where}: must be an object`);
+  assertKnownKeys(v, CLI_TABLE_KEYS, where);
+  const raw = v.columns;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`${where}.columns: must be a non-empty array of dotted paths or { path, header } objects`);
+  }
+  const columns = raw.map((c, i): CliTableColumn => {
+    const at = `${where}.columns[${i}]`;
+    if (!isRecord(c)) return { path: parseDottedPath(c, at) };
+    assertKnownKeys(c, CLI_COLUMN_KEYS, at);
+    const path = parseDottedPath(c.path, `${at}.path`);
+    if (c.header === undefined) return { path };
+    if (typeof c.header !== "string" || c.header.length === 0) {
+      throw new Error(`${at}.header: must be a non-empty string`);
+    }
+    return { path, header: c.header };
+  });
+  const paths = columns.map((c) => c.path);
+  const dup = paths.find((p, i) => paths.indexOf(p) !== i);
+  if (dup !== undefined) throw new Error(`${where}.columns: duplicate path "${dup}"`);
+  return { columns };
+}
 const CLI_AUDIENCES: readonly CliAudience[] = ["operator"];
 const KEBAB_WORD = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -487,7 +544,8 @@ function parseCommandWords(v: unknown, where: string): string[] {
  * `undefined` when the extension is absent; throws a `where`-qualified error (e.g.
  * `paths./features.post.x-cli.command[1]: …`) on unknown keys, a `command` that is not a non-empty
  * array of kebab-case words (required unless `exclude: true`), a non-boolean `exclude`, an unknown
- * `audience`, a non-string-array `positional`, or malformed `aliases`. Cross-operation uniqueness
+ * `audience`, a non-string-array `positional`, malformed `aliases`, or a malformed `table` (its
+ * `columns` must be a non-empty array of unique dotted paths or `{ path, header? }` objects). Cross-operation uniqueness
  * of command paths is enforced by the walker ({@link collectOperations}).
  *
  * Default when ABSENT: a CLI derives names itself; an operation that `x-mcp` excludes and that has
@@ -496,11 +554,7 @@ function parseCommandWords(v: unknown, where: string): string[] {
 export function parseCliExtension(ext: unknown, where = "x-cli"): CliExtension | undefined {
   if (ext === undefined) return undefined;
   if (!isRecord(ext)) throw new Error(`${where}: must be an object`);
-  for (const key of Object.keys(ext)) {
-    if (!CLI_KEYS.includes(key)) {
-      throw new Error(`${where}: unknown key "${key}" (allowed: ${CLI_KEYS.join(", ")})`);
-    }
-  }
+  assertKnownKeys(ext, CLI_KEYS, where);
   if (ext.exclude !== undefined && typeof ext.exclude !== "boolean") {
     throw new Error(`${where}.exclude: must be a boolean`);
   }
@@ -535,6 +589,7 @@ export function parseCliExtension(ext: unknown, where = "x-cli"): CliExtension |
     ...(ext.audience !== undefined && isCliAudience(ext.audience) ? { audience: ext.audience } : {}),
     positional,
     aliases,
+    ...(ext.table !== undefined ? { table: parseCliTable(ext.table, `${where}.table`) } : {}),
   };
 }
 

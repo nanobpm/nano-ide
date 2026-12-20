@@ -52,7 +52,47 @@ test("parseCliExtension: exclude: true makes command optional", () => {
   assert.deepEqual(parseCliExtension({ exclude: true }), { command: [], exclude: true, positional: [], aliases: [] });
 });
 
+test("parseCliExtension: table columns accept dotted paths and { path, header } objects, normalised", () => {
+  assert.deepEqual(
+    parseCliExtension({
+      command: ["status"],
+      table: { columns: ["prKey", "merge.effective", { path: "openEscalation.kind", header: "Escalation" }, { path: "updatedAt" }] },
+    }),
+    {
+      command: ["status"],
+      exclude: false,
+      positional: [],
+      aliases: [],
+      table: {
+        columns: [
+          { path: "prKey" },
+          { path: "merge.effective" },
+          { path: "openEscalation.kind", header: "Escalation" },
+          { path: "updatedAt" },
+        ],
+      },
+    },
+  );
+});
+
+test("collectOperations exposes x-cli.table on op.cli", () => {
+  const ops = collectOperations(
+    docWith({ "/s": { operationId: "s", "x-cli": { command: ["status"], table: { columns: ["a.b"] } } } }),
+  );
+  assert.deepEqual(ops[0].cli?.table, { columns: [{ path: "a.b" }] });
+});
+
 const errors: [string, unknown, RegExp][] = [
+  ["non-object table", { command: ["a"], table: ["x"] }, /^Error: w\.table: must be an object/],
+  ["unknown table key", { command: ["a"], table: { columns: ["x"], sort: "x" } }, /^Error: w\.table: unknown key "sort"/],
+  ["missing columns", { command: ["a"], table: {} }, /^Error: w\.table\.columns: must be a non-empty array/],
+  ["empty columns", { command: ["a"], table: { columns: [] } }, /^Error: w\.table\.columns: must be a non-empty array/],
+  ["bad column path", { command: ["a"], table: { columns: ["a..b"] } }, /^Error: w\.table\.columns\[0\]: "a\.\.b" is not a dotted path/],
+  ["non-string column", { command: ["a"], table: { columns: [1] } }, /^Error: w\.table\.columns\[0\]: 1 is not a dotted path/],
+  ["object column bad path", { command: ["a"], table: { columns: [{ path: "" }] } }, /^Error: w\.table\.columns\[0\]\.path: "" is not a dotted path/],
+  ["object column bad header", { command: ["a"], table: { columns: [{ path: "x", header: 3 }] } }, /^Error: w\.table\.columns\[0\]\.header: must be a non-empty string/],
+  ["object column unknown key", { command: ["a"], table: { columns: [{ path: "x", width: 3 }] } }, /^Error: w\.table\.columns\[0\]: unknown key "width"/],
+  ["duplicate column", { command: ["a"], table: { columns: ["x", { path: "x" }] } }, /^Error: w\.table\.columns: duplicate path "x"/],
   ["non-object", ["start"], /^Error: w: must be an object/],
   ["unknown key", { command: ["a"], verb: "x" }, /^Error: w: unknown key "verb"/],
   ["missing command", {}, /^Error: w\.command: must be a non-empty array/],

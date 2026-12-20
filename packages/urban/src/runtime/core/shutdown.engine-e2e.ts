@@ -169,11 +169,10 @@ for (const transport of ["falcon", "rest"] as const) {
       });
       await within(longStarted.promise, 20_000, "the long handler's activation");
 
-      // 2. A second handler stops the app from inside itself (reentrant stop) …
-      await engine.createInstance({ processDefinitionId: `shutdown_self_${suffix}`, variables: {} });
-      const { stopping: selfStop } = await within(selfStopCalled.promise, 20_000, "the self-stopping handler's activation");
       // Both workers must have bound the requested transport (the SDK may otherwise fall back to
       // REST silently, and the Falcon case would not exercise Falcon unsubscribe/drain timing).
+      // Collected BEFORE any stop begins: the SDK's transport report polls only live workers, so a
+      // stop that unsubscribes a worker first would suppress its report.
       for (const jobType of ["shutdown.long", "shutdown.self"]) {
         const prefix = `worker ${jobType} transport: `;
         const reportDeadline = Date.now() + 5_000;
@@ -184,6 +183,9 @@ for (const transport of ["falcon", "rest"] as const) {
         }
         assert.equal(reported, transport, `worker ${jobType} must run over ${transport}`);
       }
+      // 2. A second handler stops the app from inside itself (reentrant stop) …
+      await engine.createInstance({ processDefinitionId: `shutdown_self_${suffix}`, variables: {} });
+      const { stopping: selfStop } = await within(selfStopCalled.promise, 20_000, "the self-stopping handler's activation");
       // Retained so we can prove stop() actually closed SQLite, not merely dropped the reference.
       const dataBeforeStop = app.data;
       assert.ok(dataBeforeStop, "the data layer is open while the app runs");

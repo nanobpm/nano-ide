@@ -588,6 +588,24 @@ test("searchProcessInstances filters by keys ($in) + state with a matching page 
   ]);
 });
 
+test("searchProcessInstances forwards every PROCESS_INSTANCE_STATES value as the engine state filter (issue #747)", async () => {
+  const seen: unknown[] = [];
+  const client = fakeSdkClient({
+    searchProcessInstances: async (input) => {
+      seen.push(input);
+      return { items: [] };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  for (const state of PROCESS_INSTANCE_STATES) {
+    await engine.searchProcessInstances({ state });
+  }
+  assert.deepEqual(
+    seen,
+    PROCESS_INSTANCE_STATES.map((state) => ({ filter: { state } })),
+  );
+});
+
 test("searchProcessInstances with no keys sends no key filter and no page cap", async () => {
   let seenInput: unknown;
   const client = fakeSdkClient({

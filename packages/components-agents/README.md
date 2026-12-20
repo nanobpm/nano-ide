@@ -89,13 +89,18 @@ not from the job: the template's `io.nanobpm.agentTask.protocol = decide` header
 only steers `c8ctl nano work --auto` enrolment. A profile without a protocol
 defaults to `pipe`, so if you start a non-decide profile explicitly
 (`c8ctl nano work <profile>`) against `decider:approve`, the worker runs an agent
-loop on the decision JSON and never returns a `decision`. A minimal decider
-profile looks like:
+loop on the decision JSON and never returns a `decision`. The profile also
+needs a harness `command` (the worker rejects a profile without one) and the
+`approve` capability (the worker derives its job types from `rank` ×
+`capabilities`, so `decider` alone does not subscribe to `decider:approve`).
+A minimal decider profile looks like:
 
 ```yaml
 # a decider worker profile
 rank: decider
 protocol: decide
+command: <your decide harness command>
+capabilities: [approve]
 ```
 
 Then start it with `c8ctl nano work <that-profile>`.

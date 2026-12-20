@@ -1945,8 +1945,8 @@ test("spec-coverage guard: searchAgentInstanceHistoryPage forwards every generat
   assert.deepEqual(Object.keys(seen ?? {}).sort(), [...props].sort());
 });
 
-/** Every *field* property of a generated filter type, following its intersections
- *  (`ProcessInstanceFilter = ProcessInstanceFilterFields & { $or? }` →
+/** Every property of a generated filter type — fields AND the logical-OR `$or` member — following
+ *  its intersections (`ProcessInstanceFilter = ProcessInstanceFilterFields & { $or? }` →
  *  `BaseProcessInstanceFilterFields & { … }`), so a composite spec filter is enumerated whole. */
 async function generatedFilterProperties(typeName: string): Promise<string[]> {
   const { readFile } = await import("node:fs/promises");
@@ -1958,7 +1958,7 @@ async function generatedFilterProperties(typeName: string): Promise<string[]> {
     assert.notEqual(start, -1, `generated type ${name} not found`);
     const decl = source.slice(start + head.length, source.indexOf("\n};", start));
     const bases = [...decl.matchAll(/^(\w+) & /gm)].map((m) => m[1] ?? "");
-    const own = [...decl.matchAll(/^ {4}(\w+)\?:/gm)].map((m) => m[1] ?? "");
+    const own = [...decl.matchAll(/^ {4}([\w$]+)\?:/gm)].map((m) => m[1] ?? "");
     return [...bases.flatMap(collect), ...own];
   };
   const props = [...new Set(collect(typeName))];
@@ -1972,14 +1972,14 @@ for (const { op, typeName, expected, run } of [
   {
     op: "searchProcessInstancesPage",
     typeName: "ProcessInstanceFilter",
-    expected: ["processDefinitionKey", "startDate", "hasIncident", "parentProcessInstanceKey"],
+    expected: ["processDefinitionKey", "startDate", "hasIncident", "parentProcessInstanceKey", "$or"],
     run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
       engine.searchProcessInstancesPage({ filter }),
   },
   {
     op: "searchUserTasksPage",
     typeName: "UserTaskFilter",
-    expected: ["assignee", "candidateGroup", "dueDate", "processInstanceKey"],
+    expected: ["assignee", "candidateGroup", "dueDate", "processInstanceKey", "$or"],
     run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
       engine.searchUserTasksPage({ filter }),
   },
@@ -2006,8 +2006,19 @@ for (const { op, typeName, expected, run } of [
         searchVariables: capture,
       }),
     );
-    await run(engine, Object.fromEntries(props.map((p) => [p, { $exists: true }])));
+    // `$or` (issue #732) carries alternative groups of nested FIELD filters; every other property
+    // gets an advanced-operator value. The whole filter must reach the wire verbatim.
+    const fields = props.filter((p) => p !== "$or");
+    const filter: Record<string, unknown> = Object.fromEntries(fields.map((p) => [p, { $exists: true }]));
+    if (props.includes("$or")) {
+      filter.$or = [
+        Object.fromEntries(fields.map((p) => [p, { $exists: true }])),
+        { [fields[0] ?? ""]: { $exists: false } },
+      ];
+    }
+    await run(engine, filter);
     assert.deepEqual(Object.keys(seen ?? {}).sort(), [...props].sort());
+    assert.deepEqual(seen, filter, `${op} forwards the filter (including any $or groups) verbatim`);
   });
 }
 

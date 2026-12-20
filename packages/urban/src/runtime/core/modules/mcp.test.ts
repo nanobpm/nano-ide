@@ -898,6 +898,25 @@ test("urban_debug_instance_state returns engine truth for a live (ACTIVE) instan
   assert.deepEqual(state, { processInstanceKey: "pi-7", state: "ACTIVE", waitingOnHuman: false });
 });
 
+test("urban_debug_instance_state returns every engine process-instance state unchanged (incl. SUSPENDED)", async () => {
+  for (const engineState of PROCESS_INSTANCE_STATES) {
+    const snapshot: ProcessInstanceSnapshot = { processInstanceKey: "pi-7", state: engineState };
+    const engine = fakeEngine({
+      searchProcessInstances: async () => [snapshot],
+      openUserTasks: async () => [],
+    });
+    const { router } = buildHarness({ engine });
+    const session = await connect(router);
+
+    const call = await rpc(router, session, "tools/call", {
+      name: "urban_debug_instance_state",
+      arguments: { processInstanceKey: "pi-7" },
+    });
+    const state = JSON.parse(toolContentText(call.result));
+    assert.equal(state.state, engineState, `state ${engineState} must round-trip through the tool`);
+  }
+});
+
 test("urban_debug_instance_state reports waitingOnHuman from open user tasks", async () => {
   const snapshot: ProcessInstanceSnapshot = { processInstanceKey: "pi-7", state: "ACTIVE" };
   const engine = fakeEngine({

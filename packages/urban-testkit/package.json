@@ -51,7 +51,7 @@
   },
   "dependencies": {
     "@nanobpm/ai-assert": "^0.1.0",
-    "@nanobpm/engine-testkit": "^0.1.2",
+    "@nanobpm/engine-testkit": "^0.2.0",
     "@nanobpm/engine-wasm": "^0.24.1",
     "yaml": "^2.9.0"
   },

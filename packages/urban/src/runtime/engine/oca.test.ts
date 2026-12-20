@@ -143,6 +143,10 @@ async function startStub(jobs: StubJob[] = [], failFirstSearches = 0): Promise<S
   // Record the Falcon upgrade's headers, then refuse it: `auto` must fall back to REST.
   server.on("upgrade", (req, socket) => {
     upgrades.push(req.headers);
+    // An upgraded socket is handed over raw, with no `error` listener: a client that resets
+    // the connection after reading the refusal (or on engine.close()) emits ECONNRESET here,
+    // which would surface as an uncaught exception failing whichever test is running.
+    socket.on("error", () => {});
     socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

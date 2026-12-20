@@ -124,6 +124,20 @@ test("hasCompleted passes for a COMPLETED instance and fails otherwise", async (
   });
 });
 
+test("isSuspended fails for a non-suspended instance, naming both states", async () => {
+  await withApp(async (app) => {
+    await app.engine.deployResources([
+      { name: "sus.bpmn", content: serviceProcess("sus", "sus.work"), contentType: "application/bpmn+xml" },
+    ]);
+    const { processInstanceKey } = await app.engine.createInstance({ processDefinitionId: "sus" });
+
+    expectFailure(() => assertThatInstance(app, processInstanceKey).isSuspended(), [
+      "SUSPENDED",
+      "ACTIVE",
+    ]);
+  });
+});
+
 test("isTerminated passes for a cancelled instance and fails otherwise", async () => {
   await withApp(async (app) => {
     await app.engine.deployResources([

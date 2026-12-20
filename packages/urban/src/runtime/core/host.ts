@@ -351,6 +351,8 @@ export interface CreatedProcessInstance extends ProcessDefinitionIdentity {
 /** A single process instance's lifecycle snapshot returned by {@link EngineClient.searchProcessInstances}. */
 export interface ProcessInstanceSnapshot extends ProcessDefinitionIdentity {
   readonly processInstanceKey: string;
+  /** Lifecycle state — see {@link PROCESS_INSTANCE_STATES}. `COMPLETED`/`TERMINATED` are terminal;
+   *  `ACTIVE` and `SUSPENDED` (paused by the engine) are not. */
   readonly state: ProcessInstanceState;
   /** The key of this instance's *immediate* parent process instance — the caller that instantiated
    *  it as a native child (a `<bpmn:callActivity>`). `undefined` for a top-level (root) instance,

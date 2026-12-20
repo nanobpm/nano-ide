@@ -85,7 +85,8 @@ jobs:
   # The oca-js engine client (issue #726) against a REAL Nano BPM engine: native Falcon
   # deploy → start → a worker completes the job → clean shutdown, over auto/falcon/rest
   # transports, and the Falcon upgrade's auth (BEARER, BASIC, OAUTH) through an auth-gating
-  # proxy. The engine binary is the prebuilt one c8ctl-plugin-nano ships for linux-x64,
+  # proxy; and reentrant/overlapping app shutdown (a self-stop racing an external stop) with a
+  # handler in flight over the real transport (issue #735). The engine binary is the prebuilt one c8ctl-plugin-nano ships for linux-x64,
   # pinned here. Run locally: NANO_ENGINE_BIN=<binary> npm run test:engine-e2e -w packages/urban
   engine-e2e:
     runs-on: ubuntu-latest

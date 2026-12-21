@@ -35,6 +35,7 @@ import {
   userTaskSearchRequest,
   variableSearchRequest,
   type ProcessInstanceFilter,
+  type RegisterWorkerOptions,
   type ProcessInstanceSearchQuery,
   type UserTaskSearchFilter,
   type UserTaskSearchQuery,
@@ -246,6 +247,8 @@ interface RegisteredWorker {
   /** When set, a job surfaces only this subset of variables (mirrors the live
    *  SDK adapter's `fetchVariables`, which the engine applies server-side). */
   readonly fetchVariables?: readonly string[];
+  /** Completion-failure hook (issue #769), mirroring the live SDK adapter's seam. */
+  readonly onCompleteFailure?: RegisterWorkerOptions["onCompleteFailure"];
 }
 
 /** Per-handler async-context payload (see {@link WasmEngineClient.close}/`#track`/`#handlerContext`):
@@ -1180,7 +1183,7 @@ export class WasmEngineClient implements EngineClient {
   async registerWorker(
     jobType: string,
     handler: JobHandler,
-    options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
+    options?: RegisterWorkerOptions,
   ): Promise<WorkerSubscription> {
     return this.#op(async () => {
       // Gate registration on the same live-engine boundary every other public op uses (No Drift
@@ -1196,6 +1199,7 @@ export class WasmEngineClient implements EngineClient {
         maxParallelJobs: options?.maxParallelJobs ?? DEFAULT_MAX_JOBS,
         timeoutMs: options?.timeoutMs,
         fetchVariables: options?.fetchVariables,
+        onCompleteFailure: options?.onCompleteFailure,
       });
       // A freshly-registered worker picks up any jobs already waiting for its type — unless a
       // {@link deferDrains} scope is open, which owes one drain on exit instead (issue #720: a
@@ -1815,7 +1819,24 @@ export class WasmEngineClient implements EngineClient {
       // is guarded categorically by the `#liveEngine` accessor, which throws after `free()`; this
       // narrow `#freed` return only silences the job's own final `completeJob`.)
       if (this.#freed) return;
-      this.#engine.completeJob(jobKey, JSON.stringify(out ?? {}));
+      try {
+        this.#engine.completeJob(jobKey, JSON.stringify(out ?? {}));
+      } catch (completeErr) {
+        // Completion-failure seam (issue #769): surface the failure to the worker's hook exactly
+        // like the live SDK adapter (job, HTTP status — none here — and cause), isolating a
+        // throwing hook so it can never change the outcome; then fall through to the existing
+        // error→completion mapping below.
+        const hook = worker.onCompleteFailure;
+        if (hook) {
+          try {
+            await hook({ job, status: undefined, cause: completeErr });
+          } catch {
+            // A hook error is swallowed by contract (see RegisterWorkerOptions.onCompleteFailure).
+          }
+        }
+        if (this.#freed) return;
+        throw completeErr;
+      }
     } catch (err) {
       // Same guard on the failure path: a handler that entered close() and then threw has no live
       // engine to fail the job against. (Only a handler parked INSIDE close() can run past `free()`:

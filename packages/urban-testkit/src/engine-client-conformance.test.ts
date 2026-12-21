@@ -947,3 +947,37 @@ test("EngineClient seam: a client-side parent/root selector pages the FILTERED r
     await engine.close();
   }
 });
+
+for (const [label, hookThrows] of [
+  ["invokes the hook with the job and cause", false],
+  ["isolates a throwing hook", true],
+] as const) {
+  test(`EngineClient seam (WASM): onCompleteFailure ${label} when completion fails (issue #769)`, async () => {
+    const engine = await createWasmEngineClient();
+    const original = TestEngine.prototype.completeJob;
+    const failure = new Error("complete rejected");
+    TestEngine.prototype.completeJob = function () {
+      throw failure;
+    };
+    try {
+      await engine.deployResources([
+        { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+      ]);
+      const seen: { jobKey: string; status: number | undefined; cause: unknown }[] = [];
+      await engine.registerWorker("work", () => ({ done: true }), {
+        onCompleteFailure: ({ job, status, cause }) => {
+          seen.push({ jobKey: job.jobKey, status, cause });
+          if (hookThrows) throw new Error("hook boom");
+        },
+      });
+      await engine.createInstance({ processDefinitionId: "incident_repair" });
+      assert.ok(seen.length > 0, "the hook saw the completion failure");
+      assert.ok(seen[0].jobKey.length > 0);
+      assert.equal(seen[0].status, undefined);
+      assert.equal(seen[0].cause, failure);
+    } finally {
+      TestEngine.prototype.completeJob = original;
+      await engine.close();
+    }
+  });
+}

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.112.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.111.0...@nanobpm/urban-0.112.0) (2026-12-21)
+
+
+### Features
+
+* **urban:** expose a completion-failure hook (HTTP status + cause) in registerWorker ([#770](https://github.com/nanobpm/nano-ide/issues/770)) ([fae9131](https://github.com/nanobpm/nano-ide/commit/fae9131a0def06886410db3613414ff85ba778e5))
+
 ## [0.111.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban@0.110.0...@nanobpm/urban-0.111.0) (2026-12-21)
 
 

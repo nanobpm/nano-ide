@@ -44,6 +44,7 @@ export {
   bindModeToHost,
   expandEnv,
   expandEnvString,
+  isAgenticMode,
   isBindMode,
   loadManifest,
   parseManifest,
@@ -51,12 +52,15 @@ export {
   resolveBindMode,
   workerJobType,
   workerTimeoutMs,
+  AGENTIC_MODES,
   ALL_INTERFACES_HOST,
   BIND_ENV_VAR,
   LOOPBACK_HOST,
 } from "./core/manifest.ts";
 export type {
   ActionDecl,
+  AgenticConfig,
+  AgenticMode,
   AppManifest,
   BindMode,
   ChatSurface,

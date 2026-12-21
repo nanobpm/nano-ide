@@ -302,6 +302,21 @@ entry (validated as a positive integer of ms):
 }
 ```
 
+When a handler succeeds but reporting its result (`complete`) fails, the job is
+left locked for engine redelivery. Pass `onCompleteFailure` to
+`EngineClient.registerWorker` to observe that seam — it receives the job, the
+HTTP status (if any) and the raw cause, so an app can tell e.g. a 404 for a
+cancelled instance from an expired lock or a duplicate completion. A throwing
+hook is logged and swallowed:
+
+```ts
+await engine.registerWorker("svc", handler, {
+  onCompleteFailure: ({ job, status, cause }) => {
+    if (status === 404) classifyNotFound(job, cause);
+  },
+});
+```
+
 Connector-backed workers resolve the lock timeout from three sources, first
 declared wins: the pack's `defineWorker({ timeoutMs })` (authoritative runtime
 value), then the pack's `nano-ide.ext.json` worker `timeoutMs` (design-time

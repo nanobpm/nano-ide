@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PROCESS_INSTANCE_STATES } from "../core/host.ts";
+import { type CompleteFailure, PROCESS_INSTANCE_STATES } from "../core/host.ts";
 import { isRecord } from "../core/guards.ts";
 import { measuringFetch } from "./transport-metrics.ts";
 import type { HttpResponseMetrics } from "./transport-metrics.ts";
@@ -1353,6 +1353,73 @@ test("registerWorker leaves a job for redelivery when complete() fails (transpor
   assert.equal(handlerRan, true);
   assert.equal(failCalled, false);
   assert.equal(result, undefined);
+});
+
+test("registerWorker hands a complete() failure (job, HTTP status, cause) to onCompleteFailure (#769)", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client);
+  const seen: CompleteFailure[] = [];
+  await engine.registerWorker("svc", () => ({ ok: true }), {
+    onCompleteFailure: (f) => {
+      seen.push(f);
+    },
+  });
+  const cause = Object.assign(new Error("Not Found"), { response: { status: 404 } });
+  let failCalled = false;
+  const job: OcaActivatedJob = {
+    jobKey: "j404",
+    processInstanceKey: "p1",
+    elementId: "task",
+    variables: { a: 1 },
+    async complete() {
+      throw cause;
+    },
+    async fail() {
+      failCalled = true;
+    },
+  };
+  assert.equal(await client.workers[0].dispatch(job), undefined);
+  assert.equal(failCalled, false);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].status, 404);
+  assert.equal(seen[0].cause, cause);
+  assert.equal(seen[0].job.jobKey, "j404");
+  assert.equal(seen[0].job.processInstanceKey, "p1");
+  assert.equal(seen[0].job.jobType, "svc");
+});
+
+test("onCompleteFailure: status is undefined for a status-less error, and a throwing hook is swallowed", async () => {
+  const client = fakeSdkClient();
+  const logs: string[] = [];
+  const engine = new SdkEngineClient(client, (_lvl, msg) => logs.push(msg));
+  const seen: CompleteFailure[] = [];
+  await engine.registerWorker("svc", () => ({}), {
+    onCompleteFailure: async (f) => {
+      seen.push(f);
+      throw new Error("hook boom");
+    },
+  });
+  const job: OcaActivatedJob = {
+    jobKey: "j1",
+    variables: {},
+    async complete() {
+      throw new Error("socket hang up");
+    },
+    async fail() {},
+  };
+  assert.equal(await client.workers[0].dispatch(job), undefined);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].status, undefined);
+  assert.ok(logs.some((m) => m.includes("onCompleteFailure hook threw")));
+});
+
+test("onCompleteFailure is not called when complete() succeeds", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client);
+  let called = false;
+  await engine.registerWorker("svc", () => ({}), { onCompleteFailure: () => { called = true; } });
+  await client.workers[0].dispatch({ jobKey: "j1", variables: {}, async complete() { return "ok"; }, async fail() {} });
+  assert.equal(called, false);
 });
 
 test("registerWorker routes a thrown BpmnError to the engine's error()", async () => {

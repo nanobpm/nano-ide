@@ -126,6 +126,7 @@ export type {
   ProcessInstanceSnapshot,
   ProcessInstanceState,
   RegisterWorkerOptions,
+  CompleteFailure,
   SqliteDb,
   UserTaskState,
   UserTaskSummary,

@@ -276,6 +276,22 @@ export interface RegisterWorkerOptions {
   timeoutMs?: number;
   /** Restrict the variables surfaced to the handler to this subset (engine-side projection). */
   fetchVariables?: string[];
+  /** Called when the handler resolved but reporting its result to the engine (`complete`)
+   *  failed (issue #769). The job is still left locked for engine redelivery; the hook lets an
+   *  app classify the failure at the completion seam — e.g. tell a 404 for a cancelled
+   *  instance from an expired lock or a duplicate completion. A throwing/rejecting hook is
+   *  logged and swallowed: it can never crash the worker or change the redelivery outcome. */
+  onCompleteFailure?: (failure: CompleteFailure) => void | Promise<void>;
+}
+
+/** The completion failure handed to {@link RegisterWorkerOptions.onCompleteFailure}. */
+export interface CompleteFailure {
+  /** The job whose handler succeeded but whose completion failed. */
+  readonly job: EngineJob;
+  /** The HTTP status carried by the transport error, when it has one (e.g. `404`). */
+  readonly status: number | undefined;
+  /** The raw error the transport raised. */
+  readonly cause: unknown;
 }
 
 /**

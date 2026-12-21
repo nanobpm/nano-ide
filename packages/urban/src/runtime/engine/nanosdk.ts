@@ -48,6 +48,7 @@ import type {
   VariableFilter,
   VariableSearchQuery,
   VariableSummary,
+  RegisterWorkerOptions,
   WorkerSubscription,
 } from "../core/host.ts";
 import type {
@@ -1681,7 +1682,7 @@ export class SdkEngineClient implements EngineClient {
   async registerWorker(
     jobType: string,
     handler: JobHandler,
-    options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
+    options?: RegisterWorkerOptions,
   ): Promise<WorkerSubscription> {
     // Fail closed once shutdown has passed its last drain of the live set: a worker admitted
     // during the final stopAllWorkers()/close() awaits would outlive the transport, and the
@@ -1791,6 +1792,17 @@ export class SdkEngineClient implements EngineClient {
             processInstanceKey: engineJob.processInstanceKey,
             elementId: engineJob.elementId,
           });
+          const onCompleteFailure = options?.onCompleteFailure;
+          if (onCompleteFailure) {
+            try {
+              await onCompleteFailure({ job: engineJob, status: httpStatusOf(completeErr), cause: completeErr });
+            } catch (hookErr) {
+              this.log("warn", `complete ${jobType}: onCompleteFailure hook threw`, {
+                err: hookErr instanceof Error ? hookErr.message : String(hookErr),
+                jobKey: engineJob.jobKey,
+              });
+            }
+          }
           return undefined;
         }
       },

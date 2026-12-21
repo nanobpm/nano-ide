@@ -947,3 +947,106 @@ test("EngineClient seam: a client-side parent/root selector pages the FILTERED r
     await engine.close();
   }
 });
+
+for (const [label, hookThrows] of [
+  ["invokes the hook with the job and cause", false],
+  ["isolates a throwing hook", true],
+] as const) {
+  test(`EngineClient seam (WASM): onCompleteFailure ${label} when completion fails (issue #769)`, async () => {
+    const engine = await createWasmEngineClient();
+    const original = TestEngine.prototype.completeJob;
+    const failure = new Error("complete rejected");
+    TestEngine.prototype.completeJob = function () {
+      throw failure;
+    };
+    const originalFail = TestEngine.prototype.failJob;
+    let failJobCalls = 0;
+    TestEngine.prototype.failJob = function (...args: Parameters<typeof originalFail>) {
+      failJobCalls++;
+      return originalFail.apply(this, args);
+    };
+    try {
+      await engine.deployResources([
+        { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+      ]);
+      const seen: { jobKey: string; status: number | undefined; cause: unknown }[] = [];
+      await engine.registerWorker("work", () => ({ done: true }), {
+        onCompleteFailure: ({ job, status, cause }) => {
+          seen.push({ jobKey: job.jobKey, status, cause });
+          if (hookThrows) throw new Error("hook boom");
+        },
+      });
+      await engine.createInstance({ processDefinitionId: "incident_repair" });
+      assert.ok(seen.length > 0, "the hook saw the completion failure");
+      assert.ok(seen[0].jobKey.length > 0);
+      assert.equal(seen[0].status, undefined);
+      assert.equal(seen[0].cause, failure);
+      assert.equal(failJobCalls, 0, "a completion failure leaves the job locked; it never spends a retry");
+    } finally {
+      TestEngine.prototype.completeJob = original;
+      TestEngine.prototype.failJob = originalFail;
+      await engine.close();
+    }
+  });
+}
+
+test("EngineClient seam (WASM): an unserializable handler result fails the job, not the completion-failure hook (issue #769)", async () => {
+  const engine = await createWasmEngineClient();
+  const originalFail = TestEngine.prototype.failJob;
+  let failJobCalls = 0;
+  TestEngine.prototype.failJob = function (...args: Parameters<typeof originalFail>) {
+    failJobCalls++;
+    return originalFail.apply(this, args);
+  };
+  try {
+    await engine.deployResources([
+      { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    let hookCalls = 0;
+    await engine.registerWorker("work", () => ({ big: 1n }), {
+      onCompleteFailure: () => {
+        hookCalls++;
+      },
+    });
+    await engine.createInstance({ processDefinitionId: "incident_repair" });
+    assert.equal(hookCalls, 0, "a serialization failure is a handler-result error, not a completion failure");
+    assert.ok(failJobCalls > 0, "an unserializable result fails the job (spends a retry / raises an incident)");
+  } finally {
+    TestEngine.prototype.failJob = originalFail;
+    await engine.close();
+  }
+});
+
+test("EngineClient seam (WASM): an onCompleteFailure hook that awaits close() does not deadlock shutdown (issue #769)", async () => {
+  const engine = await createWasmEngineClient();
+  const original = TestEngine.prototype.completeJob;
+  TestEngine.prototype.completeJob = function () {
+    throw new Error("complete rejected");
+  };
+  let closed: Promise<void> | undefined;
+  try {
+    await engine.deployResources([
+      { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    await engine.registerWorker("work", () => ({ done: true }), {
+      onCompleteFailure: async () => {
+        closed ??= engine.close();
+        await closed;
+      },
+    });
+    await engine.createInstance({ processDefinitionId: "incident_repair" });
+    assert.ok(closed, "the hook initiated close()");
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      closed.then(() => "closed"),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), 5_000);
+      }),
+    ]);
+    clearTimeout(timer);
+    assert.equal(outcome, "closed", "close() from the hook completes without waiting on its own job");
+  } finally {
+    TestEngine.prototype.completeJob = original;
+    if (closed === undefined) await engine.close();
+  }
+});

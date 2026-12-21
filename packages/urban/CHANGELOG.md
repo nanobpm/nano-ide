@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.111.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban@0.110.0...@nanobpm/urban-0.111.0) (2026-12-21)
+
+
+### Features
+
+* **urban:** accept the agentic { mode: secure | local } manifest block ([#772](https://github.com/nanobpm/nano-ide/issues/772)) ([679da87](https://github.com/nanobpm/nano-ide/commit/679da8742d242f95af8d34041a14d35484442d00)), closes [#768](https://github.com/nanobpm/nano-ide/issues/768)
+
 ## [0.110.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.109.0...@nanobpm/urban-0.110.0) (2026-12-20)
 
 

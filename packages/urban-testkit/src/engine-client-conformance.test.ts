@@ -981,3 +981,37 @@ for (const [label, hookThrows] of [
     }
   });
 }
+
+test("EngineClient seam (WASM): an onCompleteFailure hook that awaits close() does not deadlock shutdown (issue #769)", async () => {
+  const engine = await createWasmEngineClient();
+  const original = TestEngine.prototype.completeJob;
+  TestEngine.prototype.completeJob = function () {
+    throw new Error("complete rejected");
+  };
+  let closed: Promise<void> | undefined;
+  try {
+    await engine.deployResources([
+      { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    await engine.registerWorker("work", () => ({ done: true }), {
+      onCompleteFailure: async () => {
+        closed ??= engine.close();
+        await closed;
+      },
+    });
+    await engine.createInstance({ processDefinitionId: "incident_repair" });
+    assert.ok(closed, "the hook initiated close()");
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      closed.then(() => "closed"),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), 5_000);
+      }),
+    ]);
+    clearTimeout(timer);
+    assert.equal(outcome, "closed", "close() from the hook completes without waiting on its own job");
+  } finally {
+    TestEngine.prototype.completeJob = original;
+    if (closed === undefined) await engine.close();
+  }
+});

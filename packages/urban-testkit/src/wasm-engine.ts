@@ -1829,7 +1829,10 @@ export class WasmEngineClient implements EngineClient {
         const hook = worker.onCompleteFailure;
         if (hook) {
           try {
-            await hook({ job, status: undefined, cause: completeErr });
+            // Run the hook under the same handler context as the handler itself: a hook that
+            // awaits close() must be recognised as this job's own close-awaiter and excluded from
+            // `#settleInflight()`, or shutdown would wait on the very job awaiting it (deadlock).
+            await this.#handlerContext.run(store, () => hook({ job, status: undefined, cause: completeErr }));
           } catch {
             // A hook error is swallowed by contract (see RegisterWorkerOptions.onCompleteFailure).
           }

@@ -990,6 +990,33 @@ for (const [label, hookThrows] of [
   });
 }
 
+test("EngineClient seam (WASM): an unserializable handler result fails the job, not the completion-failure hook (issue #769)", async () => {
+  const engine = await createWasmEngineClient();
+  const originalFail = TestEngine.prototype.failJob;
+  let failJobCalls = 0;
+  TestEngine.prototype.failJob = function (...args: Parameters<typeof originalFail>) {
+    failJobCalls++;
+    return originalFail.apply(this, args);
+  };
+  try {
+    await engine.deployResources([
+      { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    let hookCalls = 0;
+    await engine.registerWorker("work", () => ({ big: 1n }), {
+      onCompleteFailure: () => {
+        hookCalls++;
+      },
+    });
+    await engine.createInstance({ processDefinitionId: "incident_repair" });
+    assert.equal(hookCalls, 0, "a serialization failure is a handler-result error, not a completion failure");
+    assert.ok(failJobCalls > 0, "an unserializable result fails the job (spends a retry / raises an incident)");
+  } finally {
+    TestEngine.prototype.failJob = originalFail;
+    await engine.close();
+  }
+});
+
 test("EngineClient seam (WASM): an onCompleteFailure hook that awaits close() does not deadlock shutdown (issue #769)", async () => {
   const engine = await createWasmEngineClient();
   const original = TestEngine.prototype.completeJob;

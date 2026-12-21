@@ -1819,8 +1819,12 @@ export class WasmEngineClient implements EngineClient {
       // is guarded categorically by the `#liveEngine` accessor, which throws after `free()`; this
       // narrow `#freed` return only silences the job's own final `completeJob`.)
       if (this.#freed) return;
+      // Serialize OUTSIDE the completion-failure seam: an unserializable result (BigInt, cycle) is
+      // a handler-result error and must reach `#failFromError` (spend a retry / raise an incident),
+      // not be mistaken for an engine completion failure that leaves the job locked.
+      const payload = JSON.stringify(out ?? {});
       try {
-        this.#engine.completeJob(jobKey, JSON.stringify(out ?? {}));
+        this.#engine.completeJob(jobKey, payload);
       } catch (completeErr) {
         // Completion-failure seam (issue #769): surface the failure to the worker's hook exactly
         // like the live SDK adapter (job, HTTP status — none here — and cause), isolating a

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.14.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.13.2...@nanobpm/urban-testkit-1.14.0) (2026-12-21)
+
+
+### Features
+
+* **urban:** expose a completion-failure hook (HTTP status + cause) in registerWorker ([#770](https://github.com/nanobpm/nano-ide/issues/770)) ([fae9131](https://github.com/nanobpm/nano-ide/commit/fae9131a0def06886410db3613414ff85ba778e5))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.111.0 to ^0.112.0
+
 ## [1.13.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit@1.13.1...@nanobpm/urban-testkit-1.13.2) (2026-12-21)
 
 

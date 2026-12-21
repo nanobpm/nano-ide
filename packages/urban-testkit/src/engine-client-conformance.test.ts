@@ -959,6 +959,12 @@ for (const [label, hookThrows] of [
     TestEngine.prototype.completeJob = function () {
       throw failure;
     };
+    const originalFail = TestEngine.prototype.failJob;
+    let failJobCalls = 0;
+    TestEngine.prototype.failJob = function (...args: Parameters<typeof originalFail>) {
+      failJobCalls++;
+      return originalFail.apply(this, args);
+    };
     try {
       await engine.deployResources([
         { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
@@ -975,8 +981,10 @@ for (const [label, hookThrows] of [
       assert.ok(seen[0].jobKey.length > 0);
       assert.equal(seen[0].status, undefined);
       assert.equal(seen[0].cause, failure);
+      assert.equal(failJobCalls, 0, "a completion failure leaves the job locked; it never spends a retry");
     } finally {
       TestEngine.prototype.completeJob = original;
+      TestEngine.prototype.failJob = originalFail;
       await engine.close();
     }
   });

@@ -1824,8 +1824,9 @@ export class WasmEngineClient implements EngineClient {
       } catch (completeErr) {
         // Completion-failure seam (issue #769): surface the failure to the worker's hook exactly
         // like the live SDK adapter (job, HTTP status — none here — and cause), isolating a
-        // throwing hook so it can never change the outcome; then fall through to the existing
-        // error→completion mapping below.
+        // throwing hook so it can never change the outcome. Then RETURN, leaving the job locked
+        // for redelivery as the SDK adapter does: the handler succeeded, so routing the completion
+        // error into `#failFromError` would wrongly spend a retry (or park it as an incident).
         const hook = worker.onCompleteFailure;
         if (hook) {
           try {
@@ -1837,8 +1838,7 @@ export class WasmEngineClient implements EngineClient {
             // A hook error is swallowed by contract (see RegisterWorkerOptions.onCompleteFailure).
           }
         }
-        if (this.#freed) return;
-        throw completeErr;
+        return;
       }
     } catch (err) {
       // Same guard on the failure path: a handler that entered close() and then threw has no live

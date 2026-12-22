@@ -821,7 +821,14 @@ export function frameBreakoutPage(target: string): HttpResponse {
   const js = JSON.stringify(target).replace(/</g, "\\u003c");
   return {
     status: 200,
-    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+    // This page exists to be rendered INSIDE the frame (it is the breakout), so it owns a framing
+    // policy that lets any ancestor render it; the app-wide policy (framing.ts) honours a
+    // handler-owned `frame-ancestors`. It carries no state-changing action, only top-level links.
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": "frame-ancestors *",
+    },
     body: `<!doctype html>
 <html><head><meta charset="utf-8"><title>Sign in required</title></head>
 <body data-urban-frame-breakout>

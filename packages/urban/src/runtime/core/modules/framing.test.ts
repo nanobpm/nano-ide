@@ -57,3 +57,30 @@ test("withFramingPolicy: HTML responses get the headers, others are untouched", 
   assert.equal(own.headers?.["content-security-policy"], "frame-ancestors 'none'");
   assert.equal(own.headers?.["x-frame-options"], undefined);
 });
+
+test("valid origins with default ports or mixed-case hosts are accepted and normalized", () => {
+  const p = readFramingPolicy(manifest(), env({ [FRAMING_ENV.frameAncestors]: "https://CONSOLE.example.com:443 http://x.example.com:80/ https://y.example.com:8443" }), true);
+  assert.deepEqual(p?.sources, ["https://console.example.com", "http://x.example.com", "https://y.example.com:8443"]);
+});
+
+test("malformed manifest value types fail startup instead of being ignored", () => {
+  for (const bad of [[null], ["https://a.example.com", 3], 42, { a: 1 }]) {
+    assert.throws(() => readFramingPolicy(manifest({ frameAncestors: bad }), env({}), false), /security\.frameAncestors/, JSON.stringify(bad));
+    assert.throws(() => readFramingPolicy(manifest({ consoleOrigin: bad }), env({}), false), /security\.consoleOrigin/, JSON.stringify(bad));
+  }
+});
+
+test("a handler-owned framing policy is preserved verbatim, including its X-Frame-Options", async () => {
+  const res: HttpResponse = { status: 200, headers: { "content-type": "text/html", "content-security-policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY" }, body: "<p>" };
+  const out = await withFramingPolicy(() => res, { sources: ["'self'"] })(req);
+  assert.deepEqual(out.headers, res.headers);
+});
+
+test("the login breakout page stays renderable inside any frame under every policy", async () => {
+  const { frameBreakoutPage } = await import("./auth.ts");
+  for (const sources of [["'self'"], ["'none'"], ["https://console.example.com"]]) {
+    const out = await withFramingPolicy(() => frameBreakoutPage("/login"), { sources })(req);
+    assert.equal(out.headers?.["content-security-policy"], "frame-ancestors *");
+    assert.equal(out.headers?.["x-frame-options"], undefined);
+  }
+});

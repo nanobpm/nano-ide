@@ -126,12 +126,15 @@ from the body again.**
   the transaction cookie fails with an explicit 400 (`login transaction cookie missing: …`) naming
   the cross-site-frame cause rather than a bare state mismatch.
 * **Framing policy.** With auth enabled, every `text/html` response (pages shell, inbox, Swagger
-  UI, the break-out page) carries `Content-Security-Policy: frame-ancestors 'self'` (plus
+  UI) carries `Content-Security-Policy: frame-ancestors 'self'` (plus
   `X-Frame-Options: SAMEORIGIN`): the console embeds apps through its same-origin proxy; every
   other site is denied. `URBAN_CONSOLE_ORIGIN` / `security.consoleOrigin` adds a console served
   from another origin; `URBAN_FRAME_ANCESTORS` / `security.frameAncestors` replaces the list
   (bare http(s) origins, `'self'`, or `'none'`, which also sends `X-Frame-Options: DENY`). A
-  malformed source fails `start()`. Without auth the policy applies only when configured, so
+  malformed source or value type fails `start()`. A response that sets its own `frame-ancestors`
+  is left untouched (with any `X-Frame-Options` it chose); the break-out page uses this to send
+  `frame-ancestors *` — it must render inside the frame to do its job, and carries only top-level
+  sign-in links, no state-changing action. Without auth the policy applies only when configured, so
   zero-config apps framed by a local host are unchanged.
 
 ## Consequences

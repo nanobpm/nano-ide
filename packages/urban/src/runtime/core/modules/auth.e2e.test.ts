@@ -302,11 +302,13 @@ test("OIDC e2e (nano-ide#777): HTML responses carry the default framing policy; 
     const json = await fetch(`${base}/app/api/whoami`, { headers: { cookie } });
     assert.equal(json.headers.get("content-security-policy"), null);
 
-    // Anonymous framed navigation: a break-out page (itself carrying the policy), not the issuer redirect.
+    // Anonymous framed navigation: a break-out page, not the issuer redirect. It must RENDER inside
+    // the frame (that is its job), so it owns a permissive framing policy the app-wide one honours.
     const framed = await fetch(`${base}/`, { headers: { accept: "text/html", "sec-fetch-dest": "iframe" }, redirect: "manual" });
     assert.equal(framed.status, 200);
     assert.equal(framed.headers.get("location"), null);
-    assert.equal(framed.headers.get("content-security-policy"), "frame-ancestors 'self'");
+    assert.equal(framed.headers.get("content-security-policy"), "frame-ancestors *");
+    assert.equal(framed.headers.get("x-frame-options"), null);
     assert.match(await framed.text(), /window\.top\.location\.href/);
     const framedLogin = await fetch(`${base}/app/auth/login?returnTo=%2F`, { headers: { "sec-fetch-dest": "iframe" }, redirect: "manual" });
     assert.equal(framedLogin.status, 200);
@@ -334,7 +336,9 @@ test("framing policy: the console origin and an override are honoured; zero-conf
     process.env.URBAN_CONSOLE_ORIGIN = "https://console.example.com";
     const withConsole = await makeApp(oidcSecurity(iss));
     try {
-      const res = await fetch(`${withConsole.base}/app/auth/login`, { headers: { "sec-fetch-dest": "iframe" } });
+      const { cb } = await signIn(withConsole.base, iss);
+      const cookie = `${SESSION_COOKIE}=${cookieJar(cb)[SESSION_COOKIE]}`;
+      const res = await fetch(`${withConsole.base}/`, { headers: { cookie, accept: "text/html" } });
       assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'self' https://console.example.com");
       assert.equal(res.headers.get("x-frame-options"), null);
     } finally {
@@ -344,7 +348,9 @@ test("framing policy: the console origin and an override are honoured; zero-conf
     process.env.URBAN_FRAME_ANCESTORS = "'none'";
     const denied = await makeApp(oidcSecurity(iss));
     try {
-      const res = await fetch(`${denied.base}/app/auth/login`, { headers: { "sec-fetch-dest": "iframe" } });
+      const { cb } = await signIn(denied.base, iss);
+      const cookie = `${SESSION_COOKIE}=${cookieJar(cb)[SESSION_COOKIE]}`;
+      const res = await fetch(`${denied.base}/`, { headers: { cookie, accept: "text/html" } });
       assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'none'");
       assert.equal(res.headers.get("x-frame-options"), "DENY");
     } finally {

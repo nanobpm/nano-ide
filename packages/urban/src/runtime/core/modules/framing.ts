@@ -38,14 +38,22 @@ function checkedSource(raw: string, what: string): string {
   if (!u || (u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password || u.origin === "null") {
     throw new Error(`invalid frame ancestor ${JSON.stringify(raw)} (${what}): use 'self', 'none' or an absolute http(s) origin`);
   }
-  if (raw.replace(/\/+$/, "") !== u.origin) {
+  if (u.pathname !== "/" || u.search || u.hash || /[?#]/.test(raw) || !/^https?:\/\/[^/]+\/?$/i.test(raw)) {
     throw new Error(`invalid frame ancestor ${JSON.stringify(raw)} (${what}): must be a bare origin (no path, query or fragment)`);
   }
   return u.origin;
 }
 
-function list(v: unknown): string[] | undefined {
-  const parts = typeof v === "string" ? v.split(/[\s,]+/) : Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : [];
+function list(v: unknown, what: string): string[] | undefined {
+  if (v === undefined || v === null) return undefined;
+  let parts: string[];
+  if (typeof v === "string") parts = v.split(/[\s,]+/);
+  else if (Array.isArray(v)) {
+    parts = v.map((s) => {
+      if (typeof s !== "string") throw new Error(`invalid ${what}: every entry must be a string, got ${JSON.stringify(s)}`);
+      return s;
+    });
+  } else throw new Error(`invalid ${what}: expected a string or an array of strings, got ${JSON.stringify(v)}`);
   const out = parts.map((s) => s.trim()).filter((s) => s.length > 0);
   return out.length > 0 ? out : undefined;
 }
@@ -63,8 +71,8 @@ export function readFramingPolicy(
 ): FramingPolicy | undefined {
   const sec: unknown = Reflect.get(manifest, "security");
   const security = isRecord(sec) ? sec : {};
-  const explicit = list(env(FRAMING_ENV.frameAncestors)) ?? list(security.frameAncestors);
-  const consoleRaw = list(env(FRAMING_ENV.consoleOrigin)) ?? list(security.consoleOrigin);
+  const explicit = list(env(FRAMING_ENV.frameAncestors), FRAMING_ENV.frameAncestors) ?? list(security.frameAncestors, "security.frameAncestors");
+  const consoleRaw = list(env(FRAMING_ENV.consoleOrigin), FRAMING_ENV.consoleOrigin) ?? list(security.consoleOrigin, "security.consoleOrigin");
   if (explicit) {
     const sources = explicit.map((s) => checkedSource(s, `${FRAMING_ENV.frameAncestors} / security.frameAncestors`));
     if (sources.includes("'none'") && sources.length > 1) {
@@ -99,6 +107,11 @@ export function withFramingPolicy(handler: HttpHandler, policy: FramingPolicy): 
   return async (req) => {
     const res = await handler(req);
     if (!isHtml(res)) return res;
+    for (const [k, v] of Object.entries(res.headers ?? {})) {
+      // The handler chose its own framing policy deliberately: keep the response untouched
+      // (including any X-Frame-Options it set alongside).
+      if (k.toLowerCase() === "content-security-policy" && /(?:^|;)\s*frame-ancestors\b/i.test(v)) return res;
+    }
     const headers: Record<string, string> = {};
     let existingCsp: string | undefined;
     for (const [k, v] of Object.entries(res.headers ?? {})) {
@@ -107,11 +120,6 @@ export function withFramingPolicy(handler: HttpHandler, policy: FramingPolicy): 
       else if (lk !== "x-frame-options") headers[k] = v;
     }
     const csp = add["content-security-policy"];
-    if (existingCsp !== undefined && /(?:^|;)\s*frame-ancestors\b/i.test(existingCsp)) {
-      // The handler chose its own framing policy deliberately: keep it as-is.
-      headers["content-security-policy"] = existingCsp;
-      return { ...res, headers };
-    }
     headers["content-security-policy"] = existingCsp ? `${existingCsp.replace(/;\s*$/, "")}; ${csp}` : csp;
     if (add["x-frame-options"]) headers["x-frame-options"] = add["x-frame-options"];
     return { ...res, headers };

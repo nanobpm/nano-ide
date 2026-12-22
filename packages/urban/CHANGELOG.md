@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.113.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.112.2...@nanobpm/urban-0.113.0) (2026-12-22)
+
+
+### Features
+
+* **urban:** surface SUSPENDED instances as not waiting on a human ([#782](https://github.com/nanobpm/nano-ide/issues/782)) ([f4f00db](https://github.com/nanobpm/nano-ide/commit/f4f00db7a0015fa0a52765067bb5a9590b098d1b))
+
 ## [0.112.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.112.1...@nanobpm/urban-0.112.2) (2026-12-22)
 
 

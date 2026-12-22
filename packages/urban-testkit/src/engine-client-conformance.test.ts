@@ -451,49 +451,21 @@ test("EngineClient seam: parent/root linkage correlates a native-child user task
     assert.equal(root.parentProcessInstanceKey, undefined, "the root instance has no parent");
     assert.equal(root.rootProcessInstanceKey, rootKey, "the root instance's root is itself");
 
-    // Defect-class guard (No Drift Surfaces): a blank/whitespace-only parent/root selector must be
-    // normalized away (treated as *absent* → matches everything) rather than compared literally
-    // against normalized row keys — which would treat the padded selector as a present key that
-    // matches nothing and silently filter out every row. This mirrors `SdkEngineClient`, which
-    // drops such a selector via `presentEngineKey` before sending it server-side.
-    const blankParentInstances = await engine.searchProcessInstances({
-      parentProcessInstanceKey: "   ",
-    });
-    assert.equal(
-      blankParentInstances.length,
-      underRoot.length,
-      "a whitespace-only parentProcessInstanceKey selector is dropped, not matched-against literally",
-    );
-    const blankRootInstances = await engine.searchProcessInstances({ rootProcessInstanceKey: "  " });
-    assert.equal(
-      blankRootInstances.length,
-      underRoot.length,
-      "a whitespace-only rootProcessInstanceKey selector is dropped, not matched-against literally",
-    );
-    const allTasks = await engine.searchUserTasks({});
-    const blankRootTasks = await engine.searchUserTasks({ rootProcessInstanceKey: "   " });
-    assert.equal(
-      blankRootTasks.length,
-      allTasks.length,
-      "a whitespace-only user-task root selector is dropped, not matched-against literally",
-    );
-    const blankParentTasks = await engine.searchUserTasks({ parentProcessInstanceKey: " " });
-    assert.equal(
-      blankParentTasks.length,
-      allTasks.length,
-      "a whitespace-only user-task parent selector is dropped, not matched-against literally",
-    );
-    const blankPiKeyTasks = await engine.searchUserTasks({ processInstanceKey: "  " });
-    assert.equal(
-      blankPiKeyTasks.length,
-      allTasks.length,
-      "a whitespace-only user-task processInstanceKey selector is dropped, not matched-against literally",
-    );
+    // Defect-class guard (#725, fail closed): a blank/whitespace-only legacy key selector must be
+    // REJECTED with a 400 SearchFilterValidationError — never dropped into "no filter" (which would
+    // silently widen the search to every row) nor matched literally. Both adapters build the same
+    // request through the shared `normalizeSearchFilter`, so this pins the seam.
+    const rejectsBlank = { name: "SearchFilterValidationError", status: 400 };
+    await assert.rejects(engine.searchProcessInstances({ parentProcessInstanceKey: "   " }), rejectsBlank);
+    await assert.rejects(engine.searchProcessInstances({ rootProcessInstanceKey: "  " }), rejectsBlank);
+    await assert.rejects(engine.searchUserTasks({ rootProcessInstanceKey: "   " }), rejectsBlank);
+    await assert.rejects(engine.searchUserTasks({ parentProcessInstanceKey: " " }), rejectsBlank);
+    await assert.rejects(engine.searchUserTasks({ processInstanceKey: "  " }), rejectsBlank);
 
     // Defect-class guard (No Drift Surfaces): `searchProcessInstances({ processInstanceKeys })` must
     // normalize each wanted key through the shared presence rule before matching — a padded key
-    // (`" <key> "`) still resolves its instance, and an empty/all-blank list is treated as *absent*
-    // (no key filter → matches everything) rather than a set that matches nothing. This mirrors
+    // (`" <key> "`) still resolves its instance, an empty list is treated as *absent* (no key filter),
+    // and a blank entry is rejected (#725). This mirrors
     // `SdkEngineClient`, whose `$in` filter carries only present keys and is omitted when none remain.
     const allInstances = await engine.searchProcessInstances({});
     const [paddedRoot] = await engine.searchProcessInstances({
@@ -509,11 +481,10 @@ test("EngineClient seam: parent/root linkage correlates a native-child user task
       allInstances.length,
       "an empty processInstanceKeys list is treated as absent (matches everything), not matching nothing",
     );
-    const blankKeyList = await engine.searchProcessInstances({ processInstanceKeys: ["   ", ""] });
-    assert.equal(
-      blankKeyList.length,
-      allInstances.length,
-      "an all-blank processInstanceKeys list is treated as absent (matches everything), not matching nothing",
+    await assert.rejects(
+      engine.searchProcessInstances({ processInstanceKeys: ["   ", ""] }),
+      rejectsBlank,
+      "a blank processInstanceKeys entry is rejected (#725), never widened to match everything",
     );
   } finally {
     await engine.close();

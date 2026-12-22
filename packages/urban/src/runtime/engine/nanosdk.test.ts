@@ -5,6 +5,7 @@ import { isRecord } from "../core/guards.ts";
 import { measuringFetch } from "./transport-metrics.ts";
 import type { HttpResponseMetrics } from "./transport-metrics.ts";
 import {
+  agentHistorySearchRequest,
   agentInstanceSearchRequest,
   createOcaEngineClient,
   normalizeProcessInstanceState,
@@ -25,6 +26,7 @@ import { BpmnError } from "../core/host.ts";
 import { requireVar } from "../core/required-vars.ts";
 import { WorkerSettlementError } from "../core/modules/workers.ts";
 import { RETRY_LATER_UNTIL_VARIABLE, RetryLaterError } from "../core/retry-later.ts";
+import { SearchFilterValidationError } from "../core/search-filter-error.ts";
 import {
   assertDeployedWaitStateType,
   DEPLOYED_WAIT_STATE_TYPES,
@@ -380,10 +382,10 @@ test("searchUserTasks surfaces the resolved form linkage", async () => {
   ]);
 });
 
-test("searchUserTasks normalizes the process-instance key selectors and drops blank ones", async () => {
+test("searchUserTasks normalizes the process-instance key selectors and rejects blank ones", async () => {
   // Guards the selector-normalization defect class: a padded selector (`" 42 "`) must reach the
   // engine trimmed (so it matches the normalized keys the adapter surfaces), a blank/whitespace-only
-  // selector must be *dropped* (not forwarded as a present filter that silently matches nothing),
+  // selector must be *rejected* (fail closed, #725 — never dropped into a widened "no filter"),
   // and unrelated selectors must pass through untouched — mirroring `searchProcessInstances`.
   let input: { filter?: Record<string, unknown> } | undefined;
   const client = fakeSdkClient({
@@ -395,14 +397,13 @@ test("searchUserTasks normalizes the process-instance key selectors and drops bl
   const engine = new SdkEngineClient(client);
   await engine.searchUserTasks({
     processInstanceKey: " 42 ", // padded → trimmed to "42"
-    parentProcessInstanceKey: "   ", // whitespace-only → dropped
-    rootProcessInstanceKey: "", // blank → dropped
     assignee: "alice", // unrelated selector passes through unchanged
   });
   const filter = input?.filter ?? {};
   assert.equal(filter.processInstanceKey, "42", "padded key selector is trimmed");
-  assert.equal("parentProcessInstanceKey" in filter, false, "whitespace-only parent selector is dropped");
-  assert.equal("rootProcessInstanceKey" in filter, false, "blank root selector is dropped");
+  for (const blank of [{ parentProcessInstanceKey: "   " }, { rootProcessInstanceKey: "" }]) {
+    await assert.rejects(engine.searchUserTasks({ processInstanceKey: "42", ...blank }), SearchFilterValidationError);
+  }
   assert.equal(filter.assignee, "alice", "unrelated selectors pass through unchanged");
 });
 
@@ -574,7 +575,7 @@ test("searchProcessInstances filters by keys ($in) + state with a matching page 
   });
   const engine = new SdkEngineClient(client);
   const out = await engine.searchProcessInstances({
-    processInstanceKeys: ["7", "8", ""], // empty key dropped from the $in
+    processInstanceKeys: ["7", " 8 "], // padded key trimmed in the $in
     state: "TERMINATED",
   });
   assert.deepEqual(seenInput, {
@@ -667,10 +668,10 @@ test("searchProcessInstancesPage filtered to SUSPENDED keeps the suspended rows 
   assert.equal(out.items.length, out.page.totalItems, "items agree with the engine's count");
 });
 
-test("searchProcessInstances normalizes the parent/root key selectors and drops blank ones", async () => {
+test("searchProcessInstances normalizes the parent/root key selectors and rejects blank ones", async () => {
   // Guards the request-mapping defect class for the reduced path's parent/root selectors: a padded
-  // selector must be trimmed, a blank/whitespace-only selector must be dropped rather than sent as
-  // an empty filter that matches nothing — mirroring `searchUserTasks` (No Drift Surfaces).
+  // selector must be trimmed, a blank/whitespace-only selector must be REJECTED (fail closed, #725)
+  // rather than dropped into "no filter" — mirroring `searchUserTasks` (No Drift Surfaces).
   let seenInput: { filter?: Record<string, unknown> } | undefined;
   const client = fakeSdkClient({
     searchProcessInstances: async (input) => {
@@ -681,11 +682,13 @@ test("searchProcessInstances normalizes the parent/root key selectors and drops 
   const engine = new SdkEngineClient(client);
   await engine.searchProcessInstances({
     parentProcessInstanceKey: " 42 ", // padded → trimmed to "42"
-    rootProcessInstanceKey: "   ", // whitespace-only → dropped
   });
   const filter = seenInput?.filter ?? {};
   assert.equal(filter.parentProcessInstanceKey, "42", "padded parent selector is trimmed");
-  assert.equal("rootProcessInstanceKey" in filter, false, "whitespace-only root selector is dropped");
+  await assert.rejects(
+    engine.searchProcessInstances({ parentProcessInstanceKey: "42", rootProcessInstanceKey: "   " }),
+    SearchFilterValidationError,
+  );
   // A selector-only search carries no key `$in` and no page cap.
   assert.deepEqual(seenInput, { filter: { parentProcessInstanceKey: "42" } });
 });
@@ -725,7 +728,7 @@ test("searchProcessInstances surfaces the parent/root linkage keys and drops bla
   ]);
 });
 
-test("searchProcessInstances forwards a processDefinitionId selector (trimmed, blank dropped)", async () => {
+test("searchProcessInstances forwards a processDefinitionId selector (trimmed, blank rejected #725)", async () => {
   const seen: unknown[] = [];
   const client = fakeSdkClient({
     searchProcessInstances: async (input) => {
@@ -735,11 +738,8 @@ test("searchProcessInstances forwards a processDefinitionId selector (trimmed, b
   });
   const engine = new SdkEngineClient(client);
   await engine.searchProcessInstances({ processDefinitionId: " order ", state: "ACTIVE" });
-  await engine.searchProcessInstances({ processDefinitionId: "   " });
-  assert.deepEqual(seen, [
-    { filter: { state: "ACTIVE", processDefinitionId: "order" } },
-    { filter: {} },
-  ]);
+  await assert.rejects(engine.searchProcessInstances({ processDefinitionId: "   " }), SearchFilterValidationError);
+  assert.deepEqual(seen, [{ filter: { state: "ACTIVE", processDefinitionId: "order" } }]);
 });
 
 test("searchProcessInstances surfaces each instance's definition identity", async () => {
@@ -1721,7 +1721,6 @@ test("searchAgentInstances normalizes selectors, reads zero-wait, and maps rows"
   const engine = new SdkEngineClient(client);
   const out = await engine.searchAgentInstances({
     processInstanceKey: " 10 ", // padded → trimmed
-    rootProcessInstanceKey: "   ", // whitespace-only → dropped
     status: "THINKING",
     elementId: "agent",
   });
@@ -1877,7 +1876,6 @@ test("searchAgentInstancesPage forwards the full generated filter, sort and page
       lastUpdatedDate: { $gte: "2026-11-24T00:00:00Z", $lt: "2026-11-25T00:00:00Z" },
       agentDefinitionKey: { $in: ["1", "2"] },
       tenantId: " t1 ",
-      elementId: "   ",
       status: { $neq: "COMPLETED" },
     },
     sort: [{ field: "lastUpdatedDate", order: "ASC" }],
@@ -2136,7 +2134,7 @@ test("search*Page forward sort and page and return the engine page info (#636)",
   }
 });
 
-test("searchProcessInstances: legacy processInstanceKeys → $in with a capped page; blank selectors dropped (#636)", async () => {
+test("searchProcessInstances: legacy processInstanceKeys → $in with a capped page; blank selectors rejected (#636, #725)", async () => {
   const seen: Record<string, unknown>[] = [];
   const engine = new SdkEngineClient(
     fakeSdkClient({
@@ -2147,15 +2145,17 @@ test("searchProcessInstances: legacy processInstanceKeys → $in with a capped p
     }),
   );
   await engine.searchProcessInstances({
-    processInstanceKeys: [" 1 ", "  ", "2"],
-    processDefinitionId: "   ",
+    processInstanceKeys: [" 1 ", "2"],
     rootProcessInstanceKey: " 9 ",
   });
-  await engine.searchProcessInstances({ processInstanceKeys: ["  "] });
+  await assert.rejects(engine.searchProcessInstances({ processInstanceKeys: ["  "] }), SearchFilterValidationError);
+  await assert.rejects(
+    engine.searchProcessInstances({ processInstanceKeys: ["1"], processDefinitionId: "   " }),
+    SearchFilterValidationError,
+  );
   await engine.searchProcessInstancesPage({ filter: { processInstanceKeys: ["1"] }, page: { limit: 50 } });
   assert.deepEqual(seen, [
     { filter: { processInstanceKey: { $in: ["1", "2"] }, rootProcessInstanceKey: "9" }, page: { limit: 2 } },
-    { filter: {} },
     { filter: { processInstanceKey: { $in: ["1"] } }, page: { limit: 50 } },
   ]);
   await assert.rejects(
@@ -2185,10 +2185,15 @@ test("agent search filters: a generated string filter is forwarded verbatim, so 
     { tenantId: "t1" },
     { tenantId: { $eq: "t1" } },
   ]);
-  // The legacy selectors keep their historical trim/drop-blank presence rule.
+  // The legacy selectors are trimmed; a blank one is rejected, never dropped (#725).
   seen.length = 0;
-  await engine.searchAgentInstancesPage({ filter: { processInstanceKey: " 42 ", elementId: "  " } });
+  await engine.searchAgentInstancesPage({ filter: { processInstanceKey: " 42 " } });
   assert.deepEqual(seen, [{ processInstanceKey: "42" }]);
+  await assert.rejects(
+    engine.searchAgentInstancesPage({ filter: { processInstanceKey: "42", elementId: "  " } }),
+    SearchFilterValidationError,
+  );
+  assert.equal(seen.length, 1);
 });
 
 // Retry-later (issue #696): fail with back-off, keeping the job's current retries.
@@ -2400,19 +2405,75 @@ test("legacy trimming is scoped per operation: exact-match selectors outside it 
   assert.deepEqual(userTaskSearchRequest({ filter: { elementId: "" } }).filter, { elementId: "" });
   assert.deepEqual(userTaskSearchRequest({ filter: { elementId: " t " } }).filter, { elementId: " t " });
   assert.deepEqual(
-    userTaskSearchRequest({ filter: { processInstanceKey: " 1 ", parentProcessInstanceKey: " ", rootProcessInstanceKey: "" } }).filter,
-    { processInstanceKey: "1" },
+    userTaskSearchRequest({ filter: { processInstanceKey: " 1 ", parentProcessInstanceKey: " 3 " } }).filter,
+    { processInstanceKey: "1", parentProcessInstanceKey: "3" },
   );
   // Process-instance search keeps its legacy processDefinitionId and linkage-key trimming.
   assert.deepEqual(
-    processInstanceSearchRequest({ filter: { processDefinitionId: " p ", parentProcessInstanceKey: " 2 ", rootProcessInstanceKey: " " } }).filter,
+    processInstanceSearchRequest({ filter: { processDefinitionId: " p ", parentProcessInstanceKey: " 2 " } }).filter,
     { processDefinitionId: "p", parentProcessInstanceKey: "2" },
   );
 });
 
-test("variableSearchRequest keeps the legacy trim-and-drop-blank rule for `name`", () => {
-  assert.deepEqual(variableSearchRequest({ filter: { name: "  " } }).filter, {});
+test("variableSearchRequest trims a padded legacy `name` selector", () => {
   assert.deepEqual(variableSearchRequest({ filter: { name: "  total " } }).filter, { name: "total" });
+});
+
+// Issue #725: a blank legacy key/id selector fails closed (400) — it is never dropped/widened into
+// "no filter". One case per search family, for every legacy selector, both "" and whitespace.
+const BLANK_SELECTOR_FAMILIES: ReadonlyArray<{ family: string; fields: readonly string[]; build: (filter: Record<string, unknown>) => unknown }> = [
+  { family: "searchAgentInstances", fields: ["processInstanceKey", "rootProcessInstanceKey", "elementInstanceKey", "status", "elementId"], build: (filter) => agentInstanceSearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+  { family: "searchAgentHistory", fields: ["processInstanceKey", "rootProcessInstanceKey", "elementInstanceKey", "elementId", "role"], build: (filter) => agentHistorySearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+  { family: "searchUserTasks", fields: ["processInstanceKey", "parentProcessInstanceKey", "rootProcessInstanceKey"], build: (filter) => userTaskSearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+  { family: "searchProcessInstances", fields: ["processInstanceKey", "parentProcessInstanceKey", "rootProcessInstanceKey", "processDefinitionId"], build: (filter) => processInstanceSearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+  { family: "searchVariables", fields: ["processInstanceKey", "scopeKey", "name"], build: (filter) => variableSearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+];
+
+for (const { family, fields, build } of BLANK_SELECTOR_FAMILIES) {
+  test(`${family} rejects a blank legacy selector with a 400 SearchFilterValidationError (#725)`, () => {
+    for (const field of fields) {
+      for (const blank of ["", "   "]) {
+        assert.throws(
+          () => build({ [field]: blank }),
+          (e: unknown) =>
+            e instanceof SearchFilterValidationError && e.status === 400 && e.field === field && e.message.includes(family),
+          `${family}.${field}=${JSON.stringify(blank)}`,
+        );
+      }
+    }
+  });
+}
+
+test("searchProcessInstances rejects a blank `processInstanceKeys` entry instead of dropping it (#725)", () => {
+  for (const keys of [[""], [" "], ["1", "  "]]) {
+    assert.throws(
+      () => processInstanceSearchRequest({ filter: { processInstanceKeys: keys } }),
+      (e: unknown) => e instanceof SearchFilterValidationError && e.field === "processInstanceKeys",
+    );
+  }
+  assert.deepEqual(processInstanceSearchRequest({ filter: { processInstanceKeys: [] } }).filter, {});
+});
+
+test("splitUserTaskVariableFilter rejects a blank userTaskKey or blank combined selector (#725)", () => {
+  assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: " " }), SearchFilterValidationError);
+  for (const field of ["processInstanceKey", "scopeKey", "name"]) {
+    assert.throws(
+      () => splitUserTaskVariableFilter(JSON.parse(JSON.stringify({ userTaskKey: "11", [field]: "  " }))),
+      (e: unknown) => e instanceof SearchFilterValidationError && e.field === field,
+    );
+  }
+});
+
+test("SdkEngineClient searches reject a blank selector without calling the engine (#725)", async () => {
+  let calls = 0;
+  const client = fakeSdkClient({
+    async searchUserTasks() { calls++; return { items: [] }; },
+    async searchProcessInstances() { calls++; return { items: [] }; },
+  });
+  const engine = new SdkEngineClient(client);
+  await assert.rejects(engine.searchUserTasksPage({ filter: { processInstanceKey: "" } }), SearchFilterValidationError);
+  await assert.rejects(engine.searchProcessInstances({ processInstanceKeys: [" "] }), SearchFilterValidationError);
+  assert.equal(calls, 0);
 });
 
 test("splitUserTaskVariableFilter keeps userTaskKey off the generated filter and rejects selectors it cannot honour (#704, #636)", () => {
@@ -2420,7 +2481,7 @@ test("splitUserTaskVariableFilter keeps userTaskKey off the generated filter and
     taskKey: undefined,
     filter: { name: { $like: "a*" } },
   });
-  assert.deepEqual(splitUserTaskVariableFilter({ userTaskKey: "  ", scopeKey: "3" }), { taskKey: undefined, filter: { scopeKey: "3" } });
+  assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "  ", scopeKey: "3" }), SearchFilterValidationError);
   const split = splitUserTaskVariableFilter({ userTaskKey: "11", processInstanceKey: "3", name: " label " });
   assert.equal(split.taskKey, "11");
   assert.equal(split.processInstanceKey, "3");

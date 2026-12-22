@@ -458,7 +458,8 @@ export type UserTaskSearchQuery = Omit<EngineSearch.UserTaskSearchQuery, "filter
  * operator is reachable. Two back-compat widenings over the generated type: `processInstanceKeys`
  * (the pre-#636 key list, sent as `processInstanceKey: { $in }` with the page capped to its length)
  * and `rootProcessInstanceKey` (not a spec filter property; sent to the live gateway as-is, applied
- * client-side by the in-process testkit). A blank string selector is not applied.
+ * client-side by the in-process testkit). A blank key selector (or `processInstanceKeys` entry)
+ * is rejected with a `SearchFilterValidationError` (400), never widened into "no filter" (#725).
  */
 export type ProcessInstanceFilter = EngineSearch.ProcessInstanceFilter & {
   /** Select only these instances (legacy list form of `processInstanceKey: { $in }`). */
@@ -709,7 +710,9 @@ export interface FormSchema {
  * (`@nanobpm/engine-wasm/readmodel-types`): which process instance and/or scope to match,
  * optionally narrowed by `name`/`value`/`variableKey`/`tenantId`/`isTruncated`, each with every
  * advanced operator. Used by {@link EngineClient.searchVariables}. An eventually consistent
- * (zero-wait) read; an unset (or blank string) selector matches every variable in scope.
+ * (zero-wait) read; an unset selector matches every variable in scope, while a blank string
+ * `processInstanceKey`/`scopeKey`/`name`/`userTaskKey` is rejected with a
+ * `SearchFilterValidationError` (400) rather than widened (#725).
  */
 export interface VariableFilter extends EngineSearch.VariableFilter {
   /**
@@ -862,7 +865,8 @@ export interface AgentHistoryRecord {
  *  (`agentDefinitionKey`, `processDefinitionKey`, `tenantId`, the `creationDate`/`lastUpdatedDate`/
  *  `completionDate` windows, …) and every advanced operator (`$eq`, `$in`, `$gte`, `$lt`, `$like`,
  *  `$exists`, …) is reachable. The one widening is `status`, which also admits a bare string for
- *  back-compat with the pre-#630 hand-written selector. A blank string selector is not applied. */
+ *  back-compat with the pre-#630 hand-written selector. A blank legacy key/id selector is rejected
+ *  with a `SearchFilterValidationError` (400), never widened into "no filter" (#725). */
 export type AgentInstanceFilter = Omit<EngineSearch.AgentInstanceFilter, "status"> & {
   readonly status?: EngineSearch.AgentInstanceStatusFilterProperty | (string & {});
 };

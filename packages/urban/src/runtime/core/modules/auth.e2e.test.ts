@@ -16,6 +16,8 @@ import { AUTH_SHELL_JS } from "./pages.ts";
 
 const CLIENT = "urban-app";
 const SECRET = "client-s3cret";
+/** The API audience bearer tokens must carry (issue #776): never the browser client id. */
+const API = "urban-api";
 
 // A no-op engine double: this app never touches the engine seam.
 const engine: EngineClient = {
@@ -67,7 +69,9 @@ const spec = {
   },
 };
 
-async function makeApp(security: Record<string, unknown> | undefined): Promise<{ app: UrbanApp; dir: string; base: string }> {
+type LogSink = (level: string, msg: string, fields?: Record<string, unknown>) => void;
+
+async function makeApp(security: Record<string, unknown> | undefined, log: LogSink = () => {}): Promise<{ app: UrbanApp; dir: string; base: string }> {
   const dir = await mkdtemp(join(tmpdir(), "urban-auth-"));
   await mkdir(join(dir, "operations"));
   await mkdir(join(dir, "pages"));
@@ -91,13 +95,14 @@ async function makeApp(security: Record<string, unknown> | undefined): Promise<{
     ...(security ? { security } : {}),
   };
   await writeFile(join(dir, "nano.app.json"), JSON.stringify(manifest));
-  const host = createNodeHost({ cwd: dir, log: () => {} });
+  const host = createNodeHost({ cwd: dir, log });
   const app = await createUrbanApp({ host, engine, root: ".", port: 0 });
   await app.start();
   return { app, dir, base: `http://127.0.0.1:${app.httpPort}` };
 }
 
-function oidcSecurity(iss: MockIssuer): Record<string, unknown> {
+/** `audience: null` leaves it unconfigured (bearer access disabled). */
+function oidcSecurity(iss: MockIssuer, audience: string[] | null = [API]): Record<string, unknown> {
   return {
     mode: "oidc",
     providers: [
@@ -107,6 +112,7 @@ function oidcSecurity(iss: MockIssuer): Record<string, unknown> {
         issuer: iss.url,
         clientId: CLIENT,
         clientSecret: SECRET,
+        ...(audience ? { audience } : {}),
         claims: { login: "github_login" },
         groupRoles: { "acme:ops": ["operator"] },
       },
@@ -206,7 +212,7 @@ test("OIDC e2e: bearer callers — user, client, role gate 401/403, bad token 40
   });
   try {
     const now = Math.floor(Date.now() / 1000);
-    const tok = (c: Record<string, unknown>) => signJwt(iss.signer, { iss: iss.url, aud: CLIENT, sub: "s", exp: now + 60, ...c });
+    const tok = (c: Record<string, unknown>) => signJwt(iss.signer, { iss: iss.url, aud: API, sub: "s", exp: now + 60, ...c });
     const bearer = async (t: string) => ({ authorization: `Bearer ${t}` });
     const opsToken = await tok({ preferred_username: "ada", groups: ["acme:ops"] });
     const ops0 = () => ({ authorization: `Bearer ${opsToken}` });
@@ -435,7 +441,7 @@ test("OIDC e2e: MCP refuses a missing/invalid token and sees the SAME caller as 
   });
   try {
     const now = Math.floor(Date.now() / 1000);
-    const good = await signJwt(iss.signer, { iss: iss.url, aud: CLIENT, sub: "s", exp: now + 60, preferred_username: "ada", groups: ["acme:ops"] });
+    const good = await signJwt(iss.signer, { iss: iss.url, aud: API, sub: "s", exp: now + 60, preferred_username: "ada", groups: ["acme:ops"] });
     const mcp = (body: unknown, headers: Record<string, string> = {}) =>
       fetch(`${base}/app/mcp`, {
         method: "POST",
@@ -445,7 +451,7 @@ test("OIDC e2e: MCP refuses a missing/invalid token and sees the SAME caller as 
     const init = { jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } };
 
     // No credential, a bad one, the bare scheme, or a forged session cookie: refused before MCP runs.
-    const expired = await signJwt(iss.signer, { iss: iss.url, aud: CLIENT, sub: "s", exp: now - 3600 });
+    const expired = await signJwt(iss.signer, { iss: iss.url, aud: API, sub: "s", exp: now - 3600 });
     const wrongAud = await signJwt(iss.signer, { iss: iss.url, aud: "other", sub: "s", exp: now + 60 });
     for (const [name, h] of [
       ["none", {}],
@@ -507,3 +513,50 @@ test("OIDC e2e: an ID token with a missing, empty, or non-string sub gets no ses
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// Issue #776: bearer tokens need their own API audience. An ID token issued to the app's own
+// client (for example one leaked from a browser login) must never authenticate as a bearer
+// credential, whatever the audience configuration — and browser login keeps working in every case.
+for (const [name, audience, bearerEnabled] of [
+  ["missing audience", null, false],
+  ["audience equal to the client id", [CLIENT], false],
+  ["mixed list (API audience + client id)", [API, CLIENT], false],
+  ["separate API audience", [API], true],
+] as const) {
+  test(`OIDC e2e (#776): ${name} — ID token refused as bearer, API token ${bearerEnabled ? "accepted" : "refused (bearer disabled)"}, browser login works`, async () => {
+    const iss = await startMockIssuer({ clientId: CLIENT, clientSecret: SECRET });
+    const logs: { level: string; msg: string }[] = [];
+    const { app, dir, base } = await makeApp(oidcSecurity(iss, audience ? [...audience] : null), (level, msg) => logs.push({ level, msg })).catch(async (e) => {
+      await iss.close();
+      throw e;
+    });
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const claims = { iss: iss.url, sub: "s", exp: now + 60, preferred_username: "ada", groups: ["acme:ops"] };
+      // What the issuer hands the browser login: aud = the app's client id, with a nonce.
+      const idToken = await signJwt(iss.signer, { ...claims, aud: CLIENT, nonce: "n-1" });
+      const apiToken = await signJwt(iss.signer, { ...claims, aud: API });
+      const asBearer = (t: string) => fetch(`${base}/app/api/whoami`, { headers: { authorization: `Bearer ${t}` } });
+
+      const leaked = await asBearer(idToken);
+      assert.equal(leaked.status, 401, "an ID token issued to the app's own client is not a bearer credential");
+      assert.equal((await asBearer(apiToken)).status, bearerEnabled ? 200 : 401);
+
+      const warned = logs.some((l) => l.level === "warn" && l.msg.includes("bearer access is disabled") && l.msg.includes("URBAN_OIDC_AUDIENCE"));
+      assert.equal(warned, !bearerEnabled, "a disabled bearer path names the setting to fix at startup");
+
+      // Browser login still validates its ID token against the client id and yields a session.
+      iss.userClaims = { preferred_username: "ada", groups: ["acme:ops"] };
+      const { cb } = await signIn(base, iss);
+      assert.equal(cb.status, 302, await cb.clone().text());
+      const jar = cookieJar(cb);
+      const who = await fetch(`${base}/app/api/whoami`, { headers: { cookie: `${SESSION_COOKIE}=${jar[SESSION_COOKIE]}` } });
+      assert.equal(who.status, 200);
+      assert.deepEqual(await who.json(), { kind: "user", username: "ada", clientId: null, roles: ["operator"] });
+    } finally {
+      await app.stop();
+      await iss.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

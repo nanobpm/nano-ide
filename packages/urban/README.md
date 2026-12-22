@@ -520,6 +520,7 @@ configured every caller is `anonymous` and nothing changes. Enable it with the m
   "mode": "oidc",
   "providers": [{ "id": "dex", "type": "oidc", "issuer": "https://dex.example.com",
     "clientId": "my-app", "clientSecret": "${MY_APP_OIDC_SECRET}",
+    "audience": ["my-app-api"],
     "groupRoles": { "acme:ops": ["operator"] } }]
 }
 ```
@@ -529,6 +530,16 @@ cookie, CSRF-checked on state changes); machines send `Authorization: Bearer <jw
 against the issuer's JWKS. Every operation delegate and action handler gets
 `caller: { kind, username?, clientId?, login?, groups, roles, claims }` — take identity from there,
 never from the body. `x-urban-required-role: operator` on an OpenAPI operation answers 401/403.
+**Bearer tokens need their own API audience.** A bearer token's `aud` must contain the configured
+`audience` (`URBAN_OIDC_AUDIENCE` or `security.providers[].audience`), which must **differ from the
+client id** — otherwise an ID token issued to the app (for example one leaked from a browser) would
+pass as an access token. There is no default: with no audience, or a list that contains the client
+id, bearer access is **disabled** (every bearer request is a 401, and a startup warning names the
+setting to fix); browser login keeps working either way. **Migrating** from the old client-id
+default: register an API audience at the issuer (Dex: a client such as `my-app-api` whose
+`trustedPeers` lists your machine clients, requested with the scope
+`audience:server:client_id:my-app-api`), set `URBAN_OIDC_AUDIENCE=my-app-api`, and drop the client
+id from the list. Policy and rationale: ADR 0069, "Bearer audience policy".
 Walkthrough with GitHub via Dex: [`docs/examples/oidc-dex-github.md`](../../docs/examples/oidc-dex-github.md).
 
 ### The viewer's timezone — bucketing by the viewer's calendar day

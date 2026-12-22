@@ -70,7 +70,8 @@ export interface OidcConfig {
   issuer: string;
   clientId: string;
   clientSecret?: string;
-  /** Accepted `aud` values for bearer tokens (default: the client id). */
+  /** Accepted `aud` values for bearer tokens: the app's own API audience (no default). Bearer
+   *  access is disabled when it is empty or names the client id — see {@link bearerPolicy}. */
   audience: string[];
   scopes: string[];
   /** Absolute callback URL registered with the issuer. Derived from the request when unset. */
@@ -184,7 +185,8 @@ export function readOidcConfig(manifest: AppManifest, env: (name: string) => str
     issuer: issuer.replace(/\/+$/, ""),
     clientId,
     clientSecret,
-    audience: strList(e(AUTH_ENV.audience)) ?? strList(p.audience) ?? [clientId],
+    // No default (issue #776): defaulting to the client id let an ID token act as a bearer token.
+    audience: strList(e(AUTH_ENV.audience)) ?? strList(p.audience) ?? [],
     scopes: strList(e(AUTH_ENV.scopes)) ?? strList(p.scopes) ?? DEFAULT_SCOPES,
     redirectUri: checkedRedirectUri(e(AUTH_ENV.redirectUri) ?? str(p.redirectUri)),
     claims: {
@@ -214,6 +216,31 @@ function checkedRedirectUri(v: string | undefined): string | undefined {
     throw new Error(`invalid OIDC redirect URI ${JSON.stringify(v)} (${AUTH_ENV.redirectUri} / security.providers[].redirectUri): must be an absolute http(s) URL without credentials or a fragment`);
   }
   return v;
+}
+
+/** Whether bearer access is on, and the audience it accepts (issue #776, ADR 0069). */
+export type BearerPolicy = { enabled: true; audience: readonly string[] } | { enabled: false; reason: string };
+
+/**
+ * The bearer-token policy derived from the config — the single rule for both the runtime check
+ * and the startup message. A bearer token must carry the app's own API audience, which must
+ * differ from the client id: the issuer mints the browser login's ID token for the client id, so
+ * accepting that audience would let an ID token (for example one leaked from a browser) act as an
+ * access token. With no audience configured, or a list that contains the client id, bearer
+ * access is disabled (browser login is unaffected). There is deliberately no switch to restore
+ * the old client-id default.
+ */
+export function bearerPolicy(config: Pick<OidcConfig, "clientId" | "audience">): BearerPolicy {
+  if (config.audience.length === 0) {
+    return { enabled: false, reason: `no API audience is configured; set ${AUTH_ENV.audience} (or security.providers[].audience) to the audience your issuer puts in access tokens for this API` };
+  }
+  if (config.audience.includes(config.clientId)) {
+    return {
+      enabled: false,
+      reason: `the API audience (${AUTH_ENV.audience} / security.providers[].audience) contains the client id "${config.clientId}", which ID tokens also carry; configure a separate API audience and remove the client id from the list`,
+    };
+  }
+  return { enabled: true, audience: config.audience };
 }
 
 // ————————————————————————————————————————————————————————————————— encoding
@@ -889,9 +916,12 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
   const rawFetch: FetchLike = opts.fetch ?? ((input, init) => fetch(input, init));
   const fetchFn = withFetchDeadline(rawFetch, opts.fetchTimeoutMs ?? DEFAULT_ISSUER_FETCH_TIMEOUT_MS);
   const log = opts.log ?? (() => {});
+  const bearer = bearerPolicy(config);
+  if (!bearer.enabled) log("warn", `OIDC bearer access is disabled: ${bearer.reason}. Browser login still works.`, {});
   const oidc = new OidcClient({
     issuer: config.issuer,
-    audience: config.audience,
+    // A disabled bearer path accepts no audience at all; browser login passes its own (the client id).
+    audience: bearer.enabled ? bearer.audience : [],
     fetch: rawFetch, // OidcClient applies the same deadline itself
     fetchTimeoutMs: opts.fetchTimeoutMs,
     now,
@@ -933,6 +963,7 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     if (authz !== null && /^bearer(?:\s|$)/i.test(authz.trim())) {
       const token = authz.trim().replace(/^bearer\s*/i, "");
       if (token.length === 0) return { caller: ANONYMOUS_CALLER, via: "none", error: "empty bearer token" };
+      if (!bearer.enabled) return { caller: ANONYMOUS_CALLER, via: "none", error: "bearer access is disabled on this app (no separate API audience is configured)" };
       try {
         return { caller: callerFromClaims(await oidc.verify(token)), via: "bearer" };
       } catch (e) {
@@ -1195,6 +1226,7 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
         issuer: config.issuer,
         clientId: config.clientId,
         audience: config.audience,
+        bearer: bearer.enabled ? "enabled" : "disabled",
         requireLogin: config.requireLogin,
         groupRoles: config.groupRoles,
         sessionSecret: config.sessionSecretEphemeral ? "ephemeral" : "configured",

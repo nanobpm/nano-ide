@@ -295,7 +295,12 @@ async function reconcileOnce(
     return value;
   };
   const settled = (key: string): boolean => projectedStateOf(key) === TERMINATED_STATE;
-  const liveKeys = keys.filter((key) => !settled(key));
+  // Refresh every key still projected SUSPENDED INDEPENDENTLY of the status selector: a suspended instance
+  // that resumed and whose worker moved its row out of the selector (or into a terminal status) would
+  // otherwise never be re-queried, so its stale SUSPENDED marker would mask the stored status forever.
+  // Re-syncing a key another binding owns is an idempotent no-op against engine truth, so this is safe.
+  const suspendedKeys = new Set(projections?.instanceState.keysInState(SUSPENDED_STATE) ?? []);
+  const liveKeys = [...new Set([...keys, ...suspendedKeys])].filter((key) => !settled(key));
 
   const snapshots = liveKeys.length > 0
     ? await api.engine.searchProcessInstances({ processInstanceKeys: liveKeys })
@@ -307,11 +312,13 @@ async function reconcileOnce(
   let reconciled = 0;
   const terminatedKeys = new Set<string>();
   for (const snap of snapshots) {
-    if (!keyToRows.has(snap.processInstanceKey)) continue; // not one we were tracking
+    if (!keyToRows.has(snap.processInstanceKey) && !suspendedKeys.has(snap.processInstanceKey)) continue; // not tracked
     // SUSPENDED is surfaced as its own (non-terminal) state (issue #750): recorded so the derived
-    // wait-on-human edge excludes the paused instance's open tasks, and flipped back to ACTIVE on resume.
-    // No termination is recorded. COMPLETED stays unrecorded (the app's finalize worker owns it).
-    if (snap.state === SUSPENDED_STATE || snap.state === "ACTIVE") {
+    // wait-on-human edge excludes the paused instance's open tasks, and retired (back to ACTIVE) on any
+    // non-suspended, non-terminated snapshot — a resume OR a completion between polls — so a stale marker
+    // can never mask the stored outcome. No termination is recorded; COMPLETED itself stays unrecorded
+    // (the app's finalize worker owns it), and a recorded TERMINATED is never overwritten.
+    if (snap.state !== TERMINATED_STATE) {
       // Fresh read AFTER the awaited search (a cancel can record TERMINATED while it is in flight); it
       // also refreshes the per-pass cache so later `settled` checks see the post-search state.
       stateCache.delete(snap.processInstanceKey);
@@ -325,7 +332,6 @@ async function reconcileOnce(
       );
       continue;
     }
-    if (snap.state !== TERMINATED_STATE) continue;
     terminatedKeys.add(snap.processInstanceKey);
     reconciled += reconcileTerminatedKey(api, projections, snap.processInstanceKey);
   }

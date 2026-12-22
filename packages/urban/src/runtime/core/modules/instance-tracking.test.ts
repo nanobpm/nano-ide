@@ -656,6 +656,50 @@ for (const snapState of ["SUSPENDED", "ACTIVE"] as const) {
   });
 }
 
+test("issue #750: a SUSPENDED instance that completes between polls retires its SUSPENDED marker", async () => {
+  const states: Record<string, ProcessInstanceSnapshot["state"]> = { pi1: "SUSPENDED" };
+  const openTasks: Record<string, number> = { pi1: 1 };
+  const { engine } = fakeEngine(states, openTasks);
+  const h = await withHarness(engine, PLANS_DDL, async (t) => {
+    await t.insert({ plan_key: "p1", process_key: "pi1", status: "converging", note: null });
+  });
+  const sched = fakeScheduler();
+  const handle = mount(h, [waitingBinding()], sched);
+  await sched.advance(1000);
+  assert.equal(derivedOne(h, "pi1"), "SUSPENDED");
+  states.pi1 = "COMPLETED";
+  openTasks.pi1 = 0;
+  await sched.advance(1000);
+  assert.notEqual(projectedState(h, "pi1"), "SUSPENDED");
+  assert.notEqual(projectedState(h, "pi1"), "TERMINATED"); // no termination recorded
+  assert.equal(derivedOne(h, "pi1"), "converging"); // the stored outcome is no longer masked
+  await handle.stop();
+  await h.close();
+});
+
+for (const exit of ["COMPLETED", "ACTIVE"] as const) {
+  test(`issue #750: a SUSPENDED instance that leaves the activeStatuses selector is still refreshed (${exit})`, async () => {
+    const states: Record<string, ProcessInstanceSnapshot["state"]> = { pi1: "SUSPENDED" };
+    const { engine } = fakeEngine(states, { pi1: 0 });
+    const h = await withHarness(engine, PLANS_DDL, async (t) => {
+      await t.insert({ plan_key: "p1", process_key: "pi1", status: "dispatched", note: null });
+    });
+    const sched = fakeScheduler();
+    const handle = mount(h, [activeWaitingBinding()], sched);
+    await sched.advance(1000);
+    assert.equal(derivedOne(h, "pi1"), "SUSPENDED");
+    // Resume (and possibly complete), and the worker moves the row OUT of the allow-list.
+    states.pi1 = exit;
+    await h.table.update("pi1", { status: "done" });
+    await sched.advance(1000);
+    assert.notEqual(projectedState(h, "pi1"), "SUSPENDED");
+    assert.notEqual(projectedState(h, "pi1"), "TERMINATED");
+    assert.equal(derivedOne(h, "pi1"), "done");
+    await handle.stop();
+    await h.close();
+  });
+}
+
 test("issue #750: a never-suspended ACTIVE instance writes no instance-state row", async () => {
   const { engine } = fakeEngine({ pi1: "ACTIVE" }, { pi1: 1 });
   const h = await withHarness(engine, PLANS_DDL, async (t) => {

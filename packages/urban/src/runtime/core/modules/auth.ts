@@ -228,7 +228,9 @@ export function b64url(bytes: Uint8Array): string {
 }
 
 export function b64urlDecode(s: string): Uint8Array<ArrayBuffer> {
-  if (!/^[A-Za-z0-9_-]*$/.test(s)) throw new AuthError("malformed base64url");
+  // `length % 4 === 1` is never valid base64url: reject it here as an AuthError (→ 401) instead of
+  // letting `atob` throw a DOMException that reads as an issuer failure (#676).
+  if (!/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw new AuthError("malformed base64url");
   const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
   const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
   const out = new Uint8Array(bin.length);
@@ -518,7 +520,7 @@ export class OidcClient {
     const ok = await crypto.subtle.verify(spec.verifyAlg, key, b64urlDecode(s), enc.encode(`${h}.${p}`));
     if (!ok) throw new AuthError("bad JWT signature");
     const claims = parseJsonRecord(b64urlDecode(p));
-    if (claims.iss !== this.issuer && (typeof claims.iss !== "string" || claims.iss.replace(/\/+$/, "") !== this.issuer)) {
+    if (!sameIssuer(claims.iss, this.issuer)) {
       throw new AuthError("JWT issuer mismatch");
     }
     const accepted = opts.audience ?? this.audience;
@@ -535,6 +537,11 @@ export class OidcClient {
     if (opts.nonce !== undefined && claims.nonce !== opts.nonce) throw new AuthError("ID token nonce mismatch");
     return claims;
   }
+}
+
+/** True when `iss` names `issuer` (a trailing slash tolerated, as in {@link OidcClient.verify}). */
+function sameIssuer(iss: unknown, issuer: string): boolean {
+  return typeof iss === "string" && iss.replace(/\/+$/, "") === issuer.replace(/\/+$/, "");
 }
 
 /** Read a JWT NumericDate claim: absent → undefined (or an error when `required`); present but
@@ -858,14 +865,16 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
   };
 
   /** Build a caller from verified claims (bearer or ID token). */
-  const callerFromClaims = (claims: Record<string, unknown>): Caller => {
+  const callerFromClaims = (claims: Record<string, unknown>, human = false): Caller => {
     const username = str(claimAt(claims, config.claims.username));
     const groups = groupsFromClaim(claimAt(claims, config.claims.groups));
     const clientId = str(claims.client_id) ?? str(claims.azp);
+    const user = human || username !== undefined;
     return {
-      kind: username ? "user" : "client",
+      kind: user ? "user" : "client",
       username,
-      clientId: clientId ?? (username ? undefined : str(claims.sub)),
+      // A human's subject is never presented as an OAuth client id (#676).
+      clientId: clientId ?? (user ? undefined : str(claims.sub)),
       login: str(claimAt(claims, config.claims.login)),
       subject: str(claims.sub),
       groups,
@@ -892,9 +901,10 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     const raw = parseCookies(req.headers.get("cookie"))[SESSION_COOKIE];
     if (raw) {
       const s = await verifySignedValue(config.sessionSecret, raw, now());
-      if (s && isRecord(s.claims) && typeof s.csrf === "string") {
-        const c = callerFromClaims(s.claims);
-        return { caller: { ...c, kind: "user" }, via: "session", csrf: s.csrf };
+      // A session is bound to the issuer that minted it (#676): one sharing the session secret but
+      // minted against another issuer (reconfigured app, sibling app) is not this app's identity.
+      if (s && isRecord(s.claims) && typeof s.csrf === "string" && sameIssuer(s.claims.iss, config.issuer)) {
+        return { caller: callerFromClaims(s.claims, true), via: "session", csrf: s.csrf };
       }
     }
     return { caller: ANONYMOUS_CALLER, via: "none" };

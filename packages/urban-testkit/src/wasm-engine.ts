@@ -12,7 +12,7 @@
 // deterministically and with no wall-clock waits.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { TestEngine } from "@nanobpm/engine-wasm/readmodel";
+import type { ParsedDefinitions, TestEngine } from "@nanobpm/engine-wasm/readmodel";
 // The engine's derived read-model DTO types — the single source of truth for the
 // shapes its REST read channel returns (`searchUserTasks` / `searchProcessInstances` /
 // `getFormByKey`). Generated from the Camunda-parity OpenAPI in engine-wasm (#881), so
@@ -314,6 +314,49 @@ function bootEngineWasm(): Promise<typeof import("@nanobpm/engine-wasm/readmodel
   return bootPromise;
 }
 
+/** Bound on {@link parsedModelFor}'s memo: a long-lived process that deploys many distinct
+ *  models must not retain every parse forever. The oldest entry is evicted once the limit
+ *  is reached. */
+const PARSED_MODEL_CACHE_LIMIT = 64;
+const parsedModelsByContent = new Map<string, ParsedDefinitions>();
+let parsedModelParses = 0;
+
+/** How many BPMN parses {@link parsedModelFor} has performed in this process (cache misses).
+ *  Internal observability seam for the #743 guard test; not re-exported from the package. */
+export function parsedModelParseCount(): number {
+  return parsedModelParses;
+}
+
+/** True when `xml` is a DMN document. The engine's shared-parse entry point
+ *  (`ParsedDefinitions.parse`) only accepts BPMN, so DMN keeps the plain `deploy` path. */
+function isDmnXml(name: string | undefined, xml: string): boolean {
+  return (name ?? "").toLowerCase().endsWith(".dmn") || xml.includes("omg.org/spec/DMN/");
+}
+
+/** The BPMN document `xml`, parsed at most once per process for a given text (#743).
+ *  `bootTestApp` builds a fresh engine per boot and re-deploys the same unchanged models;
+ *  every engine deploys this one shared parse via `TestEngine.deployParsed`. Keyed by the
+ *  full content, so a changed model is a cache miss and is re-parsed. A parse failure is
+ *  thrown and not cached. */
+export async function parsedModelFor(xml: string): Promise<ParsedDefinitions> {
+  const cached = parsedModelsByContent.get(xml);
+  if (cached !== undefined) return cached;
+  const mod = await bootEngineWasm();
+  // Re-check after the await: a concurrent caller may have parsed the same text meanwhile.
+  const raced = parsedModelsByContent.get(xml);
+  if (raced !== undefined) return raced;
+  const parsed = mod.ParsedDefinitions.parse(xml);
+  parsedModelParses++;
+  if (parsedModelsByContent.size >= PARSED_MODEL_CACHE_LIMIT) {
+    // Drop the reference only — never `free()` here: a caller that already holds the evicted
+    // handle may not have deployed it yet. wasm-bindgen's finalizer reclaims it once unreachable.
+    const oldest = parsedModelsByContent.keys().next();
+    if (!oldest.done) parsedModelsByContent.delete(oldest.value);
+  }
+  parsedModelsByContent.set(xml, parsed);
+  return parsed;
+}
+
 /**
  * An {@link EngineClient} backed by the in-process `@nanobpm/engine-wasm`
  * engine. Construct via {@link createWasmEngineClient}. Beyond the interface it
@@ -528,8 +571,18 @@ export class WasmEngineClient implements EngineClient {
       // the parent parks until it completes (`@nanobpm/engine-wasm` ≥ 0.6.0). Consequence for
       // consumers: the called process must be deployed to this same engine, or the engine raises a
       // recoverable `CalledElementError` incident on the call activity — production-faithful behaviour.
+      //
+      // BPMN deploys the process-wide shared parse (`parsedModelFor`, #743), so booting the same
+      // app N times parses each unchanged model once; DMN is not supported by the engine's shared
+      // parse entry point and still deploys from text.
       for (const r of resources) {
-        if (isEngineModel(r)) this.#liveEngine.deploy(r.content);
+        if (!isEngineModel(r)) continue;
+        if (isDmnXml(r.name, r.content)) {
+          this.#liveEngine.deploy(r.content);
+        } else {
+          const parsed = await parsedModelFor(r.content);
+          this.#liveEngine.deployParsed(parsed);
+        }
       }
       // Match `SdkEngineClient.deployResources`: the deployment accepts every resource, so the
       // `deployed` count is the total — a form (or any non-executable asset) still counts as

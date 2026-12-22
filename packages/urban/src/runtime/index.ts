@@ -249,11 +249,12 @@ export type {
 export {
   ANONYMOUS_CALLER,
   AUTH_ENV,
+  bearerPolicy,
   callerHasRole,
   createAuth,
   readOidcConfig,
 } from "./core/modules/auth.ts";
-export type { AuthService, Caller, OidcConfig } from "./core/modules/auth.ts";
+export type { AuthService, BearerPolicy, Caller, OidcConfig } from "./core/modules/auth.ts";
 export type { AppJobHandler } from "./core/modules/workers.ts";
 export {
   DEFAULT_WORKER_SETTLE_TIMEOUT_MS,

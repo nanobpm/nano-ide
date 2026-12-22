@@ -36,7 +36,7 @@ The manifest's existing ADR 0028 `security` block carries it — `mode: "oidc"` 
 | `issuer`                                   | `URBAN_OIDC_ISSUER`        | — (required to enable)                   |
 | `clientId`                                 | `URBAN_OIDC_CLIENT_ID`     | — (required to enable)                   |
 | `clientSecret` (an `${ENV}` template)      | `URBAN_OIDC_CLIENT_SECRET` | none (public client, PKCE only)          |
-| `audience`                                 | `URBAN_OIDC_AUDIENCE`      | `[clientId]`                             |
+| `audience` (the API audience, ≠ `clientId`) | `URBAN_OIDC_AUDIENCE`      | none — bearer access disabled (#776)     |
 | `scopes`                                   | `URBAN_OIDC_SCOPES`        | `openid profile email groups`            |
 | `redirectUri`                              | `URBAN_OIDC_REDIRECT_URI`  | derived from the (forwarded) request     |
 | —                                          | `URBAN_SESSION_SECRET`     | ephemeral random key (warned at boot)    |
@@ -63,6 +63,7 @@ are never logged or echoed (`inspect()` reports only `sessionSecret: "configured
    bearer is a 401, never a silent fallback to anonymous. This covers machine callers (CLI,
    workers, MCP via client-credentials) and requests through the console proxy, which forwards
    `Authorization`/`Cookie` unchanged.
+   Bearer tokens must carry the app's own **API audience** — see "Bearer audience policy" below.
 2. **Browser session** — authorization code + PKCE (S256) with `state` and `nonce`:
    `GET /app/auth/login` → issuer → `GET /app/auth/callback` (code exchange, ID-token verification)
    → a session cookie `urban_session`: HMAC-SHA256-signed, `HttpOnly; Secure; SameSite=Lax;
@@ -72,6 +73,47 @@ are never logged or echoed (`inspect()` reports only `sessionSecret: "configured
    **CSRF**: a cookie-authenticated request with a state-changing method must echo the readable
    `urban_csrf` cookie in the `x-urban-csrf` header (double submit) — else 403. Bearer requests are
    exempt (a browser never attaches them ambiently).
+
+### Bearer audience policy (issue #776)
+
+The issuer mints the browser login's **ID token** with `aud` = the client id. If the bearer path
+also accepted the client id (the original default), any ID token issued to this app — for example
+one leaked from a browser — authenticated as `Authorization: Bearer …`. The bearer path cannot
+tell ID tokens and access tokens apart by shape: Dex issues access tokens that look exactly like
+ID tokens (no RFC 9068 `typ: at+jwt`). So the distinction is made by **audience**:
+
+- Bearer access requires an explicitly configured `audience` (`URBAN_OIDC_AUDIENCE` or
+  `security.providers[].audience`) that **differs from the client id**. There is no default.
+- With **no audience configured**, or a list that **contains the client id** (alone or mixed
+  with other audiences), bearer access is **disabled**: every `Authorization: Bearer` request is
+  a 401 and the app logs one startup warning naming the setting to fix
+  (`OIDC bearer access is disabled: …`). `inspect()` reports `bearer: "enabled" | "disabled"`.
+- **Browser login is unaffected** in every case: the callback validates its ID token against the
+  client id (with the login's `nonce`), independently of `audience`.
+- There is deliberately **no switch** restoring the old client-id default.
+- **No `nonce` rule on the bearer path.** Rejecting bearer tokens that carry a `nonce` was
+  considered and left out: a real Dex puts the authorization request's `nonce` into the **access
+  token** of an authorization-code login too (verified against Dex while implementing #776), so the
+  rule would reject legitimate Dex access tokens. The audience rule alone already rejects the
+  ID tokens this app's login receives.
+
+The single implementation is `bearerPolicy()` in `auth.ts`; the runtime check and the startup
+message both derive from it.
+
+**Issuer setup.** With Dex, register the API as its own client and let callers request it as a
+cross-client audience (scope `audience:server:client_id:<api-client>`; the API client lists the
+callers in `trustedPeers`). The token's `aud` then contains the API client id. Keycloak: add an
+audience mapper (or client scope) that puts the API audience in access tokens. See
+[`../examples/oidc-dex-github.md`](../examples/oidc-dex-github.md).
+
+**Migrating** an app that relied on the old default (bearer tokens with `aud` = the client id):
+
+1. Register an API audience at the issuer (for Dex, a client such as `workforce-api` whose
+   `trustedPeers` lists your machine clients).
+2. Set `URBAN_OIDC_AUDIENCE=workforce-api` (or `security.providers[].audience`), and remove the
+   client id from any existing list.
+3. Have machine callers request that audience (Dex: add
+   `audience:server:client_id:workforce-api` to the token request's `scope`).
 
 All redirects are path-relative to the app mount root so they survive the console proxy prefix
 (`/console/app-view/<name>/…`) the app never sees. Cookies are scoped to the app's public mount (`cookiePath`, else the proxy's

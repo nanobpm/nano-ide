@@ -91,6 +91,15 @@ test("origins whose host carries CSP metacharacters fail startup for both framin
     assert.throws(() => readFramingPolicy(manifest(), env({ [FRAMING_ENV.consoleOrigin]: bad }), true), /frame ancestor/, bad);
     assert.throws(() => readFramingPolicy(manifest({ consoleOrigin: bad }), env({}), false), /security\.consoleOrigin/, bad);
   }
-  const ok = readFramingPolicy(manifest(), env({ [FRAMING_ENV.frameAncestors]: "http://127.0.0.1:3000 http://[::1]:8080 https://a-b.example.com" }), true);
-  assert.deepEqual(ok?.sources, ["http://127.0.0.1:3000", "http://[::1]:8080", "https://a-b.example.com"]);
+  const ok = readFramingPolicy(manifest(), env({ [FRAMING_ENV.frameAncestors]: "http://127.0.0.1:3000 https://a-b.example.com" }), true);
+  assert.deepEqual(ok?.sources, ["http://127.0.0.1:3000", "https://a-b.example.com"]);
+});
+
+test("IPv6 literal hosts fail startup for both framing settings, env and manifest, telling the operator to use a hostname", () => {
+  for (const bad of ["http://[::1]:8080", "https://[2001:db8::1]"]) {
+    assert.throws(() => readFramingPolicy(manifest(), env({ [FRAMING_ENV.frameAncestors]: bad }), true), /use a hostname/, bad);
+    assert.throws(() => readFramingPolicy(manifest(), env({ [FRAMING_ENV.consoleOrigin]: bad }), true), /use a hostname/, bad);
+    assert.throws(() => readFramingPolicy(manifest({ frameAncestors: [bad] }), env({}), true), /security\.frameAncestors.*use a hostname/, bad);
+    assert.throws(() => readFramingPolicy(manifest({ consoleOrigin: bad }), env({}), false), /security\.consoleOrigin.*use a hostname/, bad);
+  }
 });

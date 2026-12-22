@@ -26,7 +26,7 @@ export interface FramingPolicy {
   readonly sources: readonly string[];
 }
 
-const SAFE_HOST = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:.]+\])$/;
+const SAFE_HOST = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)$/;
 
 /** One CSP host-source for an origin: an absolute http(s) origin with no path, or a keyword. */
 function checkedSource(raw: string, what: string): string {
@@ -43,7 +43,12 @@ function checkedSource(raw: string, what: string): string {
   if (u.pathname !== "/" || u.search || u.hash || /[?#]/.test(raw) || !/^https?:\/\/[^/]+\/?$/i.test(raw)) {
     throw new Error(`invalid frame ancestor ${JSON.stringify(raw)} (${what}): must be a bare origin (no path, query or fragment)`);
   }
-  // Allowlist the host grammar (DNS labels, IPv4, bracketed IPv6) instead of trusting `URL`, which
+  // CSP host-source grammar has no IPv6-literal form: browsers drop such a source, silently
+  // blocking the frame. Fail startup instead.
+  if (u.hostname.startsWith("[")) {
+    throw new Error(`invalid frame ancestor ${JSON.stringify(raw)} (${what}): IPv6 literal hosts are not valid in CSP frame-ancestors; use a hostname`);
+  }
+  // Allowlist the host grammar (DNS labels, IPv4) instead of trusting `URL`, which
   // accepts CSP metacharacters such as `*`, `;`, `,` and `'` in hostnames — those would widen the
   // policy (`https://*`) or inject a directive delimiter into the emitted header.
   if (!SAFE_HOST.test(u.hostname)) {

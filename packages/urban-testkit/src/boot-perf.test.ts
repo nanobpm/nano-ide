@@ -2,6 +2,7 @@
 //   1. worker registration must not drain once per worker (quadratic `activateJobs`);
 //   2. the OpenAPI spec is enumerated at most once per process for the same text;
 //   3. `migrationTemplate` seeds the database from a migrated template instead of replaying.
+// Issue #743 — an unchanged BPMN model is parsed once per process across engines/boots.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm, readdir } from "node:fs/promises";
@@ -10,7 +11,7 @@ import { dirname, join } from "node:path";
 import { bootTestApp, buildMigrationTemplate, hasConnectionLocalEffect, operationsForSpec } from "./boot-app.ts";
 import { createTestHost } from "./test-host.ts";
 import { openSqliteSource } from "@nanobpm/urban/runtime";
-import { createWasmEngineClient } from "./wasm-engine.ts";
+import { createWasmEngineClient, parsedModelFor, parsedModelParseCount, parseUnretained } from "./wasm-engine.ts";
 
 const WORKERS = 12;
 const TYPES = Array.from({ length: WORKERS }, (_, i) => `perf.w${i}`);
@@ -600,3 +601,99 @@ function oneTaskProcess(type: string): { name: string; content: string; contentT
     contentType: "text/xml",
   };
 }
+
+const MODEL = (id: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" targetNamespace="http://nanobpm/testkit">
+  <process id="${id}" isExecutable="true">
+    <startEvent id="s"/>
+    <sequenceFlow id="f" sourceRef="s" targetRef="e"/>
+    <endEvent id="e"/>
+  </process>
+</definitions>`;
+
+const DECISION = `<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="perf-drd" name="perf" namespace="http://nanobpm/testkit">
+  <decision id="perfDecision" name="perf">
+    <decisionTable id="t">
+      <input id="i"><inputExpression typeRef="string"><text>a</text></inputExpression></input>
+      <output id="o" name="r" typeRef="string"/>
+      <rule id="r1"><inputEntry id="ie"><text>-</text></inputEntry><outputEntry id="oe"><text>"x"</text></outputEntry></rule>
+    </decisionTable>
+  </decision>
+</definitions>`;
+
+test("deployResources parses an unchanged BPMN model once across engines; a changed one is re-parsed (#743)", async () => {
+  const id = `perf_parse_${process.pid}_${Date.now()}`;
+  const before = parsedModelParseCount();
+  for (let boot = 0; boot < 3; boot++) {
+    const engine = await createWasmEngineClient();
+    try {
+      await engine.deployResources([
+        { name: "p.bpmn", content: MODEL(id), contentType: "text/xml" },
+        { name: "d.dmn", content: DECISION, contentType: "text/xml" },
+      ]);
+      const { processInstanceKey } = await engine.createInstance({ processDefinitionId: id });
+      const rows = await engine.searchProcessInstances({ processInstanceKeys: [processInstanceKey] });
+      assert.equal(rows[0]?.state, "COMPLETED", `boot ${boot}: the shared parse deploys a runnable process`);
+    } finally {
+      await engine.close();
+    }
+  }
+  assert.equal(parsedModelParseCount() - before, 1, "3 boots of an unchanged model parse it once");
+  assert.equal(await parsedModelFor(MODEL(id)), await parsedModelFor(MODEL(id)), "same text, same parse");
+
+  const changed = `${id}_v2`;
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([{ name: "p.bpmn", content: MODEL(changed), contentType: "text/xml" }]);
+    assert.equal(parsedModelParseCount() - before, 2, "a changed model is a cache miss and is re-parsed");
+    const { processInstanceKey } = await engine.createInstance({ processDefinitionId: changed });
+    assert.ok(processInstanceKey);
+  } finally {
+    await engine.close();
+  }
+});
+
+test("a malformed BPMN model still fails deployResources and is not cached (#743)", async () => {
+  const before = parsedModelParseCount();
+  const engine = await createWasmEngineClient();
+  try {
+    await assert.rejects(
+      engine.deployResources([{ name: "bad.bpmn", content: "<definitions/>", contentType: "text/xml" }]),
+    );
+    assert.equal(parsedModelParseCount(), before, "a failed parse is not counted as cached");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("parseUnretained clears the WASM-side parse cache after every parse, success or failure (#743)", () => {
+  const calls: string[] = [];
+  const parser = {
+    parse(xml: string): string {
+      calls.push(`parse:${xml}`);
+      if (xml === "bad") throw new Error("parse error");
+      return `handle:${xml}`;
+    },
+    clearCache(): void {
+      calls.push("clear");
+    },
+  };
+  assert.equal(parseUnretained(parser, "ok"), "handle:ok");
+  assert.throws(() => parseUnretained(parser, "bad"), /parse error/);
+  assert.deepEqual(calls, ["parse:ok", "clear", "parse:bad", "clear"]);
+});
+
+test("a namespace-free DMN document deployed as generic XML keeps the engine's text-deploy DMN fallback (#743)", async () => {
+  // No DMN namespace and no `.dmn` extension: only the engine's own BPMN→DMN text fallback can
+  // recognise it, so a failed shared BPMN parse must fall back to the text deploy, not reject.
+  const bare = DECISION.replace(' xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/"', "");
+  assert.ok(!bare.includes("omg.org/spec/DMN/"));
+  const engine = await createWasmEngineClient();
+  try {
+    const res = await engine.deployResources([{ name: "decision.xml", content: bare, contentType: "text/xml" }]);
+    assert.equal(res.deployed, 1);
+  } finally {
+    await engine.close();
+  }
+});

@@ -170,7 +170,7 @@ test("caller: a client-credentials token (no username claim) → client caller",
 test("caller: a valid session cookie → user caller; a forged one → anonymous", async () => {
   const auth = createAuth(config("https://issuer.invalid"));
   const exp = Math.floor(Date.now() / 1000) + 60;
-  const good = await signValue("test-session-secret", { claims: { preferred_username: "bob", groups: ["acme:ops"] }, csrf: "c1", exp });
+  const good = await signValue("test-session-secret", { claims: { iss: "https://issuer.invalid", preferred_username: "bob", groups: ["acme:ops"] }, csrf: "c1", exp });
   const r = await auth.resolve(req("GET", "/x", { cookie: `other=1; ${SESSION_COOKIE}=${good}` }));
   assert.equal(r.via, "session");
   assert.equal(r.caller.username, "bob");
@@ -234,7 +234,7 @@ test("gate: cookie-authenticated state changes need the CSRF header; bearer ones
   await withIssuer(async (iss) => {
     const auth = createAuth(config(iss.url));
     const exp = Math.floor(Date.now() / 1000) + 60;
-    const s = await signValue("test-session-secret", { claims: { preferred_username: "bob" }, csrf: "tok", exp });
+    const s = await signValue("test-session-secret", { claims: { iss: iss.url, preferred_username: "bob" }, csrf: "tok", exp });
     const cookie = `${SESSION_COOKIE}=${s}`;
     assert.equal((await auth.authorize(req("GET", "/x", { cookie }))).ok, true, "safe method needs no token");
     const missing = await auth.authorize(req("POST", "/x", { cookie }));
@@ -947,4 +947,43 @@ test("projectClaim: keeps only the configured nested leaf, merges shared ancesto
   assert.equal(Object.hasOwn(kept, "a"), false);
   assert.equal(Object.hasOwn(kept, "missing"), false);
   assert.equal(claims.profile.avatar.length, 4096); // the source claims are never mutated
+});
+
+// ——— follow-up security pass (issue #676)
+
+test("JWT (#676): a segment of impossible base64url length is an AuthError (401), never an internal error", async () => {
+  await withIssuer(async (iss) => {
+    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    const [h, p] = (await signJwt(iss.signer, claims(iss))).split(".");
+    // length % 4 === 1 is never valid base64url; atob would throw a DOMException instead.
+    for (const token of [`A.${p}.x`, `${h}.A.x`, `${h}.${p}.A`, `AAAAA.${p}.x`]) {
+      await assert.rejects(c.verify(token), (e: unknown) => e instanceof Error && e.name === "AuthError", token);
+    }
+    const logs: string[] = [];
+    const auth = createAuth(config(iss.url), { log: (_l, msg) => logs.push(msg) });
+    const r = await auth.resolve(req("GET", "/x", { authorization: "Bearer " + `${h}.${p}.A` }));
+    assert.match(r.error ?? "", /base64url/);
+    assert.deepEqual(logs, [], "a malformed token is not logged as an issuer failure");
+  });
+});
+
+test("session (#676): a session without a username claim never presents its subject as an OAuth client id", async () => {
+  const auth = createAuth(config("https://issuer.invalid", { sessionSecret: "s3" }));
+  const exp = Math.floor(Date.now() / 1000) + 60;
+  const s = await signValue("s3", { claims: { iss: "https://issuer.invalid", sub: "human-1" }, csrf: "c1", exp });
+  const r = await auth.resolve(req("GET", "/x", { cookie: `${SESSION_COOKIE}=${s}` }));
+  assert.equal(r.via, "session");
+  assert.equal(r.caller.kind, "user");
+  assert.equal(r.caller.subject, "human-1");
+  assert.equal(r.caller.clientId, undefined);
+});
+
+test("session (#676): a session minted for another issuer (same secret) is not accepted", async () => {
+  const auth = createAuth(config("https://issuer-b.invalid", { sessionSecret: "s3" }));
+  const exp = Math.floor(Date.now() / 1000) + 60;
+  const other = await signValue("s3", { claims: { iss: "https://issuer-a.invalid", sub: "u", preferred_username: "root" }, csrf: "c1", exp });
+  const r = await auth.resolve(req("GET", "/x", { cookie: `${SESSION_COOKIE}=${other}` }));
+  assert.equal(r.caller, ANONYMOUS_CALLER);
+  const mine = await signValue("s3", { claims: { iss: "https://issuer-b.invalid/", sub: "u", preferred_username: "bob" }, csrf: "c1", exp });
+  assert.equal((await auth.resolve(req("GET", "/x", { cookie: `${SESSION_COOKIE}=${mine}` }))).caller.username, "bob");
 });

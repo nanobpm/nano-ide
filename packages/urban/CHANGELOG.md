@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.2...@nanobpm/urban-1.0.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **urban:** OIDC bearer tokens are only accepted when URBAN_OIDC_AUDIENCE (or security.providers[].audience) is set to the app's API audience, which must not contain the OIDC client id. Register that audience at the issuer (Dex: a client such as `<app>-api` whose trustedPeers lists the machine clients, requested with the scope `audience:server:client_id:<app>-api`) and set URBAN_OIDC_AUDIENCE to it. Without it, every bearer request is a 401.
+
+### Bug Fixes
+
+* **urban:** require a separate API audience for OIDC bearer tokens ([#790](https://github.com/nanobpm/nano-ide/issues/790)) ([9ad6a13](https://github.com/nanobpm/nano-ide/commit/9ad6a13d409fb98efa08839d93f61ebb1b5e5369))
+
 ## [0.113.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.1...@nanobpm/urban-0.113.2) (2026-12-22)
 
 

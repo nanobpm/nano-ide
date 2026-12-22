@@ -117,6 +117,17 @@ export class InstanceStateStore {
     return this.recordState(snapshot.processInstanceKey, snapshot.state, waitingOnHuman);
   }
 
+  /** Every instance key currently projected in `state` (e.g. the SUSPENDED markers the reconciler must
+   *  keep refreshing even after their rows leave a binding's status selector). */
+  keysInState(state: ProcessInstanceState): string[] {
+    return this.#db
+      .all<{ process_instance_key: string }>(
+        `SELECT process_instance_key FROM ${INSTANCE_STATE_TABLE} WHERE state = ?`,
+        [state],
+      )
+      .map((row) => row.process_instance_key);
+  }
+
   /** The projected canonical state for an instance, or `undefined` if none recorded. */
   getState(processInstanceKey: string): InstanceStateRow | undefined {
     const rows = this.#db.all<InstanceStateDbRow>(

@@ -585,6 +585,134 @@ test("#422: an answered escalation reads NON-stale by construction (tearing is g
   await h.close();
 });
 
+test("issue #750: a SUSPENDED instance with open user tasks is surfaced as SUSPENDED, not waiting on a human, and records no termination", async () => {
+  const states: Record<string, ProcessInstanceSnapshot["state"]> = { pi1: "SUSPENDED", pi2: "ACTIVE" };
+  const { engine } = fakeEngine(states, { pi1: 1, pi2: 1 });
+  const h = await withHarness(engine, PLANS_DDL, async (t) => {
+    await t.insert({ plan_key: "p1", process_key: "pi1", status: "converging", note: null });
+    await t.insert({ plan_key: "p2", process_key: "pi2", status: "converging", note: null });
+  });
+  const sched = fakeScheduler();
+  const handle = mount(h, [waitingBinding()], sched);
+  await sched.advance(1000);
+  assert.equal(projectedState(h, "pi1"), "SUSPENDED"); // its own state, not TERMINATED
+  assert.equal(projectedOpenTasks(h, "pi1"), 1); // tasks still refreshed (it can resume)
+  assert.equal(derivedOne(h, "pi1"), "SUSPENDED"); // its own state; excluded from the waiting-on-human view
+  assert.equal(derivedOne(h, "pi2"), "awaiting_operator");
+  // Excluded from waiting-on-human counts too.
+  const counts = h.db.all<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM plans__tracking WHERE derived_status = 'awaiting_operator'",
+  );
+  assert.equal(Number(counts[0]?.n), 1);
+  // Resume: the instance goes ACTIVE again and is waiting on a human once more.
+  states.pi1 = "ACTIVE";
+  await sched.advance(1000);
+  assert.equal(projectedState(h, "pi1"), "ACTIVE");
+  assert.equal(derivedOne(h, "pi1"), "awaiting_operator");
+  await handle.stop();
+  await h.close();
+});
+
+test("issue #750: a SUSPENDED instance whose STORED status is the waiting status is not counted as waiting", async () => {
+  const { engine } = fakeEngine({ pi1: "SUSPENDED" }, { pi1: 1 });
+  const h = await withHarness(engine, PLANS_DDL, async (t) => {
+    await t.insert({ plan_key: "p1", process_key: "pi1", status: "awaiting_operator", note: null });
+    await t.insert({ plan_key: "p2", process_key: "pi1", status: "awaiting_operator", note: null });
+  });
+  const sched = fakeScheduler();
+  const handle = mount(h, [waitingBinding()], sched);
+  await sched.advance(1000);
+  assert.deepEqual(derived(h, "pi1"), ["SUSPENDED", "SUSPENDED"]);
+  const counts = h.db.all<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM plans__tracking WHERE derived_status = 'awaiting_operator'",
+  );
+  assert.equal(Number(counts[0]?.n), 0);
+  await handle.stop();
+  await h.close();
+});
+
+for (const snapState of ["SUSPENDED", "ACTIVE"] as const) {
+  test(`issue #750: a cancel recorded during the search is not overwritten by a stale ${snapState} snapshot`, async () => {
+    const { engine } = fakeEngine({ pi1: snapState }, { pi1: 1 });
+    const h = await withHarness(engine, PLANS_DDL, async (t) => {
+      await t.insert({ plan_key: "p1", process_key: "pi1", status: "converging", note: null });
+    });
+    const projections = tryInstanceProjections(h.api);
+    assert.ok(projections);
+    if (snapState === "ACTIVE") projections.instanceState.recordState("pi1", "SUSPENDED");
+    const search = engine.searchProcessInstances.bind(engine);
+    engine.searchProcessInstances = async (q) => {
+      const out = await search(q);
+      reconcileTerminatedKey(h.api, projections, "pi1"); // a cancel lands while the search is in flight
+      return out;
+    };
+    const sched = fakeScheduler();
+    const handle = mount(h, [waitingBinding()], sched);
+    await sched.advance(1000);
+    assert.equal(projectedState(h, "pi1"), "TERMINATED");
+    assert.equal(derivedOne(h, "pi1"), "abandoned");
+    await handle.stop();
+    await h.close();
+  });
+}
+
+test("issue #750: a SUSPENDED instance that completes between polls retires its SUSPENDED marker", async () => {
+  const states: Record<string, ProcessInstanceSnapshot["state"]> = { pi1: "SUSPENDED" };
+  const openTasks: Record<string, number> = { pi1: 1 };
+  const { engine } = fakeEngine(states, openTasks);
+  const h = await withHarness(engine, PLANS_DDL, async (t) => {
+    await t.insert({ plan_key: "p1", process_key: "pi1", status: "converging", note: null });
+  });
+  const sched = fakeScheduler();
+  const handle = mount(h, [waitingBinding()], sched);
+  await sched.advance(1000);
+  assert.equal(derivedOne(h, "pi1"), "SUSPENDED");
+  states.pi1 = "COMPLETED";
+  openTasks.pi1 = 0;
+  await sched.advance(1000);
+  assert.notEqual(projectedState(h, "pi1"), "SUSPENDED");
+  assert.notEqual(projectedState(h, "pi1"), "TERMINATED"); // no termination recorded
+  assert.equal(derivedOne(h, "pi1"), "converging"); // the stored outcome is no longer masked
+  await handle.stop();
+  await h.close();
+});
+
+for (const exit of ["COMPLETED", "ACTIVE"] as const) {
+  test(`issue #750: a SUSPENDED instance that leaves the activeStatuses selector is still refreshed (${exit})`, async () => {
+    const states: Record<string, ProcessInstanceSnapshot["state"]> = { pi1: "SUSPENDED" };
+    const { engine } = fakeEngine(states, { pi1: 0 });
+    const h = await withHarness(engine, PLANS_DDL, async (t) => {
+      await t.insert({ plan_key: "p1", process_key: "pi1", status: "dispatched", note: null });
+    });
+    const sched = fakeScheduler();
+    const handle = mount(h, [activeWaitingBinding()], sched);
+    await sched.advance(1000);
+    assert.equal(derivedOne(h, "pi1"), "SUSPENDED");
+    // Resume (and possibly complete), and the worker moves the row OUT of the allow-list.
+    states.pi1 = exit;
+    await h.table.update("pi1", { status: "done" });
+    await sched.advance(1000);
+    assert.notEqual(projectedState(h, "pi1"), "SUSPENDED");
+    assert.notEqual(projectedState(h, "pi1"), "TERMINATED");
+    assert.equal(derivedOne(h, "pi1"), "done");
+    await handle.stop();
+    await h.close();
+  });
+}
+
+test("issue #750: a never-suspended ACTIVE instance writes no instance-state row", async () => {
+  const { engine } = fakeEngine({ pi1: "ACTIVE" }, { pi1: 1 });
+  const h = await withHarness(engine, PLANS_DDL, async (t) => {
+    await t.insert({ plan_key: "p1", process_key: "pi1", status: "converging", note: null });
+  });
+  const sched = fakeScheduler();
+  const handle = mount(h, [waitingBinding()], sched);
+  await sched.advance(1000);
+  assert.equal(projectedState(h, "pi1"), undefined);
+  await handle.stop();
+  await h.close();
+});
+
 test("terminated wins over an open user task (precedence)", async () => {
   // A terminated instance that also (transiently) reports an open user task must derive to the
   // terminal status, never awaiting_operator — onTerminated has precedence, and the terminal record
@@ -979,7 +1107,9 @@ test("memoizes the settled-state projection lookup — one settled getState per 
   const sched = fakeScheduler();
   const handle = mount(h, [planBinding({ onWaitingHuman: { set: { status: "awaiting_operator" } } })], sched);
   await sched.advance(1000);
-  assert.equal(getStateQueries, 2); // 1 memoized `settled` + 1 terminal-recheck (un-memoized: 3)
+  // 1 memoized `settled` + 1 post-search freshness read (issue #750 cancel race; refreshes the cache)
+  // + 1 terminal-recheck (un-memoized: 4).
+  assert.equal(getStateQueries, 3);
   await handle.stop();
   await h.close();
 });

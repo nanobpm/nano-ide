@@ -937,6 +937,22 @@ test("urban_debug_instance_state reports waitingOnHuman from open user tasks", a
   assert.deepEqual(state, { processInstanceKey: "pi-7", state: "ACTIVE", waitingOnHuman: true });
 });
 
+test("urban_debug_instance_state: a SUSPENDED instance with open user tasks is NOT waiting on a human (issue #750)", async () => {
+  const snapshot: ProcessInstanceSnapshot = { processInstanceKey: "pi-7", state: "SUSPENDED" };
+  const engine = fakeEngine({
+    searchProcessInstances: async () => [snapshot],
+    openUserTasks: async () => [{ userTaskKey: "ut-1", processInstanceKey: "pi-7" }],
+  });
+  const { router } = buildHarness({ engine });
+  const session = await connect(router);
+  const call = await rpc(router, session, "tools/call", {
+    name: "urban_debug_instance_state",
+    arguments: { processInstanceKey: "pi-7" },
+  });
+  const state = JSON.parse(toolContentText(call.result));
+  assert.deepEqual(state, { processInstanceKey: "pi-7", state: "SUSPENDED", waitingOnHuman: false });
+});
+
 test("urban_debug_instance_state returns null when the engine has no such instance", async () => {
   let openUserTasksCalled = false;
   const engine = fakeEngine({

@@ -791,7 +791,7 @@ function buildDebugTools(app: AppApi): DebugTool[] {
     {
       name: `${DEBUG_PREFIX}instance_state`,
       description:
-        `Engine truth: the live lifecycle state of a process instance (${PROCESS_INSTANCE_STATES.join("/")}) via searchProcessInstances, plus \`waitingOnHuman\` from its open user tasks. \`null\` means the engine has no such instance (not merely 'not yet terminal').`,
+        `Engine truth: the live lifecycle state of a process instance (${PROCESS_INSTANCE_STATES.join("/")}) via searchProcessInstances, plus \`waitingOnHuman\` from its open user tasks (always false for a SUSPENDED instance: its tasks are paused). \`null\` means the engine has no such instance (not merely 'not yet terminal').`,
       inputSchema: {
         type: "object",
         properties: { processInstanceKey: OPTIONAL_STRING },
@@ -802,7 +802,7 @@ function buildDebugTools(app: AppApi): DebugTool[] {
         const [snapshot] = await app.engine.searchProcessInstances({ processInstanceKeys: [key] });
         if (!snapshot) return null;
         const openTasks = await app.engine.openUserTasks({ processInstanceKey: key });
-        return { processInstanceKey: key, state: snapshot.state, waitingOnHuman: openTasks.length > 0 };
+        return { processInstanceKey: key, state: snapshot.state, waitingOnHuman: snapshot.state !== "SUSPENDED" && openTasks.length > 0 };
       },
     },
     {

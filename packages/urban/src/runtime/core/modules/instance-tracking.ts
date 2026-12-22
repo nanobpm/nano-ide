@@ -38,7 +38,7 @@ import type { UserTaskSummary } from "../host.ts";
 import { type InstanceTracking, isConfiguredStatusSelector } from "../manifest.ts";
 import { assertSqlIdentifier, lookupColumn, readModelRegistry } from "../read-model.ts";
 import { registerCanonicalProjections } from "./canonical-projections.ts";
-import { defineInstanceTrackingReadModel, instanceTrackingReadModelTarget, TERMINATED_STATE } from "./instance-status-read-model.ts";
+import { defineInstanceTrackingReadModel, instanceTrackingReadModelTarget, SUSPENDED_STATE, TERMINATED_STATE } from "./instance-status-read-model.ts";
 import { INSTANCE_STATE_PROJECTION, InstanceStateStore } from "./instance-state-store.ts";
 import { OpenUserTasksStore } from "./open-user-tasks-store.ts";
 import { defaultScheduler, MAX_TIMER_DELAY_MS, type SchedulerDeps } from "./scheduler.ts";
@@ -180,6 +180,32 @@ export function reconcileWaitingHumanKey(
 }
 
 
+/** Record (or clear, on resume) the SUSPENDED state of a live instance in `urban_instance_state`.
+ *  Never records a termination and never overrides a recorded TERMINATED (terminal wins). Resuming only
+ *  rewrites a row previously recorded SUSPENDED, so an ACTIVE instance that was never paused writes
+ *  nothing. Absent-safe and never throws through. Returns 1 when it changed the projection, else 0. */
+export function reconcileSuspendedKey(
+  api: Pick<AppApi, "log">,
+  projections: InstanceProjections | undefined,
+  processInstanceKey: string,
+  suspended: boolean,
+  /** The already-read projected state (`{ state: undefined }` = never recorded); read when omitted. */
+  known?: { readonly state: string | undefined },
+): number {
+  const key = String(processInstanceKey ?? "");
+  if (!projections || !key) return 0;
+  try {
+    const current = (known ?? { state: projections.instanceState.getState(key)?.state }).state;
+    if (current === TERMINATED_STATE) return 0;
+    if (suspended) return projections.instanceState.recordState(key, SUSPENDED_STATE) ? 1 : 0;
+    if (current !== SUSPENDED_STATE) return 0;
+    return projections.instanceState.recordState(key, "ACTIVE") ? 1 : 0;
+  } catch (err) {
+    api.log("warn", "instanceTracking: failed to record suspended state", { processInstanceKey: key, error: String(err) });
+    return 0;
+  }
+}
+
 /** Poll one binding's instances once. Selects the active rows, asks the engine which of their instances
  *  are TERMINATED, and FEEDS that terminal fact into the canonical `urban_instance_state` projection;
  *  then, for the binding's wait-on-human edge (`onWaitingHuman`, issue #355), FEEDS each non-terminated
@@ -261,18 +287,23 @@ async function reconcileOnce(
   // settled set cannot change mid-pass except for keys THIS pass terminates, and those are already
   // excluded downstream via `terminatedKeys`, so caching the first result per key is behaviour-preserving
   // and caps the projection at one query per distinct key (bounding a large-backlog pass's SQL fan-out).
-  const settledCache = new Map<string, boolean>();
-  const settled = (key: string): boolean => {
-    const cached = settledCache.get(key);
-    if (cached !== undefined) return cached;
-    const value = projections?.instanceState.getState(key)?.state === TERMINATED_STATE;
-    settledCache.set(key, value);
+  const stateCache = new Map<string, string | undefined>();
+  const projectedStateOf = (key: string): string | undefined => {
+    if (stateCache.has(key)) return stateCache.get(key);
+    const value = projections?.instanceState.getState(key)?.state;
+    stateCache.set(key, value);
     return value;
   };
-  const liveKeys = keys.filter((key) => !settled(key));
+  const settled = (key: string): boolean => projectedStateOf(key) === TERMINATED_STATE;
+  // Refresh every key still projected SUSPENDED INDEPENDENTLY of the status selector: a suspended instance
+  // that resumed and whose worker moved its row out of the selector (or into a terminal status) would
+  // otherwise never be re-queried, so its stale SUSPENDED marker would mask the stored status forever.
+  // Re-syncing a key another binding owns is an idempotent no-op against engine truth, so this is safe.
+  const suspendedKeys = new Set(projections?.instanceState.keysInState(SUSPENDED_STATE) ?? []);
+  const liveKeys = [...new Set([...keys, ...suspendedKeys])].filter((key) => !settled(key));
 
   const snapshots = liveKeys.length > 0
-    ? await api.engine.searchProcessInstances({ processInstanceKeys: liveKeys, state: "TERMINATED" })
+    ? await api.engine.searchProcessInstances({ processInstanceKeys: liveKeys })
     : [];
 
   // Feed the terminal fact through the shared `reconcileTerminatedKey` — the one place that records the
@@ -281,8 +312,26 @@ async function reconcileOnce(
   let reconciled = 0;
   const terminatedKeys = new Set<string>();
   for (const snap of snapshots) {
-    if (snap.state !== "TERMINATED") continue; // defensive; we asked for TERMINATED only
-    if (!keyToRows.has(snap.processInstanceKey)) continue; // not one we were tracking
+    if (!keyToRows.has(snap.processInstanceKey) && !suspendedKeys.has(snap.processInstanceKey)) continue; // not tracked
+    // SUSPENDED is surfaced as its own (non-terminal) state (issue #750): recorded so the derived
+    // wait-on-human edge excludes the paused instance's open tasks, and retired (back to ACTIVE) on any
+    // non-suspended, non-terminated snapshot — a resume OR a completion between polls — so a stale marker
+    // can never mask the stored outcome. No termination is recorded; COMPLETED itself stays unrecorded
+    // (the app's finalize worker owns it), and a recorded TERMINATED is never overwritten.
+    if (snap.state !== TERMINATED_STATE) {
+      // Fresh read AFTER the awaited search (a cancel can record TERMINATED while it is in flight); it
+      // also refreshes the per-pass cache so later `settled` checks see the post-search state.
+      stateCache.delete(snap.processInstanceKey);
+      const fresh = { state: projectedStateOf(snap.processInstanceKey) };
+      reconciled += reconcileSuspendedKey(
+        api,
+        projections,
+        snap.processInstanceKey,
+        snap.state === SUSPENDED_STATE,
+        fresh,
+      );
+      continue;
+    }
     terminatedKeys.add(snap.processInstanceKey);
     reconciled += reconcileTerminatedKey(api, projections, snap.processInstanceKey);
   }

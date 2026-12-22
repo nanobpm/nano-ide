@@ -84,3 +84,13 @@ test("the login breakout page stays renderable inside any frame under every poli
     assert.equal(out.headers?.["x-frame-options"], undefined);
   }
 });
+
+test("origins whose host carries CSP metacharacters fail startup for both framing settings", () => {
+  for (const bad of ["https://*", "https://*.example.com", "https://console.example.com;", "https://a;b.example.com", "https://a,b.example.com", "https://a'b.example.com", "https://a!b.example.com"]) {
+    assert.throws(() => readFramingPolicy(manifest(), env({ [FRAMING_ENV.frameAncestors]: bad }), true), /frame ancestor/, bad);
+    assert.throws(() => readFramingPolicy(manifest(), env({ [FRAMING_ENV.consoleOrigin]: bad }), true), /frame ancestor/, bad);
+    assert.throws(() => readFramingPolicy(manifest({ consoleOrigin: bad }), env({}), false), /security\.consoleOrigin/, bad);
+  }
+  const ok = readFramingPolicy(manifest(), env({ [FRAMING_ENV.frameAncestors]: "http://127.0.0.1:3000 http://[::1]:8080 https://a-b.example.com" }), true);
+  assert.deepEqual(ok?.sources, ["http://127.0.0.1:3000", "http://[::1]:8080", "https://a-b.example.com"]);
+});

@@ -26,6 +26,8 @@ export interface FramingPolicy {
   readonly sources: readonly string[];
 }
 
+const SAFE_HOST = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:.]+\])$/;
+
 /** One CSP host-source for an origin: an absolute http(s) origin with no path, or a keyword. */
 function checkedSource(raw: string, what: string): string {
   if (raw === "'self'" || raw === "'none'") return raw;
@@ -40,6 +42,12 @@ function checkedSource(raw: string, what: string): string {
   }
   if (u.pathname !== "/" || u.search || u.hash || /[?#]/.test(raw) || !/^https?:\/\/[^/]+\/?$/i.test(raw)) {
     throw new Error(`invalid frame ancestor ${JSON.stringify(raw)} (${what}): must be a bare origin (no path, query or fragment)`);
+  }
+  // Allowlist the host grammar (DNS labels, IPv4, bracketed IPv6) instead of trusting `URL`, which
+  // accepts CSP metacharacters such as `*`, `;`, `,` and `'` in hostnames — those would widen the
+  // policy (`https://*`) or inject a directive delimiter into the emitted header.
+  if (!SAFE_HOST.test(u.hostname)) {
+    throw new Error(`invalid frame ancestor ${JSON.stringify(raw)} (${what}): host must be a plain DNS name or IP address (no wildcards or CSP metacharacters)`);
   }
   return u.origin;
 }

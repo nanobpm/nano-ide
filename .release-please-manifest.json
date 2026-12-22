@@ -4,7 +4,7 @@
   "packages/app-embedded-graalvm-native": "1.3.0",
   "packages/app-embedded-jvm": "1.3.0",
   "packages/app-embedded-nano": "1.3.0",
-  "packages/app-urban": "1.1.107",
+  "packages/app-urban": "1.1.108",
   "packages/app-workflow": "1.3.0",
   "packages/components-agents": "0.3.0",
   "packages/connector-slack": "1.1.1",
@@ -24,8 +24,8 @@
   "packages/theme-solarized": "1.1.0",
   "packages/theme-synthwave": "1.1.0",
   "packages/trigger-mqtt": "1.2.0",
-  "packages/urban": "0.113.1",
+  "packages/urban": "0.113.2",
   "packages/urban-agent-client": "0.1.20",
-  "packages/urban-testkit": "1.14.4",
+  "packages/urban-testkit": "1.14.5",
   "packages/workflow": "0.20.1"
 }

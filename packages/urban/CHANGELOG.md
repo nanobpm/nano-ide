@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.113.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.1...@nanobpm/urban-0.113.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **urban:** break embedded OIDC login out of frames and set a framing policy on HTML ([#785](https://github.com/nanobpm/nano-ide/issues/785)) ([d282091](https://github.com/nanobpm/nano-ide/commit/d282091a8ef620a128f801c481f4990f7f881bfd))
+
 ## [0.113.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.0...@nanobpm/urban-0.113.1) (2026-12-22)
 
 

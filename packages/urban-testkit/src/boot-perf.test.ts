@@ -683,3 +683,17 @@ test("parseUnretained clears the WASM-side parse cache after every parse, succes
   assert.throws(() => parseUnretained(parser, "bad"), /parse error/);
   assert.deepEqual(calls, ["parse:ok", "clear", "parse:bad", "clear"]);
 });
+
+test("a namespace-free DMN document deployed as generic XML keeps the engine's text-deploy DMN fallback (#743)", async () => {
+  // No DMN namespace and no `.dmn` extension: only the engine's own BPMN→DMN text fallback can
+  // recognise it, so a failed shared BPMN parse must fall back to the text deploy, not reject.
+  const bare = DECISION.replace(' xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/"', "");
+  assert.ok(!bare.includes("omg.org/spec/DMN/"));
+  const engine = await createWasmEngineClient();
+  try {
+    const res = await engine.deployResources([{ name: "decision.xml", content: bare, contentType: "text/xml" }]);
+    assert.equal(res.deployed, 1);
+  } finally {
+    await engine.close();
+  }
+});

@@ -592,14 +592,23 @@ export class WasmEngineClient implements EngineClient {
       //
       // BPMN deploys the process-wide shared parse (`parsedModelFor`, #743), so booting the same
       // app N times parses each unchanged model once; DMN is not supported by the engine's shared
-      // parse entry point and still deploys from text.
+      // parse entry point and still deploys from text, as does anything the shared parse rejects.
       for (const r of resources) {
         if (!isEngineModel(r)) continue;
         if (isDmnXml(r.name, r.content)) {
           this.#liveEngine.deploy(r.content);
         } else {
-          const parsed = await parsedModelFor(r.content);
-          this.#liveEngine.deployParsed(parsed);
+          let parsed: ParsedDefinitions | undefined;
+          try {
+            parsed = await parsedModelFor(r.content);
+          } catch {
+            // The shared parse is BPMN-only; the engine's text deploy is authoritative. It falls
+            // back to DMN for XML the BPMN parser rejects (e.g. a namespace-free DMN document
+            // under a generic name) and raises the real error for genuinely malformed BPMN.
+            parsed = undefined;
+          }
+          if (parsed) this.#liveEngine.deployParsed(parsed);
+          else this.#liveEngine.deploy(r.content);
         }
       }
       // Match `SdkEngineClient.deployResources`: the deployment accepts every resource, so the

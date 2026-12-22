@@ -17,6 +17,16 @@ export class SearchFilterValidationError extends TypeError {
   }
 }
 
+/** True for a {@link SearchFilterValidationError} — by `instanceof`, or structurally (its `code`,
+ *  `status` and string `field`) so an error thrown by another loaded copy of Urban (a duplicate
+ *  dependency or a different module realm) is still recognised and answered with 400. */
 export function isSearchFilterValidationError(e: unknown): e is SearchFilterValidationError {
-  return e instanceof SearchFilterValidationError;
+  if (e instanceof SearchFilterValidationError) return true;
+  return (
+    typeof e === "object" &&
+    e !== null &&
+    Reflect.get(e, "code") === "INVALID_SEARCH_FILTER" &&
+    Reflect.get(e, "status") === 400 &&
+    typeof Reflect.get(e, "field") === "string"
+  );
 }

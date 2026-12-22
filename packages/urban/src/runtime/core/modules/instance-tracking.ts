@@ -312,12 +312,16 @@ async function reconcileOnce(
     // wait-on-human edge excludes the paused instance's open tasks, and flipped back to ACTIVE on resume.
     // No termination is recorded. COMPLETED stays unrecorded (the app's finalize worker owns it).
     if (snap.state === SUSPENDED_STATE || snap.state === "ACTIVE") {
+      // Fresh read AFTER the awaited search (a cancel can record TERMINATED while it is in flight); it
+      // also refreshes the per-pass cache so later `settled` checks see the post-search state.
+      stateCache.delete(snap.processInstanceKey);
+      const fresh = { state: projectedStateOf(snap.processInstanceKey) };
       reconciled += reconcileSuspendedKey(
         api,
         projections,
         snap.processInstanceKey,
         snap.state === SUSPENDED_STATE,
-        { state: projectedStateOf(snap.processInstanceKey) },
+        fresh,
       );
       continue;
     }

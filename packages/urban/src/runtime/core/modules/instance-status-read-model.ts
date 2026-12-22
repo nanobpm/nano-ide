@@ -96,6 +96,7 @@ export function waitingHumanEdgeExpr(keyField: string): Expr {
  *
  *   CASE
  *     WHEN <terminated>                    THEN <onTerminated.set[statusField]>   -- terminal wins
+ *     WHEN <suspended> AND NOT <terminated>       THEN 'SUSPENDED'  -- only when onWaitingHuman sets it
  *     WHEN <waiting-on-human> AND NOT <terminated> THEN <onWaitingHuman.set[statusField]>
  *     ELSE base.<statusField>              -- the worker-owned / business-outcome transient status
  *   END
@@ -117,6 +118,9 @@ export function deriveInstanceStatusExpr(binding: InstanceTracking, statusField:
 
   const waitingStatus = patchValueForColumn(binding.onWaitingHuman?.set, statusField);
   if (waitingStatus !== undefined) {
+    // A SUSPENDED instance is surfaced as its own state (issue #750): it must never read as waiting on a
+    // human — not via the derived edge, and not via a stale STORED waiting status passed through by ELSE.
+    whens.push(when(and(suspendedEdgeExpr(binding.keyField), not(terminated)), lit(SUSPENDED_STATE)));
     whens.push(when(and(waitingHumanEdgeExpr(binding.keyField), not(terminated)), lit(waitingStatus)));
   }
 

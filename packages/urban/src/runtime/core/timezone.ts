@@ -108,7 +108,15 @@ function zoneEntry(zone: string): ZoneEntry {
  *  like a viewer zone: a host configured with a non-IANA zone (POSIX `PST8PDT`, `EST5EDT`) would
  *  otherwise leak an id `localDay` rejects, so it degrades to `UTC`. */
 export function hostTimeZone(): string {
-  return canonicalTimeZone(new Intl.DateTimeFormat().resolvedOptions().timeZone) ?? "UTC";
+  return hostZoneFrom(new Intl.DateTimeFormat().resolvedOptions().timeZone);
+}
+
+/** The host-zone fallback rule as a pure function of the zone ICU reports for the host. Whether ICU
+ *  reports a POSIX `TZ` (`PST8PDT`) verbatim or resolves it to an IANA link target
+ *  (`America/Los_Angeles`, tzdb >= 2024b) varies by host ICU/tzdata, so the rule is tested here,
+ *  independent of the host. */
+export function hostZoneFrom(reported: unknown): string {
+  return canonicalTimeZone(reported) ?? "UTC";
 }
 
 /** The validated viewer timezone carried by `req` (its `x-nano-timezone` header), else the host

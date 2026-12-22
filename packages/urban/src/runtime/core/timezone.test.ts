@@ -2,7 +2,7 @@ import { test } from "node:test";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { DAY_FORMATTER_CACHE_MAX, VIEWER_TIMEZONE_HEADER, canonicalTimeZone, zoneCacheLookups,
-  zoneCacheSize, hostTimeZone, isIanaTimeZone, localDay, viewerTimeZone } from "./timezone.ts";
+  zoneCacheSize, hostTimeZone, hostZoneFrom, isIanaTimeZone, localDay, viewerTimeZone } from "./timezone.ts";
 
 // A zone guaranteed to differ from the host's, so the test proves the viewer zone — not the host
 // zone — drives the bucket (UTC+14 vs UTC-11 are a whole calendar day apart).
@@ -162,17 +162,31 @@ process.stdout.write(viewerTimeZone({ headers: new Headers() }) + " " + localDay
 });
 
 test("#705: a non-IANA host zone (POSIX PST8PDT/EST5EDT) falls back to UTC so localDay never throws", () => {
+  // The fallback rule, independent of how the host's ICU resolves a POSIX TZ (#771).
+  for (const raw of ["PST8PDT", "EST5EDT", "EST", "+05:00", "", undefined]) assert.equal(hostZoneFrom(raw), "UTC", String(raw));
+  assert.equal(hostZoneFrom("America/Los_Angeles"), "America/Los_Angeles");
+  assert.equal(hostZoneFrom("US/Eastern"), "America/New_York");
   assert.equal(isIanaTimeZone(hostTimeZone()), true, "in-process host zone is always IANA-acceptable");
+  // End to end under a real POSIX TZ: ICU may report it verbatim (→ UTC fallback) or as its IANA link
+  // target (tzdb >= 2024b, e.g. macOS) — host-dependent (#771). Assert the host-independent invariant:
+  // the host zone is IANA-acceptable, the viewer falls back to it, and localDay buckets without throwing.
   const script = `import { hostTimeZone, localDay, viewerTimeZone } from ${JSON.stringify(new URL("./timezone.ts", import.meta.url).href)};
 const z = viewerTimeZone({ headers: new Headers() });
-process.stdout.write(hostTimeZone() + " " + z + " " + localDay("2024-01-01T05:00:00Z", z));`;
-  for (const tz of ["PST8PDT", "EST5EDT"]) {
+process.stdout.write(JSON.stringify({ host: hostTimeZone(), z, day: localDay("2024-01-01T05:00:00Z", z) }));`;
+  const expected: Record<string, ReadonlySet<string>> = {
+    PST8PDT: new Set(["UTC", "America/Los_Angeles"]),
+    EST5EDT: new Set(["UTC", "America/New_York"]),
+  };
+  for (const [tz, allowed] of Object.entries(expected)) {
     // Spawn `node` explicitly: under `deno test`, `process.execPath` is Deno, which rejects these Node-only flags.
-    const out = execFileSync("node", ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+    const out: unknown = JSON.parse(execFileSync("node", ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
       env: { ...process.env, TZ: tz },
       encoding: "utf8",
-    });
-    assert.equal(out, "UTC UTC 2024-01-01", `TZ=${tz}`);
+    }));
+    assert.ok(typeof out === "object" && out !== null && "host" in out && "z" in out && "day" in out, `TZ=${tz}`);
+    assert.ok(typeof out.host === "string" && allowed.has(out.host), `TZ=${tz}: host ${String(out.host)}`);
+    assert.equal(out.z, out.host, `TZ=${tz}`);
+    assert.equal(out.day, localDay("2024-01-01T05:00:00Z", out.host), `TZ=${tz}`);
   }
 });
 

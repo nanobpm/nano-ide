@@ -42,6 +42,11 @@ import { OPEN_USER_TASKS_PROJECTION } from "./open-user-tasks-store.ts";
  *  terminal row-write the app's own finalize worker owns — exactly as the pre-inversion reconciler was. */
 export const TERMINATED_STATE = "TERMINATED";
 
+/** The engine-truth PAUSED lifecycle state (mirrors `ProcessInstanceState`'s `SUSPENDED`). Non-terminal
+ *  (the instance can resume), so it records NO termination; but a suspended instance's open user tasks
+ *  are paused, so it is NOT waiting on a human (issue #750). */
+export const SUSPENDED_STATE = "SUSPENDED";
+
 /** The default derived-status column name a binding's read-model VIEW exposes. Distinct from the base
  *  `statusField` on purpose: the managed VIEW re-exports `base.*` (so pages keep every base column),
  *  and SQLite lets the base column win over a same-named derived alias — so the EFFECTIVE (derived)
@@ -66,11 +71,24 @@ export function terminatedEdgeExpr(keyField: string): Expr {
   );
 }
 
-/** `EXISTS(urban_open_user_tasks WHERE process_instance_key = base.<keyField>)` — the wait-on-human
- *  edge, derived over the canonical open-user-tasks projection (an instance is parked on a human iff it
- *  has an open user task). Authored once; compiles to both backends. */
+/** `EXISTS(urban_instance_state WHERE process_instance_key = base.<keyField> AND state = 'SUSPENDED')`
+ *  — the instance is paused (issue #750). */
+export function suspendedEdgeExpr(keyField: string): Expr {
+  return exists(
+    INSTANCE_STATE_PROJECTION,
+    and(eq(pcol("process_instance_key"), col(keyField)), eq(pcol("state"), lit(SUSPENDED_STATE))),
+  );
+}
+
+/** `EXISTS(urban_open_user_tasks WHERE process_instance_key = base.<keyField>) AND NOT <suspended>` —
+ *  the wait-on-human edge, derived over the canonical projections (an instance is parked on a human iff
+ *  it has an open user task AND is not SUSPENDED: a paused instance's tasks are not awaiting anyone,
+ *  issue #750). Authored once; compiles to both backends. */
 export function waitingHumanEdgeExpr(keyField: string): Expr {
-  return exists(OPEN_USER_TASKS_PROJECTION, eq(pcol("process_instance_key"), col(keyField)));
+  return and(
+    exists(OPEN_USER_TASKS_PROJECTION, eq(pcol("process_instance_key"), col(keyField))),
+    not(suspendedEdgeExpr(keyField)),
+  );
 }
 
 /**

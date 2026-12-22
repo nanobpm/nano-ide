@@ -585,6 +585,47 @@ test("#422: an answered escalation reads NON-stale by construction (tearing is g
   await h.close();
 });
 
+test("issue #750: a SUSPENDED instance with open user tasks is surfaced as SUSPENDED, not waiting on a human, and records no termination", async () => {
+  const states: Record<string, ProcessInstanceSnapshot["state"]> = { pi1: "SUSPENDED", pi2: "ACTIVE" };
+  const { engine } = fakeEngine(states, { pi1: 1, pi2: 1 });
+  const h = await withHarness(engine, PLANS_DDL, async (t) => {
+    await t.insert({ plan_key: "p1", process_key: "pi1", status: "converging", note: null });
+    await t.insert({ plan_key: "p2", process_key: "pi2", status: "converging", note: null });
+  });
+  const sched = fakeScheduler();
+  const handle = mount(h, [waitingBinding()], sched);
+  await sched.advance(1000);
+  assert.equal(projectedState(h, "pi1"), "SUSPENDED"); // its own state, not TERMINATED
+  assert.equal(projectedOpenTasks(h, "pi1"), 1); // tasks still refreshed (it can resume)
+  assert.equal(derivedOne(h, "pi1"), "converging"); // excluded from the waiting-on-human view
+  assert.equal(derivedOne(h, "pi2"), "awaiting_operator");
+  // Excluded from waiting-on-human counts too.
+  const counts = h.db.all<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM plans__tracking WHERE derived_status = 'awaiting_operator'",
+  );
+  assert.equal(Number(counts[0]?.n), 1);
+  // Resume: the instance goes ACTIVE again and is waiting on a human once more.
+  states.pi1 = "ACTIVE";
+  await sched.advance(1000);
+  assert.equal(projectedState(h, "pi1"), "ACTIVE");
+  assert.equal(derivedOne(h, "pi1"), "awaiting_operator");
+  await handle.stop();
+  await h.close();
+});
+
+test("issue #750: a never-suspended ACTIVE instance writes no instance-state row", async () => {
+  const { engine } = fakeEngine({ pi1: "ACTIVE" }, { pi1: 1 });
+  const h = await withHarness(engine, PLANS_DDL, async (t) => {
+    await t.insert({ plan_key: "p1", process_key: "pi1", status: "converging", note: null });
+  });
+  const sched = fakeScheduler();
+  const handle = mount(h, [waitingBinding()], sched);
+  await sched.advance(1000);
+  assert.equal(projectedState(h, "pi1"), undefined);
+  await handle.stop();
+  await h.close();
+});
+
 test("terminated wins over an open user task (precedence)", async () => {
   // A terminated instance that also (transiently) reports an open user task must derive to the
   // terminal status, never awaiting_operator — onTerminated has precedence, and the terminal record

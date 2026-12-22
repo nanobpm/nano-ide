@@ -73,6 +73,7 @@ import {
 } from "../core/form-contract.ts";
 import type { EngineSdkClient } from "./sdk.ts";
 import { isRecord } from "../core/guards.ts";
+import { SearchFilterValidationError } from "../core/search-filter-error.ts";
 import { DEFAULT_WORKER_SETTLE_TIMEOUT_MS, WorkerSettlementError } from "../core/modules/workers.ts";
 import { applyAmbientLineage } from "../core/lineage.ts";
 import { isNonRetryableError } from "../core/required-vars.ts";
@@ -494,8 +495,9 @@ function isAgentHistoryRole(value: unknown): value is AgentInstanceHistoryRoleEn
   return AGENT_HISTORY_ROLES.some((r) => r === value);
 }
 
-/** The pre-#630/#636 bare-string selectors whose historical contract is "trimmed, and dropped when
- *  blank" (they mirrored `presentEngineKey`), scoped PER OPERATION to exactly the selectors that
+/** The pre-#630/#636 bare-string selectors whose historical contract is "trimmed" (they mirrored
+ *  `presentEngineKey`); a blank one is REJECTED with a {@link SearchFilterValidationError} rather
+ *  than dropped, so it can never widen a search into "no filter" (fail closed, issue #725), scoped PER OPERATION to exactly the selectors that
  *  operation's legacy (pre-generated-filter) method trimmed. Every other generated string filter is
  *  an exact match upstream and is forwarded verbatim, so a bare string and its `{ $eq }` form
  *  always mean the same thing — e.g. a user task's `elementId: ""` or an agent search's
@@ -534,11 +536,13 @@ const VARIABLE_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
 /** Normalize a generated search filter for the wire, generically over EVERY property (so no
  *  per-field pass-through code can fall behind the engine spec — issue #630): an
  *  `undefined`/`null` value is dropped; a legacy selector (in the operation's `trimmedSelectors`) that
- *  is a bare string is trimmed and dropped when blank; every other value (strings included,
+ *  is a bare string is trimmed, and a blank one throws {@link SearchFilterValidationError} (a 400 —
+ *  fail closed, never widened into "no filter", issue #725); every other value (strings included,
  *  numbers, booleans and advanced-operator objects `{ $gte, $in, … }`) passes through unchanged. */
 export function normalizeSearchFilter(
   filter: object | undefined,
   trimmedSelectors: ReadonlySet<string>,
+  operation = "search",
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!filter) return out;
@@ -546,7 +550,8 @@ export function normalizeSearchFilter(
     if (value === undefined || value === null) continue;
     if (typeof value === "string" && trimmedSelectors.has(name)) {
       const trimmed = value.trim();
-      if (trimmed !== "") out[name] = trimmed;
+      if (trimmed === "") throw new SearchFilterValidationError(operation, name);
+      out[name] = trimmed;
       continue;
     }
     out[name] = value;
@@ -669,7 +674,7 @@ function mapAgentInstanceMetrics(value: unknown): AgentInstanceMetrics | undefin
 export function agentInstanceSearchRequest(
   query: AgentInstanceSearchQuery | undefined,
 ): { filter: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> } {
-  return searchRequest(query, normalizeSearchFilter(query?.filter, AGENT_LEGACY_TRIMMED_SELECTORS));
+  return searchRequest(query, normalizeSearchFilter(query?.filter, AGENT_LEGACY_TRIMMED_SELECTORS, "searchAgentInstances"));
 }
 
 /** The wire request for an agent-history search (see {@link agentInstanceSearchRequest}). A bare
@@ -679,7 +684,7 @@ export function agentInstanceSearchRequest(
 export function agentHistorySearchRequest(
   query: AgentHistorySearchQuery | undefined,
 ): { filter: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> } {
-  const filter = normalizeSearchFilter(query?.filter, AGENT_LEGACY_TRIMMED_SELECTORS);
+  const filter = normalizeSearchFilter(query?.filter, AGENT_LEGACY_TRIMMED_SELECTORS, "searchAgentHistory");
   if (typeof filter.role === "string" && !isAgentHistoryRole(filter.role)) delete filter.role;
   return searchRequest(query, filter);
 }
@@ -705,14 +710,14 @@ export function mapSearchPage<T>(
 export function userTaskSearchRequest(
   query: UserTaskSearchQuery | undefined,
 ): ReturnType<typeof searchRequest> {
-  return searchRequest(query, normalizeSearchFilter(query?.filter, USER_TASK_LEGACY_TRIMMED_SELECTORS));
+  return searchRequest(query, normalizeSearchFilter(query?.filter, USER_TASK_LEGACY_TRIMMED_SELECTORS, "searchUserTasks"));
 }
 
 /** The wire request for a variable search (see {@link userTaskSearchRequest}). */
 export function variableSearchRequest(
   query: VariableSearchQuery | undefined,
 ): ReturnType<typeof searchRequest> {
-  return searchRequest(query, normalizeSearchFilter(query?.filter, VARIABLE_LEGACY_TRIMMED_SELECTORS));
+  return searchRequest(query, normalizeSearchFilter(query?.filter, VARIABLE_LEGACY_TRIMMED_SELECTORS, "searchVariables"));
 }
 
 /** A variable search split on the urban-only `userTaskKey` selector (#704). `taskKey` is the
@@ -730,12 +735,19 @@ export function splitUserTaskVariableFilter(filter: VariableFilter | undefined):
 } {
   if (filter === undefined) return { taskKey: undefined, filter: undefined };
   const { userTaskKey, ...rest } = filter;
+  if (typeof userTaskKey === "string" && userTaskKey.trim() === "") {
+    throw new SearchFilterValidationError("searchVariables", "userTaskKey");
+  }
   const taskKey = presentEngineKey(userTaskKey);
   if (taskKey === undefined) return { taskKey, filter: rest };
   const plain = (field: "processInstanceKey" | "scopeKey" | "name"): string | undefined => {
     const v: unknown = rest[field];
     if (v === undefined || v === null) return undefined;
-    if (typeof v === "string") return v.trim() || undefined;
+    if (typeof v === "string") {
+      const trimmed = v.trim();
+      if (trimmed === "") throw new SearchFilterValidationError("searchVariables", field);
+      return trimmed;
+    }
     throw new TypeError(`searchVariables: \`userTaskKey\` combines only with a plain-string \`${field}\``);
   };
   const processInstanceKey = plain("processInstanceKey");
@@ -760,10 +772,12 @@ export function processInstanceSearchRequest(
   query: ProcessInstanceSearchQuery | undefined,
 ): ReturnType<typeof searchRequest> {
   const { processInstanceKeys, ...rest }: ProcessInstanceFilter = query?.filter ?? {};
-  const filter = normalizeSearchFilter(rest, PROCESS_INSTANCE_LEGACY_TRIMMED_SELECTORS);
-  const keys = (processInstanceKeys ?? [])
-    .map((k) => presentEngineKey(k))
-    .filter((k): k is string => k !== undefined);
+  const filter = normalizeSearchFilter(rest, PROCESS_INSTANCE_LEGACY_TRIMMED_SELECTORS, "searchProcessInstances");
+  const keys = (processInstanceKeys ?? []).map((k) => {
+    const key = presentEngineKey(k);
+    if (key === undefined) throw new SearchFilterValidationError("searchProcessInstances", "processInstanceKeys");
+    return key;
+  });
   if (keys.length === 0) return searchRequest(query, filter);
   if (filter.processInstanceKey !== undefined) {
     throw new TypeError(
@@ -1247,7 +1261,7 @@ export class SdkEngineClient implements EngineClient {
 
   async searchUserTasksPage(query?: UserTaskSearchQuery): Promise<SearchPage<UserTaskSummary>> {
     // The whole generated query (filter with every operator, sort, page) is forwarded through the
-    // generic `normalizeSearchFilter`, which trims a padded key selector and drops a blank one
+    // generic `normalizeSearchFilter`, which trims a padded key selector and rejects a blank one (#725)
     // (No Drift Surfaces with `WasmEngineClient`, which builds the SAME request — issue #636).
     // Zero-wait consistency: a user-task search is an eventually consistent read.
     const body = await this.client.searchUserTasks(userTaskSearchRequest(query), {

@@ -6,6 +6,7 @@ import type { AppApi, RuntimeContext } from "../context.ts";
 import type { AppManifest } from "../manifest.ts";
 import type { EngineClient, HostContext, HttpRequest } from "../host.ts";
 import { makeRouter } from "../router.ts";
+import { SearchFilterValidationError } from "../search-filter-error.ts";
 import { DataLayer } from "./datasource.ts";
 import { VIEWER_TIMEZONE_HEADER, hostTimeZone } from "../timezone.ts";
 import { mountApi, resolveOperationHandler, apiDocsPath, deriveSwaggerUrls, NotImplemented, type ApiHandle, type OperationHandler } from "./api.ts";
@@ -1114,6 +1115,64 @@ test("a NotImplemented throw from a delegate maps to HTTP 501", async () => {
   const bodyJson = JSON.parse(res.body!);
   assert.equal(bodyJson.operationId, "getInvoice");
   assert.match(bodyJson.error, /not implemented/);
+});
+
+test("a blank search selector escaping a delegate maps to HTTP 400, not 500 (#725)", async () => {
+  const handler: OperationHandler = () => {
+    throw new SearchFilterValidationError("searchUserTasks", "processInstanceKey");
+  };
+  const { router } = build(
+    { spec: "openapi.json" },
+    { "/app/nano-generated/controller": { operations: { getInvoice: handler } } },
+    spec,
+    () => undefined,
+    ["/app/nano-generated/controller.ts"],
+  );
+  const res = await router(req("GET", "/app/api/invoices/7"));
+  assert.equal(res.status, 400);
+  const bodyJson = JSON.parse(res.body!);
+  assert.equal(bodyJson.code, "INVALID_SEARCH_FILTER");
+  assert.equal(bodyJson.field, "processInstanceKey");
+  assert.match(bodyJson.error, /must not be blank/);
+});
+
+test("a blank-selector error from ANOTHER loaded Urban copy still maps to HTTP 400 (#725)", async () => {
+  // A duplicate copy of Urban has its own class, so `instanceof` fails; the guard must be structural.
+  class ForeignSearchFilterValidationError extends TypeError {
+    readonly status = 400;
+    readonly code = "INVALID_SEARCH_FILTER";
+    readonly field = "elementInstanceKey";
+  }
+  const handler: OperationHandler = () => {
+    throw new ForeignSearchFilterValidationError("searchUserTasks: search filter `elementInstanceKey` must not be blank");
+  };
+  const { router } = build(
+    { spec: "openapi.json" },
+    { "/app/nano-generated/controller": { operations: { getInvoice: handler } } },
+    spec,
+    () => undefined,
+    ["/app/nano-generated/controller.ts"],
+  );
+  const res = await router(req("GET", "/app/api/invoices/7"));
+  assert.equal(res.status, 400);
+  const bodyJson = JSON.parse(res.body!);
+  assert.equal(bodyJson.code, "INVALID_SEARCH_FILTER");
+  assert.equal(bodyJson.field, "elementInstanceKey");
+});
+
+test("an unrelated error merely carrying code INVALID_SEARCH_FILTER without a string field stays 500", async () => {
+  const handler: OperationHandler = () => {
+    throw Object.assign(new Error("boom"), { code: "INVALID_SEARCH_FILTER" });
+  };
+  const { router } = build(
+    { spec: "openapi.json" },
+    { "/app/nano-generated/controller": { operations: { getInvoice: handler } } },
+    spec,
+    () => undefined,
+    ["/app/nano-generated/controller.ts"],
+  );
+  const res = await router(req("GET", "/app/api/invoices/7"));
+  assert.equal(res.status, 500);
 });
 
 test("no controller present → back-compat per-op import path still works", async () => {

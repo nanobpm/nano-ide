@@ -177,6 +177,8 @@ export type { Logger, LogLevel, LogFields, LogSink } from "./core/logger.ts";
 // BPMN error contract: a handler throws `BpmnError(code)` to raise a modelled
 // error routed to an error boundary (ADR 0050), instead of a retryable failure.
 export { BpmnError, isBpmnError } from "./core/host.ts";
+// Blank legacy search selectors are rejected, never widened (issue #725).
+export { SearchFilterValidationError, isSearchFilterValidationError } from "./core/search-filter-error.ts";
 // Retry-later contract (issue #696): a handler throws `RetryLaterError` (or any error carrying
 // `retryAt: Date` / `backoffMs`) to fail the job with back-off without spending a retry.
 export {

@@ -614,12 +614,16 @@ export class WasmEngineClient implements EngineClient {
   }
 
   #userTasks(query: UserTaskSearchQuery | undefined, allPages: boolean): SearchPage<UserTaskSummary> {
-    const { parentProcessInstanceKey, rootProcessInstanceKey, ...filter } = query?.filter ?? {};
+    // Build the request from the WHOLE query first, so the client-side selectors go through the same
+    // shared validation as `SdkEngineClient` (a blank one is rejected, never widened — #725), then
+    // lift the non-spec selectors off the wire filter.
+    const request = userTaskSearchRequest(query);
+    const { parentProcessInstanceKey, rootProcessInstanceKey, ...filter } = request.filter;
     const wantParent = presentKey(parentProcessInstanceKey);
     const wantRoot = presentKey(rootProcessInstanceKey);
     return this.#searchWithClientSelectors(
       (q) => this.#liveEngine.searchUserTasks(q),
-      userTaskSearchRequest({ ...query, filter }),
+      { ...request, filter },
       (row) => mapUserTaskRow(row, () => {}),
       wantParent === undefined && wantRoot === undefined
         ? undefined
@@ -730,11 +734,14 @@ export class WasmEngineClient implements EngineClient {
     query: ProcessInstanceSearchQuery | undefined,
     allPages: boolean,
   ): SearchPage<ProcessInstanceSnapshot> {
-    const { rootProcessInstanceKey, ...filter } = query?.filter ?? {};
+    // Validate the whole query through the shared builder first (blank selectors rejected — #725),
+    // then lift the non-spec `rootProcessInstanceKey` off the wire filter.
+    const request = processInstanceSearchRequest(query);
+    const { rootProcessInstanceKey, ...filter } = request.filter;
     const wantRoot = presentKey(rootProcessInstanceKey);
     return this.#searchWithClientSelectors(
       (q) => this.#liveEngine.searchProcessInstances(q),
-      processInstanceSearchRequest({ ...query, filter }),
+      { ...request, filter },
       (row) => mapProcessInstanceRow(row, () => {}),
       wantRoot === undefined ? undefined : (p) => p.rootProcessInstanceKey === wantRoot,
       allPages,

@@ -14,6 +14,7 @@
 
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { errorMessage } from "../guards.ts";
+import { isSearchFilterValidationError } from "../search-filter-error.ts";
 import type { HttpRequest, HttpResponse } from "../host.ts";
 import { ANONYMOUS_CALLER, CSRF_FETCH_JS, CSRF_HEADER, type Caller } from "./auth.ts";
 import { MODULE_EXTENSION_CANDIDATES } from "../module-path.ts";
@@ -750,6 +751,10 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
       // a NotImplemented throw → 501, distinct from an unexpected fault (500).
       if (isNotImplemented(e)) {
         return json({ error: errorMessage(e), operationId: op.operationId }, 501);
+      }
+      // A blank legacy search selector is client input the runtime refuses (fail closed, #725).
+      if (isSearchFilterValidationError(e)) {
+        return json({ error: errorMessage(e), code: e.code, field: e.field }, 400);
       }
       return json({ error: errorMessage(e) }, 500);
     }

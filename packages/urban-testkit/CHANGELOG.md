@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.14.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.1...@nanobpm/urban-testkit-1.14.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **urban:** reject blank legacy search selectors with a 400 instead of widening ([#780](https://github.com/nanobpm/nano-ide/issues/780)) ([3de0e24](https://github.com/nanobpm/nano-ide/commit/3de0e24e77544809fd8a6c427c2078fa7185384a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.112.1 to ^0.112.2
+
 ## [1.14.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.0...@nanobpm/urban-testkit-1.14.1) (2026-12-22)
 
 

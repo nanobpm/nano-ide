@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.113.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.0...@nanobpm/urban-0.113.1) (2026-12-22)
+
+
+### Performance Improvements
+
+* **urban-testkit:** reuse parsed BPMN models across bootTestApp boots ([#779](https://github.com/nanobpm/nano-ide/issues/779)) ([8595c69](https://github.com/nanobpm/nano-ide/commit/8595c69006c8b7301eb9afd6beacbead0eb93376))
+
 ## [0.113.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.112.2...@nanobpm/urban-0.113.0) (2026-12-22)
 
 

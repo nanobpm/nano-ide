@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { bootTestApp, buildMigrationTemplate, hasConnectionLocalEffect, operationsForSpec } from "./boot-app.ts";
 import { createTestHost } from "./test-host.ts";
 import { openSqliteSource } from "@nanobpm/urban/runtime";
-import { createWasmEngineClient, parsedModelFor, parsedModelParseCount } from "./wasm-engine.ts";
+import { createWasmEngineClient, parsedModelFor, parsedModelParseCount, parseUnretained } from "./wasm-engine.ts";
 
 const WORKERS = 12;
 const TYPES = Array.from({ length: WORKERS }, (_, i) => `perf.w${i}`);
@@ -665,4 +665,21 @@ test("a malformed BPMN model still fails deployResources and is not cached (#743
   } finally {
     await engine.close();
   }
+});
+
+test("parseUnretained clears the WASM-side parse cache after every parse, success or failure (#743)", () => {
+  const calls: string[] = [];
+  const parser = {
+    parse(xml: string): string {
+      calls.push(`parse:${xml}`);
+      if (xml === "bad") throw new Error("parse error");
+      return `handle:${xml}`;
+    },
+    clearCache(): void {
+      calls.push("clear");
+    },
+  };
+  assert.equal(parseUnretained(parser, "ok"), "handle:ok");
+  assert.throws(() => parseUnretained(parser, "bad"), /parse error/);
+  assert.deepEqual(calls, ["parse:ok", "clear", "parse:bad", "clear"]);
 });

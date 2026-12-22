@@ -333,6 +333,24 @@ function isDmnXml(name: string | undefined, xml: string): boolean {
   return (name ?? "").toLowerCase().endsWith(".dmn") || xml.includes("omg.org/spec/DMN/");
 }
 
+/** The engine-wasm shared-parse surface {@link parseUnretained} drives. */
+export interface SharedParser<T> {
+  parse(xml: string): T;
+  clearCache(): void;
+}
+
+/** Parse `xml` without leaving it in engine-wasm's own content cache. `ParsedDefinitions.parse`
+ *  also memoises every document in an unbounded WASM-side cache; clearing it right after the
+ *  parse (returned handles stay valid) leaves {@link parsedModelsByContent} as the single,
+ *  bounded owner of parse retention. Cleared on failure too, so no path can leave an entry. */
+export function parseUnretained<T>(parser: SharedParser<T>, xml: string): T {
+  try {
+    return parser.parse(xml);
+  } finally {
+    parser.clearCache();
+  }
+}
+
 /** The BPMN document `xml`, parsed at most once per process for a given text (#743).
  *  `bootTestApp` builds a fresh engine per boot and re-deploys the same unchanged models;
  *  every engine deploys this one shared parse via `TestEngine.deployParsed`. Keyed by the
@@ -345,7 +363,7 @@ export async function parsedModelFor(xml: string): Promise<ParsedDefinitions> {
   // Re-check after the await: a concurrent caller may have parsed the same text meanwhile.
   const raced = parsedModelsByContent.get(xml);
   if (raced !== undefined) return raced;
-  const parsed = mod.ParsedDefinitions.parse(xml);
+  const parsed = parseUnretained(mod.ParsedDefinitions, xml);
   parsedModelParses++;
   if (parsedModelsByContent.size >= PARSED_MODEL_CACHE_LIMIT) {
     // Drop the reference only — never `free()` here: a caller that already holds the evicted

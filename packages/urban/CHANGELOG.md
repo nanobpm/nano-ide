@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.112.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.112.0...@nanobpm/urban-0.112.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **urban:** harden OIDC session identity and JWT segment decoding ([#778](https://github.com/nanobpm/nano-ide/issues/778)) ([3755d2f](https://github.com/nanobpm/nano-ide/commit/3755d2ff4058586d50c65eac9faa1c5702637bcc)), closes [#676](https://github.com/nanobpm/nano-ide/issues/676)
+
 ## [0.112.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.111.0...@nanobpm/urban-0.112.0) (2026-12-21)
 
 

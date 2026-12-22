@@ -21,6 +21,7 @@ import { mountInstanceTracking } from "./modules/instance-tracking.ts";
 import { defaultScheduler, schedulerClock, type SchedulerDeps } from "./modules/scheduler.ts";
 import { mountSecurity, type SecurityPolicy } from "./modules/security.ts";
 import { createAuth, readOidcConfig } from "./modules/auth.ts";
+import { readFramingPolicy, withFramingPolicy } from "./modules/framing.ts";
 import { EventBus } from "./events.ts";
 import { createUrbanEvents, mountExtensions, type UrbanEvents, type UrbanExtension } from "./extensions.ts";
 
@@ -470,7 +471,11 @@ export async function createUrbanApp(opts: CreateUrbanAppOptions): Promise<Urban
               body: JSON.stringify({ ok: true, app: manifest.id }),
             }),
           });
-          server = await host.serveHttp(port, makeRouter(routes), bindHost);
+          // Clickjacking policy on every HTML response (nano-ide#777); resolved here so a malformed
+          // override fails the start instead of silently serving an unprotected app.
+          const framing = readFramingPolicy(manifest, (n) => host.env(n), ctx.auth !== undefined);
+          const router = makeRouter(routes);
+          server = await host.serveHttp(port, framing ? withFramingPolicy(router, framing) : router, bindHost);
           httpPort = server.port;
           host.log("info", "urban app serving surfaces/triggers", {
             port: httpPort,

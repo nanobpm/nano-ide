@@ -12,6 +12,8 @@ import {
   callerHasRole,
   readOidcConfig,
   relativeToRoot,
+  isFramedNavigation,
+  frameBreakoutPage,
   safeReturnTo,
   safeCookiePath,
   CSRF_FETCH_JS,
@@ -986,4 +988,75 @@ test("session (#676): a session minted for another issuer (same secret) is not a
   assert.equal(r.caller, ANONYMOUS_CALLER);
   const mine = await signValue("s3", { claims: { iss: "https://issuer-b.invalid/", sub: "u", preferred_username: "bob" }, csrf: "c1", exp });
   assert.equal((await auth.resolve(req("GET", "/x", { cookie: `${SESSION_COOKIE}=${mine}` }))).caller.username, "bob");
+});
+
+// ————————————————————————————————————————— embedded (iframe) login (nano-ide#777)
+
+test("gate: a framed HTML navigation gets a top-level break-out page, never the issuer redirect", async () => {
+  const auth = createAuth(config("https://issuer.invalid"));
+  for (const dest of ["iframe", "frame"]) {
+    const d = await auth.authorize(req("GET", "/app/pages/home", { accept: "text/html", "sec-fetch-dest": dest }));
+    assert.equal(d.ok, false);
+    if (d.ok) continue;
+    assert.equal(d.response.status, 200, dest);
+    assert.equal(d.response.headers?.location, undefined, "no redirect inside the frame");
+    assert.match(d.response.headers?.["content-type"] ?? "", /^text\/html/);
+    const body = d.response.body ?? "";
+    assert.match(body, /window\.top\.location\.href/);
+    assert.ok(body.includes('href="../../app/auth/login?returnTo=%2Fapp%2Fpages%2Fhome" target="_top"'), body);
+    assert.ok(body.includes('target="_blank"'));
+  }
+  // A top-level navigation still gets the plain redirect.
+  const top = await auth.authorize(req("GET", "/app/pages/home", { accept: "text/html", "sec-fetch-dest": "document" }));
+  assert.equal(top.ok ? 200 : top.response.status, 302);
+});
+
+test("login: a framed /app/auth/login breaks out to itself instead of redirecting to the issuer", async () => {
+  let fetched = false;
+  const auth = createAuth(config("https://issuer.invalid"), {
+    fetch: async () => {
+      fetched = true;
+      return new Response("{}", { status: 500 });
+    },
+  });
+  const login = auth.routes().find((r) => r.path === "/app/auth/login");
+  assert.ok(login);
+  const res = await login.handler(req("GET", "/app/auth/login", { "sec-fetch-dest": "iframe" }, "returnTo=%2Fx%3Ca"));
+  assert.equal(res?.status, 200);
+  assert.equal(res?.cookies, undefined, "no login transaction is started inside the frame");
+  assert.equal(fetched, false);
+  const body = res?.body ?? "";
+  assert.ok(body.includes('href="../../app/auth/login?returnTo=%2Fx%3Ca" target="_top"'), body);
+  assert.ok(!/<a[^>]*<a/.test(body) && !body.includes("<\/script><"), "no markup injection");
+});
+
+test("break-out page escapes its target in HTML and script contexts", () => {
+  const res = frameBreakoutPage(`x"><script>alert(1)</script>`);
+  const body = res.body ?? "";
+  assert.ok(!body.includes("<script>alert"), body);
+  assert.ok(body.includes("&#34;&#62;&#60;script&#62;"));
+  assert.ok(body.includes("\\u003cscript>alert"));
+});
+
+test("isFramedNavigation reads Sec-Fetch-Dest", () => {
+  assert.equal(isFramedNavigation(req("GET", "/", { "sec-fetch-dest": "IFrame" })), true);
+  assert.equal(isFramedNavigation(req("GET", "/", { "sec-fetch-dest": "document" })), false);
+  assert.equal(isFramedNavigation(req("GET", "/")), false);
+});
+
+test("callback: a missing login cookie fails with an explicit message (cross-site frame case)", async () => {
+  const auth = createAuth(config("https://issuer.invalid"));
+  const cb = auth.routes().find((r) => r.path === "/app/auth/callback");
+  assert.ok(cb);
+  const framed = await cb.handler(req("GET", "/app/auth/callback", { "sec-fetch-dest": "iframe" }, "code=c&state=s"));
+  assert.equal(framed?.status, 400);
+  assert.match(framed?.body ?? "", /login transaction cookie missing: the login completed inside a frame embedded on another site/);
+  assert.match(framed?.body ?? "", /open the app in its own window/);
+  const top = await cb.handler(req("GET", "/app/auth/callback", {}, "code=c&state=s"));
+  assert.equal(top?.status, 400);
+  assert.match(top?.body ?? "", /login transaction cookie missing: the browser did not send the login cookie/);
+  // A present-but-wrong transaction is still the state-mismatch error.
+  const bad = await cb.handler(req("GET", "/app/auth/callback", { cookie: "urban_oidc_tx=junk" }, "code=c&state=s"));
+  assert.equal(bad?.status, 400);
+  assert.match(bad?.body ?? "", /state mismatch/);
 });

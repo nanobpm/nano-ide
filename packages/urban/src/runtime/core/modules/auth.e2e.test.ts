@@ -280,6 +280,86 @@ async function signIn(base: string, iss: MockIssuer, headers: Record<string, str
   return { login, cb };
 }
 
+test("OIDC e2e (nano-ide#777): HTML responses carry the default framing policy; a framed login breaks out", async () => {
+  const iss = await startMockIssuer({ clientId: CLIENT, clientSecret: SECRET });
+  const { app, dir, base } = await makeApp(oidcSecurity(iss)).catch(async (e) => {
+    await iss.close();
+    throw e;
+  });
+  try {
+    const { cb } = await signIn(base, iss);
+    const jar = cookieJar(cb);
+    const cookie = `${SESSION_COOKIE}=${jar[SESSION_COOKIE]}`;
+    // Pages shell and Swagger UI: same-origin framing only (the console proxies apps same-origin).
+    for (const path of ["/", "/app/api-docs"]) {
+      const res = await fetch(`${base}${path}`, { headers: { cookie, accept: "text/html" } });
+      assert.equal(res.status, 200, path);
+      assert.match(res.headers.get("content-type") ?? "", /^text\/html/, path);
+      assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'self'", path);
+      assert.equal(res.headers.get("x-frame-options"), "SAMEORIGIN", path);
+    }
+    // JSON is not a framing target: untouched.
+    const json = await fetch(`${base}/app/api/whoami`, { headers: { cookie } });
+    assert.equal(json.headers.get("content-security-policy"), null);
+
+    // Anonymous framed navigation: a break-out page (itself carrying the policy), not the issuer redirect.
+    const framed = await fetch(`${base}/`, { headers: { accept: "text/html", "sec-fetch-dest": "iframe" }, redirect: "manual" });
+    assert.equal(framed.status, 200);
+    assert.equal(framed.headers.get("location"), null);
+    assert.equal(framed.headers.get("content-security-policy"), "frame-ancestors 'self'");
+    assert.match(await framed.text(), /window\.top\.location\.href/);
+    const framedLogin = await fetch(`${base}/app/auth/login?returnTo=%2F`, { headers: { "sec-fetch-dest": "iframe" }, redirect: "manual" });
+    assert.equal(framedLogin.status, 200);
+    assert.deepEqual(framedLogin.headers.getSetCookie(), []);
+    assert.match(await framedLogin.text(), /target="_top"/);
+  } finally {
+    await app.stop();
+    await iss.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("framing policy: the console origin and an override are honoured; zero-config apps are unchanged", async () => {
+  const saved = { a: process.env.URBAN_FRAME_ANCESTORS, c: process.env.URBAN_CONSOLE_ORIGIN };
+  const iss = await startMockIssuer({ clientId: CLIENT, clientSecret: SECRET });
+  try {
+    const plain = await makeApp(undefined);
+    try {
+      const page = await fetch(`${plain.base}/`, { headers: { accept: "text/html" } });
+      assert.equal(page.headers.get("content-security-policy"), null, "no policy without auth or config");
+    } finally {
+      await plain.app.stop();
+      await rm(plain.dir, { recursive: true, force: true });
+    }
+    process.env.URBAN_CONSOLE_ORIGIN = "https://console.example.com";
+    const withConsole = await makeApp(oidcSecurity(iss));
+    try {
+      const res = await fetch(`${withConsole.base}/app/auth/login`, { headers: { "sec-fetch-dest": "iframe" } });
+      assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'self' https://console.example.com");
+      assert.equal(res.headers.get("x-frame-options"), null);
+    } finally {
+      await withConsole.app.stop();
+      await rm(withConsole.dir, { recursive: true, force: true });
+    }
+    process.env.URBAN_FRAME_ANCESTORS = "'none'";
+    const denied = await makeApp(oidcSecurity(iss));
+    try {
+      const res = await fetch(`${denied.base}/app/auth/login`, { headers: { "sec-fetch-dest": "iframe" } });
+      assert.equal(res.headers.get("content-security-policy"), "frame-ancestors 'none'");
+      assert.equal(res.headers.get("x-frame-options"), "DENY");
+    } finally {
+      await denied.app.stop();
+      await rm(denied.dir, { recursive: true, force: true });
+    }
+  } finally {
+    for (const [k, v] of [["URBAN_FRAME_ANCESTORS", saved.a], ["URBAN_CONSOLE_ORIGIN", saved.c]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await iss.close();
+  }
+});
+
 test("OIDC e2e: cookies are scoped to the app's proxy mount (X-Forwarded-Prefix)", async () => {
   const iss = await startMockIssuer({ clientId: CLIENT, clientSecret: SECRET });
   const { app, dir, base } = await makeApp(oidcSecurity(iss)).catch(async (e) => {

@@ -115,6 +115,25 @@ from the body again.**
 * Never gated: `/healthz`, `/app/auth/*`, and trigger routes (they carry their own hook secrets).
   The pages root catch-all declines rather than denies so it cannot shadow them.
 
+### Embedded apps (iframes) and the framing policy (nano-ide#777)
+
+* **Login never runs inside a frame.** Issuers refuse to be framed, and a frame embedded on another
+  site never receives the `SameSite=Lax` login-transaction cookie. A navigation the browser marks
+  as a frame load (`Sec-Fetch-Dest: iframe|frame`) that would go to login — the gate's HTML
+  redirect, or `/app/auth/login` itself — instead gets a small break-out page that navigates the
+  top window to the login URL, with `target="_top"` / new-window links as the fallback when the
+  browser blocks a cross-origin frame from navigating its parent. A callback that arrives without
+  the transaction cookie fails with an explicit 400 (`login transaction cookie missing: …`) naming
+  the cross-site-frame cause rather than a bare state mismatch.
+* **Framing policy.** With auth enabled, every `text/html` response (pages shell, inbox, Swagger
+  UI, the break-out page) carries `Content-Security-Policy: frame-ancestors 'self'` (plus
+  `X-Frame-Options: SAMEORIGIN`): the console embeds apps through its same-origin proxy; every
+  other site is denied. `URBAN_CONSOLE_ORIGIN` / `security.consoleOrigin` adds a console served
+  from another origin; `URBAN_FRAME_ANCESTORS` / `security.frameAncestors` replaces the list
+  (bare http(s) origins, `'self'`, or `'none'`, which also sends `X-Frame-Options: DENY`). A
+  malformed source fails `start()`. Without auth the policy applies only when configured, so
+  zero-config apps framed by a local host are unchanged.
+
 ## Consequences
 
 * Apps get a verified identity with one manifest block and a client registration at the issuer.

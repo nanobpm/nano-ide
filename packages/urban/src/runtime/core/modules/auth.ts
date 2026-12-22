@@ -796,6 +796,42 @@ export const CSRF_FETCH_JS = `(function () {
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
+// ————————————————————————————————————————————————————————————————— embedded (iframe) login
+
+/** True when the browser says this navigation loads a (i)frame (`Sec-Fetch-Dest`). Issuers refuse
+ *  to be framed and a cross-site frame never receives the `SameSite=Lax` login cookie, so an OIDC
+ *  login must never run inside one (nano-ide#777). */
+export function isFramedNavigation(req: HttpRequest): boolean {
+  const dest = (req.headers.get("sec-fetch-dest") ?? "").trim().toLowerCase();
+  return dest === "iframe" || dest === "frame";
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+/**
+ * The page a framed login navigation gets instead of the issuer redirect: it breaks out of the
+ * frame by navigating the TOP window to `target` (a path relative to the framed request), and —
+ * because browsers may block a cross-origin frame from navigating its parent without a user
+ * gesture — offers the same top-level navigation as a link (and a new-window fallback).
+ */
+export function frameBreakoutPage(target: string): HttpResponse {
+  const href = escapeHtml(target);
+  const js = JSON.stringify(target).replace(/</g, "\\u003c");
+  return {
+    status: 200,
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+    body: `<!doctype html>
+<html><head><meta charset="utf-8"><title>Sign in required</title></head>
+<body data-urban-frame-breakout>
+<p>Sign-in cannot run inside an embedded frame.</p>
+<p><a href="${href}" target="_top">Sign in</a> · <a href="${href}" target="_blank" rel="noopener">Sign in in a new window</a></p>
+<script>(function () { var u = new URL(${js}, location.href).href; try { window.top.location.href = u; } catch (e) { /* blocked: the links above remain */ } })();</script>
+</body></html>`,
+  };
+}
+
 // ————————————————————————————————————————————————————————————————— the auth service
 
 export interface Resolution {
@@ -936,11 +972,11 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     if (mustLogin && r.caller.kind === "anonymous") {
       if (wantsHtml(req)) {
         const back = encodeURIComponent(req.path + (req.query.size > 0 ? `?${req.query.toString()}` : ""));
+        const loginUrl = `${relativeToRoot(req.path, `${AUTH_BASE}/login`)}?returnTo=${back}`;
+        // Inside a frame the issuer redirect would be refused / lose its cookie: break out instead.
+        if (isFramedNavigation(req)) return { ok: false, response: frameBreakoutPage(loginUrl) };
         // A path-relative redirect so it resolves under a proxy prefix the app never sees.
-        return {
-          ok: false,
-          response: { status: 302, headers: { location: `${relativeToRoot(req.path, `${AUTH_BASE}/login`)}?returnTo=${back}` } },
-        };
+        return { ok: false, response: { status: 302, headers: { location: loginUrl } } };
       }
       return { ok: false, response: problem(401, "authentication required", req.path) };
     }
@@ -975,6 +1011,11 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
     config.cookiePath ?? safeCookiePath(req.headers.get("x-forwarded-prefix")?.split(",")[0]?.trim() || "/") ?? "/";
 
   const login = async (req: HttpRequest): Promise<HttpResponse> => {
+    if (isFramedNavigation(req)) {
+      // Re-enter this same login URL as a top-level navigation.
+      const self = `${relativeToRoot(req.path, `${AUTH_BASE}/login`)}${req.query.size > 0 ? `?${req.query.toString()}` : ""}`;
+      return frameBreakoutPage(self);
+    }
     let d: Discovery;
     try {
       d = await oidc.discover();
@@ -1017,10 +1058,19 @@ export function createAuth(config: OidcConfig, opts: CreateAuthOptions = {}): Au
   };
 
   const callback = async (req: HttpRequest): Promise<HttpResponse> => {
-    const tx = await verifySignedValue(config.sessionSecret, parseCookies(req.headers.get("cookie"))[TX_COOKIE] ?? "", now());
+    const txRaw = parseCookies(req.headers.get("cookie"))[TX_COOKIE];
+    const tx = await verifySignedValue(config.sessionSecret, txRaw ?? "", now());
     const code = req.query.get("code");
     const state = req.query.get("state");
     if (req.query.get("error")) return problem(401, `login failed at the identity provider: ${req.query.get("error")}`, req.path);
+    if (txRaw === undefined) {
+      // The SameSite=Lax login cookie was not sent: the callback ran inside a frame embedded on
+      // another site (or the browser drops cookies). Say so instead of a bare state mismatch.
+      const where = isFramedNavigation(req)
+        ? "the login completed inside a frame embedded on another site, where the browser withholds the login cookie"
+        : "the browser did not send the login cookie (cookies blocked, or the login was started elsewhere)";
+      return problem(400, `login transaction cookie missing: ${where}; open the app in its own window and sign in again`, req.path);
+    }
     if (!tx || !code || !state || state !== tx.state || typeof tx.verifier !== "string" || typeof tx.nonce !== "string") {
       return problem(400, "invalid or expired login transaction (state mismatch)", req.path);
     }

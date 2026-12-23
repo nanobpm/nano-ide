@@ -185,10 +185,13 @@ export function reconcileWaitingHumanKey(
  *  rewrites a row previously recorded SUSPENDED, so an ACTIVE instance that was never paused writes
  *  nothing. Absent-safe and never throws through. Returns 1 when it changed the projection, else 0.
  *
- *  Staleness bound (issue #786): SUSPENDED is a reconciler-derived projection, so a suspend, resume or
- *  completion in the engine is only observed on the NEXT instance-tracking pass — the derived status and
- *  awaiting-operator counts may lag the engine by up to one `pollMs` interval. The lag self-heals on that
- *  pass, never records a termination, and a recorded TERMINATED always wins. */
+ *  Staleness (issue #786): SUSPENDED is a reconciler-derived projection, so a suspend, resume or
+ *  completion in the engine is only observed on a SUBSEQUENT instance-tracking pass that successfully
+ *  reads and persists the engine state. `pollMs` is not a wall-clock bound: the timer is rearmed only
+ *  after a pass finishes, so a change after a pass's snapshot can stay stale for the rest of that pass,
+ *  the timer delay and the next pass's search, and failed reads or projection writes defer it further.
+ *  The lag self-heals on the next successful pass, never records a termination, and a recorded
+ *  TERMINATED always wins. */
 export function reconcileSuspendedKey(
   api: Pick<AppApi, "log">,
   projections: InstanceProjections | undefined,

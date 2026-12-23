@@ -700,6 +700,49 @@ for (const exit of ["COMPLETED", "ACTIVE"] as const) {
   });
 }
 
+test("issue #786: SUSPENDED lags the engine by at most one pass across suspend/complete and suspend/resume", async () => {
+  const states: Record<string, ProcessInstanceSnapshot["state"]> = { pi1: "ACTIVE", pi2: "ACTIVE" };
+  const openTasks: Record<string, number> = { pi1: 1, pi2: 1 };
+  const { engine } = fakeEngine(states, openTasks);
+  const h = await withHarness(engine, PLANS_DDL, async (t) => {
+    await t.insert({ plan_key: "p1", process_key: "pi1", status: "converging", note: null });
+    await t.insert({ plan_key: "p2", process_key: "pi2", status: "converging", note: null });
+  });
+  const waiting = (): number =>
+    Number(
+      h.db.all<{ n: number }>("SELECT COUNT(*) AS n FROM plans__tracking WHERE derived_status = 'awaiting_operator'")[0]?.n,
+    );
+  const sched = fakeScheduler();
+  const handle = mount(h, [waitingBinding()], sched);
+  // Pass 1: both live and waiting on a human.
+  await sched.advance(1000);
+  assert.equal(waiting(), 2);
+  // Both suspend in the engine: the projection is stale until the next pass (the documented lag).
+  states.pi1 = "SUSPENDED";
+  states.pi2 = "SUSPENDED";
+  assert.equal(waiting(), 2);
+  // Pass 2: the suspension is observed; neither counts as waiting.
+  await sched.advance(1000);
+  assert.deepEqual([derivedOne(h, "pi1"), derivedOne(h, "pi2")], ["SUSPENDED", "SUSPENDED"]);
+  assert.equal(waiting(), 0);
+  // pi1 completes, pi2 resumes: still stale until the next pass.
+  states.pi1 = "COMPLETED";
+  openTasks.pi1 = 0;
+  states.pi2 = "ACTIVE";
+  assert.equal(waiting(), 0);
+  // Pass 3: self-heals — pi1 shows its stored status (no termination recorded), pi2 waits again.
+  await sched.advance(1000);
+  assert.equal(derivedOne(h, "pi1"), "converging");
+  assert.notEqual(projectedState(h, "pi1"), "TERMINATED");
+  assert.equal(derivedOne(h, "pi2"), "awaiting_operator");
+  assert.equal(waiting(), 1);
+  // Pass 4: steady state, no drift.
+  await sched.advance(1000);
+  assert.equal(waiting(), 1);
+  await handle.stop();
+  await h.close();
+});
+
 test("issue #750: a never-suspended ACTIVE instance writes no instance-state row", async () => {
   const { engine } = fakeEngine({ pi1: "ACTIVE" }, { pi1: 1 });
   const h = await withHarness(engine, PLANS_DDL, async (t) => {

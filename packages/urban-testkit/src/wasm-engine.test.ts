@@ -159,7 +159,7 @@ test("wasm: mutating seam ops reject blank keys and invalid retry counts before 
 // a padded key (`" <key> "`) still matches the owning instance and a whitespace-only selector is
 // treated as absent (returns all) rather than silently filtering everything out — matching
 // `SdkEngineClient`'s request-selector normalization.
-test("wasm: searchIncidents normalizes the processInstanceKey selector (padded matches, blank is absent)", async () => {
+test("wasm: searchIncidents normalizes the processInstanceKey selector (padded matches, blank is rejected — #725)", async () => {
   const model = `<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
   xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
@@ -195,12 +195,9 @@ test("wasm: searchIncidents normalizes the processInstanceKey selector (padded m
       1,
       "a padded selector is trimmed and still matches the owning instance",
     );
-    // A whitespace-only selector is treated as absent (not an impossible filter) → returns all.
-    assert.equal(
-      (await engine.searchIncidents({ processInstanceKey: "   " })).length,
-      1,
-      "a blank selector is absent, not a filter that matches nothing",
-    );
+    // A whitespace-only selector is rejected (fail closed, #725), exactly as `SdkEngineClient`
+    // rejects it — never widened into "every incident".
+    await assert.rejects(engine.searchIncidents({ processInstanceKey: "   " }), /processInstanceKey/);
     // A genuinely different key still filters everything out.
     assert.equal(
       (await engine.searchIncidents({ processInstanceKey: "does-not-exist" })).length,

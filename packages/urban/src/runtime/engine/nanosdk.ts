@@ -25,15 +25,19 @@ import type {
   ElementInstanceState,
   ElementInstanceSummary,
   ElementInstanceFilter,
+  ElementInstanceSearchQuery,
   ElementInstanceWaitState,
   ElementInstanceWaitStateFilter,
+  ElementInstanceWaitStateSearchQuery,
   WaitStateType,
   EngineJob,
   FormSchema,
   IncidentFilter,
+  IncidentSearchQuery,
   IncidentState,
   IncidentSummary,
   JobFilter,
+  JobSearchQuery,
   JobHandler,
   JobSummary,
   CreatedProcessInstance,
@@ -58,7 +62,7 @@ import type {
   TranscriptTurnMetrics,
   TranscriptTurnRole,
 } from "@nanobpm/agentic/transcript";
-import type { AgentInstanceHistoryRoleEnum } from "@nanobpm/engine-wasm/readmodel-types";
+import type { AgentInstanceHistoryRoleEnum, JobFilter as GeneratedJobFilter } from "@nanobpm/engine-wasm/readmodel-types";
 import { assertDeployedWaitStateType, emptySearchPageInfo, isBpmnError, isProcessInstanceState } from "../core/host.ts";
 import {
   pickProcessDefinitionIdentity,
@@ -533,9 +537,31 @@ const VARIABLE_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
   "name",
 ]);
 
+/** An element-instance search's legacy selectors: its instance key and element id. */
+const ELEMENT_INSTANCE_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
+  "processInstanceKey",
+  "elementId",
+]);
+
+/** A wait-state search's legacy selectors: the same instance key and element id. */
+const WAIT_STATE_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = ELEMENT_INSTANCE_LEGACY_TRIMMED_SELECTORS;
+
+/** An incident search's legacy selector: only its process-instance key. */
+const INCIDENT_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set(["processInstanceKey"]);
+
+/** A job search's legacy selectors: every pre-#636 bare-string selector (they were all trimmed). */
+const JOB_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
+  "processInstanceKey",
+  "state",
+  "type",
+  "elementId",
+  "worker",
+]);
+
 /** Normalize a generated search filter for the wire, generically over EVERY property (so no
  *  per-field pass-through code can fall behind the engine spec — issue #630): an
- *  `undefined`/`null` value is dropped; a legacy selector (in the operation's `trimmedSelectors`) that
+ *  `undefined` value is dropped, as is a `null` one unless the selector is spec-nullable
+ *  (`nullableSelectors`, forwarded as an explicit "absent" match); a legacy selector (in the operation's `trimmedSelectors`) that
  *  is a bare string is trimmed, and a blank one throws {@link SearchFilterValidationError} (a 400 —
  *  fail closed, never widened into "no filter", issue #725); every other value (strings included,
  *  numbers, booleans and advanced-operator objects `{ $gte, $in, … }`) passes through unchanged. */
@@ -543,11 +569,18 @@ export function normalizeSearchFilter(
   filter: object | undefined,
   trimmedSelectors: ReadonlySet<string>,
   operation = "search",
+  nullableSelectors: ReadonlySet<string> = new Set(),
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!filter) return out;
   for (const [name, value] of Object.entries(filter)) {
-    if (value === undefined || value === null) continue;
+    if (value === undefined) continue;
+    if (value === null) {
+      // A spec-nullable selector's explicit `null` is meaningful ("field is absent", e.g. a job
+      // with no `deadline`) and is forwarded; on any other selector `null` means "unset".
+      if (nullableSelectors.has(name)) out[name] = null;
+      continue;
+    }
     if (typeof value === "string" && trimmedSelectors.has(name)) {
       const trimmed = value.trim();
       if (trimmed === "") throw new SearchFilterValidationError(operation, name);
@@ -718,6 +751,52 @@ export function variableSearchRequest(
   query: VariableSearchQuery | undefined,
 ): ReturnType<typeof searchRequest> {
   return searchRequest(query, normalizeSearchFilter(query?.filter, VARIABLE_LEGACY_TRIMMED_SELECTORS, "searchVariables"));
+}
+
+/** The wire request for an element-instance search (see {@link userTaskSearchRequest}). */
+export function elementInstanceSearchRequest(
+  query: ElementInstanceSearchQuery | undefined,
+): ReturnType<typeof searchRequest> {
+  return searchRequest(
+    query,
+    normalizeSearchFilter(query?.filter, ELEMENT_INSTANCE_LEGACY_TRIMMED_SELECTORS, "searchElementInstances"),
+  );
+}
+
+/** The wire request for a wait-state search (see {@link userTaskSearchRequest}). Rejects a
+ *  `waitStateType` selector outside the deployed floor first ({@link assertDeployedWaitStateType}),
+ *  so both adapters fail identically before any engine call. */
+export function elementInstanceWaitStateSearchRequest(
+  query: ElementInstanceWaitStateSearchQuery | undefined,
+): ReturnType<typeof searchRequest> {
+  assertDeployedWaitStateType(query?.filter?.waitStateType);
+  return searchRequest(
+    query,
+    normalizeSearchFilter(query?.filter, WAIT_STATE_LEGACY_TRIMMED_SELECTORS, "searchElementInstanceWaitStates"),
+  );
+}
+
+/** The wire request for an incident search (see {@link userTaskSearchRequest}). */
+export function incidentSearchRequest(
+  query: IncidentSearchQuery | undefined,
+): ReturnType<typeof searchRequest> {
+  return searchRequest(query, normalizeSearchFilter(query?.filter, INCIDENT_LEGACY_TRIMMED_SELECTORS, "searchIncidents"));
+}
+
+/** The keys of a generated filter whose type admits an explicit `null` selector. */
+type NullableSelectorKeys<F> = { [K in keyof F]-?: null extends F[K] ? K : never }[keyof F];
+
+/** The job filter's spec-nullable selectors, exhaustively pinned against the GENERATED type (a
+ *  missing or extra key is a compile error), so the set cannot drift behind the engine spec. */
+const JOB_NULLABLE_SELECTOR_RECORD = {
+  deadline: true,
+  isDenied: true,
+} as const satisfies Record<NullableSelectorKeys<GeneratedJobFilter>, true>;
+export const JOB_NULLABLE_SELECTORS: ReadonlySet<string> = new Set(Object.keys(JOB_NULLABLE_SELECTOR_RECORD));
+
+/** The wire request for a job search (see {@link userTaskSearchRequest}). */
+export function jobSearchRequest(query: JobSearchQuery | undefined): ReturnType<typeof searchRequest> {
+  return searchRequest(query, normalizeSearchFilter(query?.filter, JOB_LEGACY_TRIMMED_SELECTORS, "searchJobs", JOB_NULLABLE_SELECTORS));
 }
 
 /** A variable search split on the urban-only `userTaskKey` selector (#704). `taskKey` is the
@@ -1349,50 +1428,39 @@ export class SdkEngineClient implements EngineClient {
   async searchElementInstances(
     filter?: ElementInstanceFilter,
   ): Promise<ElementInstanceSummary[]> {
-    // Mirror `searchProcessInstances`: build the engine filter from the transport-agnostic
-    // selectors, read at zero-wait consistency (an element-instance search is eventually
-    // consistent), and map each row through the single `mapElementInstanceRow` gate — which
-    // also `searchElementInstances`/`getElementInstance` share — dropping malformed rows.
-    const f: Record<string, unknown> = {};
-    if (filter?.processInstanceKey) f.processInstanceKey = filter.processInstanceKey;
-    if (filter?.elementId) f.elementId = filter.elementId;
-    if (filter?.state) f.state = filter.state;
-    const body = await this.client.searchElementInstances(
-      { filter: f },
-      { consistency: { waitUpToMs: 0 } },
-    );
-    const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-    return items.flatMap((it) => {
-      const mapped = mapElementInstanceRow(it, this.log);
-      return mapped ? [mapped] : [];
+    return (await this.searchElementInstancesPage(filter ? { filter } : undefined)).items;
+  }
+
+  async searchElementInstancesPage(
+    query?: ElementInstanceSearchQuery,
+  ): Promise<SearchPage<ElementInstanceSummary>> {
+    // The generated query forwarded through the shared `elementInstanceSearchRequest` (issue #636),
+    // zero-wait consistency (an eventually consistent read), each row through the single
+    // `mapElementInstanceRow` gate (shared with `getElementInstance`), malformed rows dropped.
+    const body = await this.client.searchElementInstances(elementInstanceSearchRequest(query), {
+      consistency: { waitUpToMs: 0 },
     });
+    return mapSearchPage(body, (row) => mapElementInstanceRow(row, this.log));
   }
 
   async searchElementInstanceWaitStates(
     filter?: ElementInstanceWaitStateFilter,
   ): Promise<ElementInstanceWaitState[]> {
-    // The wait-states search surfaces the parks the deployed engine's read model serves.
-    // A `waitStateType` selector outside the deployed floor (`JOB | MESSAGE | USER_TASK`) is
-    // rejected by the gateway with HTTP 422; fail fast client-side with a clear error instead,
-    // so the divergence is caught offline and identically to the WASM adapter (No Drift
-    // Surfaces).
-    assertDeployedWaitStateType(filter?.waitStateType);
-    // Same zero-wait read + per-row mapping-gate shape as `searchElementInstances`; the SDK
-    // nests park-specific fields under `details`, which `mapElementInstanceWaitStateRow`
-    // unwraps.
-    const f: Record<string, unknown> = {};
-    if (filter?.processInstanceKey) f.processInstanceKey = filter.processInstanceKey;
-    if (filter?.elementId) f.elementId = filter.elementId;
-    if (filter?.waitStateType) f.waitStateType = filter.waitStateType;
-    const body = await this.client.searchElementInstanceWaitStates(
-      { filter: f },
-      { consistency: { waitUpToMs: 0 } },
-    );
-    const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-    return items.flatMap((it) => {
-      const mapped = mapElementInstanceWaitStateRow(it, this.log);
-      return mapped ? [mapped] : [];
+    return (await this.searchElementInstanceWaitStatesPage(filter ? { filter } : undefined)).items;
+  }
+
+  async searchElementInstanceWaitStatesPage(
+    query?: ElementInstanceWaitStateSearchQuery,
+  ): Promise<SearchPage<ElementInstanceWaitState>> {
+    // The shared `elementInstanceWaitStateSearchRequest` rejects a `waitStateType` outside the
+    // deployed floor (`JOB | MESSAGE | USER_TASK`) client-side, identically to the WASM adapter,
+    // instead of letting the gateway answer an opaque HTTP 422 (No Drift Surfaces). The SDK nests
+    // park-specific fields under `details`, which `mapElementInstanceWaitStateRow` unwraps.
+    const request = elementInstanceWaitStateSearchRequest(query);
+    const body = await this.client.searchElementInstanceWaitStates(request, {
+      consistency: { waitUpToMs: 0 },
     });
+    return mapSearchPage(body, (row) => mapElementInstanceWaitStateRow(row, this.log));
   }
 
   async getElementInstance(
@@ -1426,25 +1494,16 @@ export class SdkEngineClient implements EngineClient {
   }
 
   async searchIncidents(filter?: IncidentFilter): Promise<IncidentSummary[]> {
-    // Same shape as `searchElementInstances`: build the engine filter from the transport-agnostic
-    // selectors, read at zero-wait consistency (an incident search is eventually consistent), and
-    // map each row through the single `mapIncidentRow` gate, dropping malformed rows.
-    const f: Record<string, unknown> = {};
-    // Normalize the request selectors the same way the response mapper normalizes keys: a
-    // whitespace-only/padded `processInstanceKey` must not reach the engine as a garbage filter
-    // segment (which would silently return surprising empty results).
-    const processInstanceKey = presentEngineKey(filter?.processInstanceKey);
-    if (processInstanceKey) f.processInstanceKey = processInstanceKey;
-    if (filter?.state) f.state = filter.state;
-    const body = await this.client.searchIncidents(
-      { filter: f },
-      { consistency: { waitUpToMs: 0 } },
-    );
-    const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-    return items.flatMap((it) => {
-      const mapped = mapIncidentRow(it, this.log);
-      return mapped ? [mapped] : [];
+    return (await this.searchIncidentsPage(filter ? { filter } : undefined)).items;
+  }
+
+  async searchIncidentsPage(query?: IncidentSearchQuery): Promise<SearchPage<IncidentSummary>> {
+    // Same shape as `searchElementInstancesPage`: shared `incidentSearchRequest`, zero-wait read,
+    // each row through the single `mapIncidentRow` gate.
+    const body = await this.client.searchIncidents(incidentSearchRequest(query), {
+      consistency: { waitUpToMs: 0 },
     });
+    return mapSearchPage(body, (row) => mapIncidentRow(row, this.log));
   }
 
   /** Walk every offset page of a user task's effective variables. `undefined` means the server
@@ -1528,29 +1587,16 @@ export class SdkEngineClient implements EngineClient {
   }
 
   async searchJobs(filter?: JobFilter): Promise<JobSummary[]> {
-    // Same shape as `searchIncidents`: build the engine filter from the transport-agnostic
-    // selectors, read at zero-wait consistency (a job search is eventually consistent), and map
-    // each row through the single `mapJobRow` gate, dropping malformed rows.
-    const f: Record<string, unknown> = {};
-    const processInstanceKey = presentEngineKey(filter?.processInstanceKey);
-    if (processInstanceKey) f.processInstanceKey = processInstanceKey;
-    const state = filter?.state?.trim();
-    if (state) f.state = state;
-    const type = filter?.type?.trim();
-    if (type) f.type = type;
-    const elementId = filter?.elementId?.trim();
-    if (elementId) f.elementId = elementId;
-    const worker = filter?.worker?.trim();
-    if (worker) f.worker = worker;
-    const body = await this.client.searchJobs(
-      { filter: f },
-      { consistency: { waitUpToMs: 0 } },
-    );
-    const items = Array.isArray(body.items) ? body.items.filter(isRecord) : [];
-    return items.flatMap((it) => {
-      const mapped = mapJobRow(it, this.log);
-      return mapped ? [mapped] : [];
+    return (await this.searchJobsPage(filter ? { filter } : undefined)).items;
+  }
+
+  async searchJobsPage(query?: JobSearchQuery): Promise<SearchPage<JobSummary>> {
+    // Same shape as `searchIncidentsPage`: shared `jobSearchRequest`, zero-wait read, each row
+    // through the single `mapJobRow` gate.
+    const body = await this.client.searchJobs(jobSearchRequest(query), {
+      consistency: { waitUpToMs: 0 },
     });
+    return mapSearchPage(body, (row) => mapJobRow(row, this.log));
   }
 
   async getProcessDefinitionXml(

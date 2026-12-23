@@ -22,6 +22,7 @@ import {
   paginate,
 } from "@nanobpm/urban/runtime";
 import { createWasmEngineClient } from "./wasm-engine.ts";
+import { UnsupportedSearchSelectorError } from "./search-filter.ts";
 import { TestEngine } from "@nanobpm/engine-wasm/readmodel";
 
 test("WasmEngineClient implements the full EngineClient method surface", async () => {
@@ -914,6 +915,128 @@ test("EngineClient seam: a client-side parent/root selector pages the FILTERED r
       "cursor paging over a client-side selector fails loudly instead of returning a wrong page",
     );
 
+  } finally {
+    await engine.close();
+  }
+});
+
+/** A single service task (`work`) between a start and end event, with DI. With no worker each
+ *  instance parks on a CREATED job (a JOB wait state, an ACTIVE element instance). */
+const PAGED_WORK_BPMN = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+  id="defs_paged_jobs" targetNamespace="http://nanobpm.io/conformance">
+  <bpmn:process id="paged_work" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="work"/>
+    <bpmn:serviceTask id="work">
+      <bpmn:extensionElements><zeebe:taskDefinition type="paged_work"/></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="end"/>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="diagram_paged_jobs">
+    <bpmndi:BPMNPlane id="plane_paged_jobs" bpmnElement="paged_work">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="0" y="0" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="100" y="-22" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="300" y="0" width="36" height="36"/></bpmndi:BPMNShape>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>`;
+
+test("EngineClient seam: job/incident/element-instance/wait-state searches take generated filters, sort and paging (#636)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "paged_work.bpmn", content: PAGED_WORK_BPMN, contentType: "text/xml" },
+    ]);
+    const keys: string[] = [];
+    for (let n = 0; n < 3; n++) {
+      keys.push((await engine.createInstance({ processDefinitionId: "paged_work" })).processInstanceKey);
+    }
+    const desc = [...keys].sort((a, b) => Number(b) - Number(a));
+
+    // Jobs: advanced operators, DESC sort, a limited page, then paginate() over every page.
+    const jobQuery = {
+      filter: { type: "paged_work", state: { $in: ["CREATED" as const] }, worker: { $exists: false } },
+      sort: [{ field: "processInstanceKey" as const, order: "DESC" as const }],
+    };
+    const firstJobs = await engine.searchJobsPage({ ...jobQuery, page: { limit: 2 } });
+    assert.equal(firstJobs.items.length, 2, "page.limit is honoured");
+    assert.equal(firstJobs.page.totalItems, 3);
+    const jobs: string[] = [];
+    for await (const j of paginate((page) => engine.searchJobsPage({ ...jobQuery, page }), { limit: 2 })) {
+      jobs.push(j.processInstanceKey);
+    }
+    assert.deepEqual(jobs, desc, "paginate + DESC sort reads every job in order");
+    assert.equal((await engine.searchJobs({ type: "paged_work" })).length, 3, "the legacy bare selector still works");
+    assert.equal((await engine.searchJobsPage({ filter: { type: { $like: "other*" } } })).items.length, 0);
+
+    // Element instances: `$or` groups and `$like`.
+    const elements = await engine.searchElementInstancesPage({
+      filter: {
+        elementId: { $like: "w*" },
+        $or: [{ processInstanceKey: keys[0] ?? "" }, { processInstanceKey: keys[1] ?? "" }],
+      },
+    });
+    assert.deepEqual(elements.items.map((e) => e.processInstanceKey).sort(), [keys[0], keys[1]].sort());
+    const allElements: string[] = [];
+    for await (const e of paginate(
+      (page) => engine.searchElementInstancesPage({ filter: { elementId: "work" }, page }),
+      { limit: 1 },
+    )) {
+      allElements.push(e.processInstanceKey);
+    }
+    assert.equal(allElements.length, 3, "paginate walks a one-item page size to the end");
+
+    // Wait states: an advanced in-floor selector is honoured; out-of-floor is still rejected.
+    const waits = await engine.searchElementInstanceWaitStatesPage({
+      filter: { waitStateType: { $in: ["JOB", "MESSAGE"] }, processInstanceKey: keys[2] ?? "" },
+    });
+    assert.deepEqual(waits.items.map((w) => w.waitStateType), ["JOB"]);
+    await assert.rejects(
+      engine.searchElementInstanceWaitStatesPage({ filter: { waitStateType: { $in: ["TIMER"] } } }),
+      /unsupported waitStateType/,
+    );
+
+    // Incidents: a failing worker raises one per instance; the generated filter selects them.
+    await engine.registerWorker("paged_work", () => {
+      throw new Error("always fails → incident");
+    });
+    await engine.drain();
+    const incidents = await engine.searchIncidentsPage({
+      filter: { state: "ACTIVE", processInstanceKey: { $neq: keys[0] ?? "" } },
+      sort: [{ field: "processInstanceKey", order: "ASC" }],
+      page: { limit: 1 },
+    });
+    assert.equal(incidents.page.totalItems, 2);
+    assert.deepEqual(incidents.items.map((i) => i.processInstanceKey), [[keys[1], keys[2]].sort((a, b) => Number(a) - Number(b))[0]]);
+    assert.equal((await engine.searchIncidentsPage({ filter: { state: "RESOLVED" } })).items.length, 0);
+    // The generated `errorType` taxonomy: a job out of retries is `JOB_NO_RETRIES` on both adapters.
+    assert.equal((await engine.searchIncidentsPage({ filter: { errorType: "JOB_NO_RETRIES" } })).page.totalItems, 3);
+    assert.equal((await engine.searchIncidentsPage({ filter: { errorType: "CONDITION_ERROR" } })).items.length, 0);
+
+    // Generated selectors the public summary omits are evaluated over the internal search row:
+    // `hasIncident` splits the failing elements from the healthy one (paged AND legacy reads),
+    // and the summary is projected afterwards (no internal field leaks).
+    const failing = await engine.searchElementInstancesPage({ filter: { elementId: "work", hasIncident: true } });
+    assert.equal(failing.items.length, 3);
+    assert.deepEqual(Object.keys(failing.items[0] ?? {}).sort(), ["elementId", "elementInstanceKey", "processInstanceKey", "state"]);
+    assert.equal((await engine.searchElementInstancesPage({ filter: { hasIncident: false } })).items.length, 0);
+    assert.equal((await engine.searchElementInstances({ elementId: "work", hasIncident: true })).length, 3);
+    // A selector the snapshot cannot answer fails loudly rather than silently matching nothing.
+    await assert.rejects(
+      engine.searchIncidentsPage({ filter: { creationTime: { $gte: "2026-01-01T00:00:00Z" } } }),
+      UnsupportedSearchSelectorError,
+    );
+    await assert.rejects(engine.searchJobsPage({ filter: { kind: "BPMN_ELEMENT" } }), UnsupportedSearchSelectorError);
+    await assert.rejects(
+      engine.searchElementInstanceWaitStatesPage({ filter: { rootProcessInstanceKey: keys[0] ?? "" } }),
+      UnsupportedSearchSelectorError,
+    );
   } finally {
     await engine.close();
   }

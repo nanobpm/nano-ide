@@ -22,6 +22,7 @@ import {
   paginate,
 } from "@nanobpm/urban/runtime";
 import { createWasmEngineClient } from "./wasm-engine.ts";
+import { UnsupportedSearchSelectorError } from "./search-filter.ts";
 import { TestEngine } from "@nanobpm/engine-wasm/readmodel";
 
 test("WasmEngineClient implements the full EngineClient method surface", async () => {
@@ -1014,6 +1015,25 @@ test("EngineClient seam: job/incident/element-instance/wait-state searches take 
     assert.equal(incidents.page.totalItems, 2);
     assert.deepEqual(incidents.items.map((i) => i.processInstanceKey), [[keys[1], keys[2]].sort((a, b) => Number(a) - Number(b))[0]]);
     assert.equal((await engine.searchIncidentsPage({ filter: { state: "RESOLVED" } })).items.length, 0);
+
+    // Generated selectors the public summary omits are evaluated over the internal search row:
+    // `hasIncident` splits the failing elements from the healthy one (paged AND legacy reads),
+    // and the summary is projected afterwards (no internal field leaks).
+    const failing = await engine.searchElementInstancesPage({ filter: { elementId: "work", hasIncident: true } });
+    assert.equal(failing.items.length, 3);
+    assert.deepEqual(Object.keys(failing.items[0] ?? {}).sort(), ["elementId", "elementInstanceKey", "processInstanceKey", "state"]);
+    assert.equal((await engine.searchElementInstancesPage({ filter: { hasIncident: false } })).items.length, 0);
+    assert.equal((await engine.searchElementInstances({ elementId: "work", hasIncident: true })).length, 3);
+    // A selector the snapshot cannot answer fails loudly rather than silently matching nothing.
+    await assert.rejects(
+      engine.searchIncidentsPage({ filter: { creationTime: { $gte: "2026-01-01T00:00:00Z" } } }),
+      UnsupportedSearchSelectorError,
+    );
+    await assert.rejects(engine.searchJobsPage({ filter: { kind: "BPMN_ELEMENT" } }), UnsupportedSearchSelectorError);
+    await assert.rejects(
+      engine.searchElementInstanceWaitStatesPage({ filter: { rootProcessInstanceKey: keys[0] ?? "" } }),
+      UnsupportedSearchSelectorError,
+    );
   } finally {
     await engine.close();
   }

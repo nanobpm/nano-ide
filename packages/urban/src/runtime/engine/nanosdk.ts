@@ -62,7 +62,7 @@ import type {
   TranscriptTurnMetrics,
   TranscriptTurnRole,
 } from "@nanobpm/agentic/transcript";
-import type { AgentInstanceHistoryRoleEnum } from "@nanobpm/engine-wasm/readmodel-types";
+import type { AgentInstanceHistoryRoleEnum, JobFilter as GeneratedJobFilter } from "@nanobpm/engine-wasm/readmodel-types";
 import { assertDeployedWaitStateType, emptySearchPageInfo, isBpmnError, isProcessInstanceState } from "../core/host.ts";
 import {
   pickProcessDefinitionIdentity,
@@ -560,7 +560,8 @@ const JOB_LEGACY_TRIMMED_SELECTORS: ReadonlySet<string> = new Set([
 
 /** Normalize a generated search filter for the wire, generically over EVERY property (so no
  *  per-field pass-through code can fall behind the engine spec — issue #630): an
- *  `undefined`/`null` value is dropped; a legacy selector (in the operation's `trimmedSelectors`) that
+ *  `undefined` value is dropped, as is a `null` one unless the selector is spec-nullable
+ *  (`nullableSelectors`, forwarded as an explicit "absent" match); a legacy selector (in the operation's `trimmedSelectors`) that
  *  is a bare string is trimmed, and a blank one throws {@link SearchFilterValidationError} (a 400 —
  *  fail closed, never widened into "no filter", issue #725); every other value (strings included,
  *  numbers, booleans and advanced-operator objects `{ $gte, $in, … }`) passes through unchanged. */
@@ -568,11 +569,18 @@ export function normalizeSearchFilter(
   filter: object | undefined,
   trimmedSelectors: ReadonlySet<string>,
   operation = "search",
+  nullableSelectors: ReadonlySet<string> = new Set(),
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!filter) return out;
   for (const [name, value] of Object.entries(filter)) {
-    if (value === undefined || value === null) continue;
+    if (value === undefined) continue;
+    if (value === null) {
+      // A spec-nullable selector's explicit `null` is meaningful ("field is absent", e.g. a job
+      // with no `deadline`) and is forwarded; on any other selector `null` means "unset".
+      if (nullableSelectors.has(name)) out[name] = null;
+      continue;
+    }
     if (typeof value === "string" && trimmedSelectors.has(name)) {
       const trimmed = value.trim();
       if (trimmed === "") throw new SearchFilterValidationError(operation, name);
@@ -775,9 +783,20 @@ export function incidentSearchRequest(
   return searchRequest(query, normalizeSearchFilter(query?.filter, INCIDENT_LEGACY_TRIMMED_SELECTORS, "searchIncidents"));
 }
 
+/** The keys of a generated filter whose type admits an explicit `null` selector. */
+type NullableSelectorKeys<F> = { [K in keyof F]-?: null extends F[K] ? K : never }[keyof F];
+
+/** The job filter's spec-nullable selectors, exhaustively pinned against the GENERATED type (a
+ *  missing or extra key is a compile error), so the set cannot drift behind the engine spec. */
+const JOB_NULLABLE_SELECTOR_RECORD = {
+  deadline: true,
+  isDenied: true,
+} as const satisfies Record<NullableSelectorKeys<GeneratedJobFilter>, true>;
+export const JOB_NULLABLE_SELECTORS: ReadonlySet<string> = new Set(Object.keys(JOB_NULLABLE_SELECTOR_RECORD));
+
 /** The wire request for a job search (see {@link userTaskSearchRequest}). */
 export function jobSearchRequest(query: JobSearchQuery | undefined): ReturnType<typeof searchRequest> {
-  return searchRequest(query, normalizeSearchFilter(query?.filter, JOB_LEGACY_TRIMMED_SELECTORS, "searchJobs"));
+  return searchRequest(query, normalizeSearchFilter(query?.filter, JOB_LEGACY_TRIMMED_SELECTORS, "searchJobs", JOB_NULLABLE_SELECTORS));
 }
 
 /** A variable search split on the urban-only `userTaskKey` selector (#704). `taskKey` is the

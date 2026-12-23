@@ -20,7 +20,7 @@ import type { ParsedDefinitions, TestEngine } from "@nanobpm/engine-wasm/readmod
 // their fields — No Drift Surfaces (AGENTS.md). Type-only, so nothing is pulled at runtime.
 import type { FormResult } from "@nanobpm/engine-wasm/readmodel-types";
 import { isRecord } from "./guards.ts";
-import { matchesSearchFilter, sortSearchRows } from "./search-filter.ts";
+import { assertSearchRequestSupported, matchesSearchFilter, type SearchRowSchema, sortSearchRows } from "./search-filter.ts";
 import {
   agentHistorySearchRequest,
   agentInstanceSearchRequest,
@@ -877,7 +877,13 @@ export class WasmEngineClient implements EngineClient {
   async searchElementInstancesPage(
     query?: ElementInstanceSearchQuery,
   ): Promise<SearchPage<ElementInstanceSummary>> {
-    return clientSidePage(deriveElementInstances(this.#snapshot()), elementInstanceSearchRequest(query));
+    return clientSidePage(
+      deriveElementInstanceRows(this.#snapshot()),
+      elementInstanceSearchRequest(query),
+      ELEMENT_INSTANCE_ROW_SCHEMA,
+      false,
+      projectElementInstance,
+    );
   }
 
   /**
@@ -910,7 +916,7 @@ export class WasmEngineClient implements EngineClient {
     query?: ElementInstanceWaitStateSearchQuery,
   ): Promise<SearchPage<ElementInstanceWaitState>> {
     const request = elementInstanceWaitStateSearchRequest(query);
-    return clientSidePage(deriveWaitStates(this.#snapshot()), request);
+    return clientSidePage(deriveWaitStates(this.#snapshot()), request, WAIT_STATE_ROW_SCHEMA, false, (w) => w);
   }
 
   /** Fetch a single element instance by key — the snapshot-derived active set (see
@@ -975,7 +981,7 @@ export class WasmEngineClient implements EngineClient {
         state: "ACTIVE",
       });
     }
-    return clientSidePage(out, request, allPages);
+    return clientSidePage(out, request, INCIDENT_ROW_SCHEMA, allPages, (i) => i);
   }
 
   /** Search process variables — the read counterpart to {@link setVariables} — through the
@@ -1111,7 +1117,7 @@ export class WasmEngineClient implements EngineClient {
         ...(deadline ? { deadline } : {}),
       });
     }
-    return clientSidePage(out, request, allPages);
+    return clientSidePage(out, request, JOB_ROW_SCHEMA, allPages, (j) => j);
   }
 
   /** Fetch the deployed BPMN XML of a process definition by key — the deployed routing model (with
@@ -2130,21 +2136,77 @@ export function deriveElementInstances(
 ): ElementInstanceSummary[] {
   // Validate + normalize the filter through urban's shared request builder (No Drift Surfaces).
   const wire = elementInstanceSearchRequest(filter ? { filter } : undefined).filter;
-  const out: ElementInstanceSummary[] = [];
-  // Only ACTIVE element instances are retained (with keys) in the snapshot, so a request for any
-  // other lifecycle state matches nothing rather than a wrong row.
+  assertSearchRequestSupported({ filter: wire }, ELEMENT_INSTANCE_ROW_SCHEMA);
+  return deriveElementInstanceRows(snapshot)
+    .filter((row) => matchesSearchFilter(row, wire, ELEMENT_INSTANCE_ROW_SCHEMA))
+    .map(projectElementInstance);
+}
+
+/** An internal element-instance search row: the public summary plus the generated selector fields
+ *  the snapshot can answer but the summary does not carry (`hasIncident`, `incidentKey`,
+ *  `processDefinitionId`). Filtering and sorting run over these rows; the summary is projected
+ *  afterwards ({@link projectElementInstance}). */
+interface ElementInstanceRow extends ElementInstanceSummary {
+  readonly hasIncident: boolean;
+  readonly incidentKey?: string;
+  readonly processDefinitionId?: string;
+}
+
+/** The fields an {@link ElementInstanceRow} answers; any other generated selector or sort field
+ *  fails loudly ({@link UnsupportedSearchSelectorError}) rather than silently matching nothing. */
+export const ELEMENT_INSTANCE_ROW_SCHEMA: SearchRowSchema = {
+  operation: "searchElementInstances",
+  fields: new Set([
+    "elementInstanceKey", "processInstanceKey", "elementId", "state", "hasIncident", "incidentKey", "processDefinitionId",
+  ]),
+};
+
+/** Element instances with ALL their derivable selector fields (see {@link ElementInstanceRow}).
+ *  Only ACTIVE element instances are retained (with keys) in the snapshot, so a request for any
+ *  other lifecycle state matches nothing rather than a wrong row. */
+export function deriveElementInstanceRows(snapshot: Record<string, unknown>): ElementInstanceRow[] {
+  // An incident is raised on (instance, elementId); index the first one per active element.
+  const incidentByElement = new Map<string, string>();
+  for (const inc of records(snapshot.incidents)) {
+    const instanceKey = presentKey(inc.instanceKey);
+    const elementId = presentString(inc.elementId);
+    const incidentKey = presentKey(inc.key);
+    if (instanceKey === undefined || elementId === undefined || incidentKey === undefined) continue;
+    const id = `${instanceKey}\u0000${elementId}`;
+    if (!incidentByElement.has(id)) incidentByElement.set(id, incidentKey);
+  }
+  const out: ElementInstanceRow[] = [];
   for (const inst of records(snapshot.instances)) {
     const processInstanceKey = presentKey(inst.key);
     if (processInstanceKey === undefined) continue;
+    const processDefinitionId = presentString(inst.processId);
     for (const el of records(inst.activeElements)) {
       const elementInstanceKey = presentKey(el.key);
       const elementId = presentString(el.elementId);
       if (elementInstanceKey === undefined || elementId === undefined) continue;
-      const row: ElementInstanceSummary = { elementInstanceKey, processInstanceKey, elementId, state: "ACTIVE" };
-      if (matchesSearchFilter(row, wire)) out.push(row);
+      const incidentKey = incidentByElement.get(`${processInstanceKey}\u0000${elementId}`);
+      out.push({
+        elementInstanceKey,
+        processInstanceKey,
+        elementId,
+        state: "ACTIVE",
+        hasIncident: incidentKey !== undefined,
+        ...(incidentKey ? { incidentKey } : {}),
+        ...(processDefinitionId ? { processDefinitionId } : {}),
+      });
     }
   }
   return out;
+}
+
+/** Project an internal {@link ElementInstanceRow} onto the public summary. */
+export function projectElementInstance(row: ElementInstanceRow): ElementInstanceSummary {
+  return {
+    elementInstanceKey: row.elementInstanceKey,
+    processInstanceKey: row.processInstanceKey,
+    elementId: row.elementId,
+    state: row.state,
+  };
 }
 
 /** Evaluate a shared-builder wire request (`{ filter, sort?, page? }`) over snapshot-derived rows:
@@ -2152,14 +2214,43 @@ export function deriveElementInstances(
  *  {@link sortSearchRows}, then the caller's offset page via {@link paginateFiltered} (every row
  *  when `allPages` — the non-paged `search*` reads). The one client-side search path the
  *  snapshot-derived job/incident/element-instance/wait-state reads share, so none can drift. */
-export function clientSidePage<T extends object>(
+export function clientSidePage<T extends object, R>(
   rows: readonly T[],
   request: { filter: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> },
-  allPages = false,
-): SearchPage<T> {
-  const matched = sortSearchRows(rows.filter((r) => matchesSearchFilter(r, request.filter)), request.sort);
-  return paginateFiltered(matched, allPages ? undefined : request.page);
+  schema: SearchRowSchema,
+  allPages: boolean,
+  project: (row: T) => R,
+): SearchPage<R> {
+  assertSearchRequestSupported(request, schema);
+  const matched = sortSearchRows(rows.filter((r) => matchesSearchFilter(r, request.filter, schema)), request.sort, schema);
+  const page = paginateFiltered(matched, allPages ? undefined : request.page);
+  return { items: page.items.map(project), page: page.page };
 }
+
+/** The fields a derived wait-state row answers (see {@link ELEMENT_INSTANCE_ROW_SCHEMA}). The
+ *  snapshot has no parent/root linkage or BPMN element type, so `rootProcessInstanceKey` and
+ *  `elementType` selectors fail loudly instead of matching nothing. */
+export const WAIT_STATE_ROW_SCHEMA: SearchRowSchema = {
+  operation: "searchElementInstanceWaitStates",
+  fields: new Set([
+    "elementInstanceKey", "processInstanceKey", "elementId", "waitStateType",
+    "jobType", "jobKey", "messageName", "correlationKey", "userTaskKey",
+  ]),
+};
+
+/** The fields a derived incident row answers (no `creationTime`/`jobKey`/definition data in the
+ *  snapshot — those selectors fail loudly). */
+export const INCIDENT_ROW_SCHEMA: SearchRowSchema = {
+  operation: "searchIncidents",
+  fields: new Set(["incidentKey", "processInstanceKey", "elementId", "elementInstanceKey", "errorType", "errorMessage", "state"]),
+};
+
+/** The fields a derived job row answers (no `kind`/timestamps/definition data in the snapshot —
+ *  those selectors fail loudly). `worker`/`deadline` are answerable: their absence is real. */
+export const JOB_ROW_SCHEMA: SearchRowSchema = {
+  operation: "searchJobs",
+  fields: new Set(["jobKey", "type", "state", "processInstanceKey", "worker", "retries", "elementId", "deadline"]),
+};
 
 /** Derive element-instance wait states from the snapshot's park collections (see
  *  {@link WasmEngineClient.searchElementInstanceWaitStates}). Synthesizes only the deployed
@@ -2179,11 +2270,12 @@ export function deriveWaitStates(
   // guard so the floor has one canonical definition (No Drift Surfaces).
   // The shared builder asserts the floor and validates/normalizes the generated filter.
   const wire = elementInstanceWaitStateSearchRequest(filter ? { filter } : undefined).filter;
+  assertSearchRequestSupported({ filter: wire }, WAIT_STATE_ROW_SCHEMA);
   const keyIndex = activeElementKeyIndex(snapshot);
   const activeById = activeElementIdByKey(snapshot);
   const out: ElementInstanceWaitState[] = [];
   const accept = (w: ElementInstanceWaitState): void => {
-    if (matchesSearchFilter(w, wire)) out.push(w);
+    if (matchesSearchFilter(w, wire, WAIT_STATE_ROW_SCHEMA)) out.push(w);
   };
 
   // JOB parks — a service task awaiting a worker. A JOB without a jobType is malformed; skip it.

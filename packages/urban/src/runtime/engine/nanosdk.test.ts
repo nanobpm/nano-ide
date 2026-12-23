@@ -9,6 +9,7 @@ import {
   agentHistorySearchRequest,
   agentInstanceSearchRequest,
   createOcaEngineClient,
+  jobSearchRequest,
   normalizeProcessInstanceState,
   normalizeElementInstanceState,
   normalizeWaitStateType,
@@ -2945,4 +2946,14 @@ test("searchAgentInstancesPage omits responseBytes when the transport is not met
   const engine = new SdkEngineClient(fakeSdkClient());
   const out = await engine.searchAgentInstancesPage();
   assert.equal("responseBytes" in out, false);
+});
+
+test("jobSearchRequest forwards an explicit null on spec-nullable selectors (deadline/isDenied), drops it elsewhere (#636)", () => {
+  // `deadline: null` selects jobs WITHOUT a deadline — dropping it would widen into "every job".
+  assert.deepEqual(jobSearchRequest({ filter: { deadline: null, isDenied: null } }).filter, { deadline: null, isDenied: null });
+  // A null on a non-nullable selector stays "unset" (dropped), as before.
+  assert.deepEqual(
+    jobSearchRequest(JSON.parse('{"filter":{"type":null,"worker":null,"deadline":null}}')).filter,
+    { deadline: null },
+  );
 });

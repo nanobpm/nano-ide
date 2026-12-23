@@ -1015,6 +1015,9 @@ test("EngineClient seam: job/incident/element-instance/wait-state searches take 
     assert.equal(incidents.page.totalItems, 2);
     assert.deepEqual(incidents.items.map((i) => i.processInstanceKey), [[keys[1], keys[2]].sort((a, b) => Number(a) - Number(b))[0]]);
     assert.equal((await engine.searchIncidentsPage({ filter: { state: "RESOLVED" } })).items.length, 0);
+    // The generated `errorType` taxonomy: a job out of retries is `JOB_NO_RETRIES` on both adapters.
+    assert.equal((await engine.searchIncidentsPage({ filter: { errorType: "JOB_NO_RETRIES" } })).page.totalItems, 3);
+    assert.equal((await engine.searchIncidentsPage({ filter: { errorType: "CONDITION_ERROR" } })).items.length, 0);
 
     // Generated selectors the public summary omits are evaluated over the internal search row:
     // `hasIncident` splits the failing elements from the healthy one (paged AND legacy reads),

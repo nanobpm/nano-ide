@@ -86,27 +86,27 @@ export function matchesSearchFilter(
 }
 
 function matchesProperty(actual: unknown, selector: unknown, field: string): boolean {
-  if (!isRecord(selector)) return equals(actual, selector);
+  if (!isRecord(selector)) return equals(actual, selector, field);
   for (const [op, operand] of Object.entries(selector)) {
     if (operand === undefined) continue;
     let ok: boolean;
     switch (op) {
       case "$eq":
-        ok = equals(actual, operand);
+        ok = equals(actual, operand, field);
         break;
       case "$neq":
         // Value-based operators never match an absent field (engine parity): `$neq` does not
         // select rows that lack the property, nor does `$notIn`.
-        ok = isPresent(actual) && !equals(actual, operand);
+        ok = isPresent(actual) && !equals(actual, operand, field);
         break;
       case "$exists":
         ok = (actual !== undefined && actual !== null) === (operand === true);
         break;
       case "$in":
-        ok = Array.isArray(operand) && operand.some((o) => equals(actual, o));
+        ok = Array.isArray(operand) && operand.some((o) => equals(actual, o, field));
         break;
       case "$notIn":
-        ok = isPresent(actual) && !(Array.isArray(operand) && operand.some((o) => equals(actual, o)));
+        ok = isPresent(actual) && !(Array.isArray(operand) && operand.some((o) => equals(actual, o, field)));
         break;
       case "$like":
         ok = typeof actual === "string" && typeof operand === "string" && likeToRegExp(operand).test(actual);
@@ -127,12 +127,16 @@ function matchesProperty(actual: unknown, selector: unknown, field: string): boo
   return true;
 }
 
-/** Spec keys are strings on the wire while a derived row may hold a number (or vice versa), so a
- *  scalar compares by its string form; anything else by identity. */
-function equals(actual: unknown, expected: unknown): boolean {
+/** Equality with the FIELD's semantics — the same {@link compare} that orders values, so equality
+ *  and ordering cannot disagree (engine parity): a date-time compares by instant (so
+ *  `…T00:00:00Z` equals `…T00:00:00.000Z` and `…T01:00:00+01:00`), an engine key losslessly, and
+ *  any other scalar by its string form (spec keys are strings on the wire while a derived row may
+ *  hold a number). Objects never compare equal. */
+function equals(actual: unknown, expected: unknown, field: string): boolean {
   if (actual === expected) return true;
   if (actual === undefined || actual === null || expected === undefined || expected === null) return false;
   if (typeof actual === "object" || typeof expected === "object") return false;
+  if (isDateTimeField(field) || isKeyField(field)) return compare(actual, expected, field) === 0;
   return String(actual) === String(expected);
 }
 
@@ -182,10 +186,13 @@ function compare(a: unknown, b: unknown, field: string): number | undefined {
 /** The spec's `$like` wildcard grammar: `*` any run, `?` one character, `\` escapes. */
 function likeToRegExp(pattern: string): RegExp {
   let re = "";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i] ?? "";
-    if (ch === "\\" && i + 1 < pattern.length) {
-      re += escapeRegExp(pattern[++i] ?? "");
+  // Iterate Unicode code points (not UTF-16 units) and match with the `u` flag, so `?` consumes one
+  // CHARACTER — a non-BMP job type such as an emoji matches `?` (engine parity).
+  const chars = Array.from(pattern);
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i] ?? "";
+    if (ch === "\\" && i + 1 < chars.length) {
+      re += escapeRegExp(chars[++i] ?? "");
     } else if (ch === "*") {
       re += ".*";
     } else if (ch === "?") {
@@ -194,7 +201,7 @@ function likeToRegExp(pattern: string): RegExp {
       re += escapeRegExp(ch);
     }
   }
-  return new RegExp(`^${re}$`, "s");
+  return new RegExp(`^${re}$`, "su");
 }
 
 function escapeRegExp(s: string): string {

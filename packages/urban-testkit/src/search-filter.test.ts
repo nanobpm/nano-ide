@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { matchesSearchFilter, sortSearchRows, UnsupportedSearchSelectorError } from "./search-filter.ts";
-import { paginateFiltered } from "./wasm-engine.ts";
+import { incidentErrorType, paginateFiltered } from "./wasm-engine.ts";
 
 const row = { jobKey: "10", type: "work", state: "CREATED", retries: 3, deadline: "2026-01-02T00:00:00Z" };
 
@@ -92,4 +92,33 @@ test("a selector or sort field outside the row schema fails loudly, never matche
   assert.throws(() => matchesSearchFilter(row, { $or: [{ kind: "X" }] }, schema), UnsupportedSearchSelectorError);
   assert.throws(() => sortSearchRows([row], [{ field: "creationTime" }], schema), UnsupportedSearchSelectorError);
   assert.ok(matchesSearchFilter(row, { type: "work" }, schema));
+});
+
+test("equality on date-time and key fields compares values, not spellings (engine parity, #636)", () => {
+  const row = { deadline: "2026-01-02T00:00:00Z", jobKey: "007" };
+  for (const same of ["2026-01-02T00:00:00.000Z", "2026-01-02T01:00:00+01:00"]) {
+    assert.ok(matchesSearchFilter(row, { deadline: same }), `bare ${same}`);
+    assert.ok(matchesSearchFilter(row, { deadline: { $eq: same } }), `$eq ${same}`);
+    assert.ok(matchesSearchFilter(row, { deadline: { $in: [same] } }), `$in ${same}`);
+    assert.ok(!matchesSearchFilter(row, { deadline: { $neq: same } }), `$neq ${same}`);
+    assert.ok(!matchesSearchFilter(row, { deadline: { $notIn: [same] } }), `$notIn ${same}`);
+  }
+  assert.ok(matchesSearchFilter(row, { jobKey: "7" }));
+  assert.ok(!matchesSearchFilter(row, { deadline: "2026-01-02T00:00:01Z" }));
+});
+
+test("$like `?` matches one Unicode character, including non-BMP (engine parity, #636)", () => {
+  assert.ok(matchesSearchFilter({ type: "😀" }, { type: { $like: "?" } }));
+  assert.ok(matchesSearchFilter({ type: "a😀b" }, { type: { $like: "a?b" } }));
+  assert.ok(!matchesSearchFilter({ type: "😀😀" }, { type: { $like: "?" } }));
+});
+
+test("snapshot incident kinds map to the generated errorType taxonomy (engine parity, #636)", () => {
+  assert.equal(incidentErrorType("jobNoRetries"), "JOB_NO_RETRIES");
+  assert.equal(incidentErrorType("noMatchingSequenceFlow"), "CONDITION_ERROR");
+  assert.equal(incidentErrorType("unhandledError"), "UNHANDLED_ERROR_EVENT");
+  assert.equal(incidentErrorType("ioMapping"), "IO_MAPPING_ERROR");
+  assert.equal(incidentErrorType("variablesLost"), "UNKNOWN");
+  assert.equal(incidentErrorType("somethingNew"), "UNKNOWN");
+  assert.equal(incidentErrorType("toString"), "UNKNOWN");
 });

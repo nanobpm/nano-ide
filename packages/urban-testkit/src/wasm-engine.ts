@@ -18,7 +18,7 @@ import type { ParsedDefinitions, TestEngine } from "@nanobpm/engine-wasm/readmod
 // `getFormByKey`). Generated from the Camunda-parity OpenAPI in engine-wasm (#881), so
 // this adapter reads those results through the *derived* types instead of hand-mirroring
 // their fields — No Drift Surfaces (AGENTS.md). Type-only, so nothing is pulled at runtime.
-import type { FormResult } from "@nanobpm/engine-wasm/readmodel-types";
+import type { FormResult, IncidentErrorTypeEnum } from "@nanobpm/engine-wasm/readmodel-types";
 import { isRecord } from "./guards.ts";
 import { assertSearchRequestSupported, matchesSearchFilter, type SearchRowSchema, sortSearchRows } from "./search-filter.ts";
 import {
@@ -969,7 +969,8 @@ export class WasmEngineClient implements EngineClient {
       const elementInstanceKey = elementId !== undefined
         ? keyIndex.get(`${processInstanceKey}\u0000${elementId}`)
         : undefined;
-      const errorType = presentString(inc.kind);
+      const kind = presentString(inc.kind);
+      const errorType = kind !== undefined ? incidentErrorType(kind) : undefined;
       const errorMessage = presentString(inc.reason);
       out.push({
         incidentKey,
@@ -2244,6 +2245,27 @@ export const INCIDENT_ROW_SCHEMA: SearchRowSchema = {
   operation: "searchIncidents",
   fields: new Set(["incidentKey", "processInstanceKey", "elementId", "elementInstanceKey", "errorType", "errorMessage", "state"]),
 };
+
+/** The engine's snapshot incident `kind` → the generated REST `errorType` taxonomy — a mirror of
+ *  the read model's `incident_error_type_enum` (nano-search `incident.rs`), so a generated
+ *  `errorType` filter/sort over the snapshot answers what the gateway would. An unmapped kind is
+ *  `UNKNOWN` (the taxonomy's honest catch-all), never the raw camelCase spelling. */
+const INCIDENT_ERROR_TYPES: Readonly<Record<string, IncidentErrorTypeEnum>> = {
+  jobNoRetries: "JOB_NO_RETRIES",
+  noMatchingSequenceFlow: "CONDITION_ERROR",
+  expressionEvaluation: "EXTRACT_VALUE_ERROR",
+  unhandledError: "UNHANDLED_ERROR_EVENT",
+  decisionEvaluation: "DECISION_EVALUATION_ERROR",
+  calledElementError: "CALLED_ELEMENT_ERROR",
+  ioMapping: "IO_MAPPING_ERROR",
+  extractValueError: "EXTRACT_VALUE_ERROR",
+  variablesLost: "UNKNOWN",
+  stepBudgetExceeded: "UNKNOWN",
+};
+
+export function incidentErrorType(kind: string): IncidentErrorTypeEnum {
+  return Object.hasOwn(INCIDENT_ERROR_TYPES, kind) ? INCIDENT_ERROR_TYPES[kind] ?? "UNKNOWN" : "UNKNOWN";
+}
 
 /** The fields a derived job row answers (no `kind`/timestamps/definition data in the snapshot —
  *  those selectors fail loudly). `worker`/`deadline` are answerable: their absence is real. */

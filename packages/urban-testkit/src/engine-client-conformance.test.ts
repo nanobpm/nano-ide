@@ -1021,3 +1021,55 @@ test("EngineClient seam (WASM): an onCompleteFailure hook that awaits close() do
     if (closed === undefined) await engine.close();
   }
 });
+
+test("EngineClient seam (WASM): a job left locked by a completion failure is redelivered once its lock expires (issue #774)", async () => {
+  const engine = await createWasmEngineClient();
+  const original = TestEngine.prototype.completeJob;
+  let completeCalls = 0;
+  TestEngine.prototype.completeJob = function (...args: Parameters<typeof original>) {
+    completeCalls++;
+    if (completeCalls === 1) throw new Error("complete rejected");
+    return original.apply(this, args);
+  };
+  const originalFail = TestEngine.prototype.failJob;
+  let failJobCalls = 0;
+  TestEngine.prototype.failJob = function (...args: Parameters<typeof originalFail>) {
+    failJobCalls++;
+    return originalFail.apply(this, args);
+  };
+  const lockMs = 30_000;
+  try {
+    await engine.deployResources([
+      { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    const handled: string[] = [];
+    let hookCalls = 0;
+    await engine.registerWorker(
+      "work",
+      (job) => {
+        handled.push(job.jobKey);
+        return { done: true };
+      },
+      { timeoutMs: lockMs, onCompleteFailure: () => void hookCalls++ },
+    );
+    const { processInstanceKey } = await engine.createInstance({ processDefinitionId: "incident_repair" });
+    const state = async () =>
+      (await engine.searchProcessInstances({ processInstanceKeys: [processInstanceKey] }))[0]?.state;
+    assert.equal(hookCalls, 1, "the first completion failed and reached the hook");
+    assert.equal(handled.length, 1);
+    assert.equal(await state(), "ACTIVE", "the job is left locked, the instance still waits on it");
+
+    await engine.advanceTime(lockMs - 1);
+    assert.equal(handled.length, 1, "no redelivery while the lock is still held");
+
+    await engine.advanceTime(1);
+    assert.equal(handled.length, 2, "the expired lock re-activates the job and the worker serves it again");
+    assert.equal(handled[1], handled[0], "the same job is redelivered");
+    assert.equal(await state(), "COMPLETED", "the redelivered job completes the instance");
+    assert.equal(failJobCalls, 0, "redelivery never spent a retry");
+  } finally {
+    TestEngine.prototype.completeJob = original;
+    TestEngine.prototype.failJob = originalFail;
+    await engine.close();
+  }
+});

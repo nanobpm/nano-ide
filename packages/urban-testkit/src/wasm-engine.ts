@@ -1918,6 +1918,11 @@ export class WasmEngineClient implements EngineClient {
         // throwing hook so it can never change the outcome. Then RETURN, leaving the job locked
         // for redelivery as the SDK adapter does: the handler succeeded, so routing the completion
         // error into `#failFromError` would wrongly spend a retry (or park it as an incident).
+        // Redelivery: the WASM engine re-activates the still-locked job once its lock horizon
+        // (`timeoutMs`, default JOB_LOCK_MS) elapses on the virtual clock: `advanceTime` to or beyond
+        // the lock deadline makes it ELIGIBLE for redelivery. Dispatch itself still waits for this
+        // hook to settle, since `drain()` skips job keys that are in flight (pinned by the
+        // conformance suite once the hook has settled, issue #774).
         const hook = worker.onCompleteFailure;
         if (hook) {
           try {

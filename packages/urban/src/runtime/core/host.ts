@@ -583,9 +583,21 @@ export class UnsupportedWaitStateTypeError extends Error {
  * enforced identically whether the query runs against a live gateway or the in-process
  * emulation. No-ops for an in-floor type.
  */
-export function assertDeployedWaitStateType(waitStateType?: WaitStateType): void {
-  if (waitStateType !== undefined && !DEPLOYED_WAIT_STATE_TYPES.includes(waitStateType)) {
-    throw new UnsupportedWaitStateTypeError(waitStateType);
+export function assertDeployedWaitStateType(
+  waitStateType?: EngineSearch.WaitStateTypeFilterProperty | null,
+): void {
+  // Every concrete type the selector names — a bare value, or the `$eq`/`$neq`/`$in` operands of the
+  // generated advanced filter (#636) — must be in the floor: the gateway's filter enum rejects any
+  // other spelling with HTTP 422 regardless of the operator it appears under.
+  const named: unknown[] =
+    waitStateType === undefined || waitStateType === null
+      ? []
+      : typeof waitStateType === "string"
+        ? [waitStateType]
+        : [waitStateType.$eq, waitStateType.$neq, ...(waitStateType.$in ?? [])];
+  for (const t of named) {
+    if (t === undefined) continue;
+    if (!DEPLOYED_WAIT_STATE_TYPES.some((d) => d === t)) throw new UnsupportedWaitStateTypeError(String(t));
   }
 }
 
@@ -619,29 +631,33 @@ export type ElementInstanceWaitState =
   );
 
 /**
- * Selectors for an element-instance search: which process instance, element, and/or lifecycle
- * state to match. Used by {@link EngineClient.searchElementInstances}.
+ * Selectors for an element-instance search — the engine's generated `ElementInstanceFilter`
+ * (`@nanobpm/engine-wasm/readmodel-types`), so every spec filter property (`processInstanceKey`,
+ * `elementId`, `state`, `type`, `hasIncident`, `$or`, …) and every advanced operator is reachable.
+ * Used by {@link EngineClient.searchElementInstances}. A blank key selector is rejected with a
+ * `SearchFilterValidationError` (400), never widened into "no filter" (#725).
  */
-export interface ElementInstanceFilter {
-  processInstanceKey?: string;
-  elementId?: string;
-  state?: ElementInstanceState;
-}
+export type ElementInstanceFilter = EngineSearch.ElementInstanceFilter;
+
+/** A paged element-instance search request: the generated `ElementInstanceSearchQuery`
+ *  (`filter`, `sort`, `page`). */
+export type ElementInstanceSearchQuery = EngineSearch.ElementInstanceSearchQuery;
 
 /**
- * Selectors for an element-instance *wait-state* search: which process instance, element,
- * and/or kind of wait to match. Used by {@link EngineClient.searchElementInstanceWaitStates}.
+ * Selectors for an element-instance *wait-state* search — the engine's generated
+ * `ElementInstanceWaitStateFilter`: which process instance, root instance, element, element
+ * type and/or kind of wait to match. Used by {@link EngineClient.searchElementInstanceWaitStates}.
  * There is deliberately no lifecycle-`state` selector — a wait state is always an active park.
  *
- * A `waitStateType` selector must fall within the deployed floor
- * ({@link DEPLOYED_WAIT_STATE_TYPES}); a value outside it is rejected with
- * {@link UnsupportedWaitStateTypeError} (the live gateway answers HTTP 422).
+ * Every type a `waitStateType` selector names (bare, or under `$eq`/`$neq`/`$in`) must fall
+ * within the deployed floor ({@link DEPLOYED_WAIT_STATE_TYPES}); a value outside it is rejected
+ * with {@link UnsupportedWaitStateTypeError} (the live gateway answers HTTP 422).
  */
-export interface ElementInstanceWaitStateFilter {
-  processInstanceKey?: string;
-  elementId?: string;
-  waitStateType?: WaitStateType;
-}
+export type ElementInstanceWaitStateFilter = EngineSearch.ElementInstanceWaitStateFilter;
+
+/** A paged wait-state search request: the generated `ElementInstanceWaitStateQuery`
+ *  (`filter`, `sort`, `page`). */
+export type ElementInstanceWaitStateSearchQuery = EngineSearch.ElementInstanceWaitStateQuery;
 
 /**
  * The engine's own incident-state enum — the lifecycle states an engine actually reports and
@@ -662,14 +678,15 @@ export type EngineIncidentState = "ACTIVE" | "MIGRATED" | "PENDING" | "RESOLVED"
 export type IncidentState = EngineIncidentState | "UNKNOWN";
 
 /**
- * Selectors for an incident search: which process instance and/or lifecycle state to match.
- * Used by {@link EngineClient.searchIncidents}. An eventually consistent (zero-wait) read; an
- * unset selector matches every incident.
+ * Selectors for an incident search — the engine's generated `IncidentFilter`: process instance,
+ * lifecycle `state`, `errorType`, `elementId`, `jobKey`, `creationTime`, … each with every advanced
+ * operator. Used by {@link EngineClient.searchIncidents}. An eventually consistent (zero-wait)
+ * read; an unset selector matches every incident, a blank key selector is rejected (#725).
  */
-export interface IncidentFilter {
-  processInstanceKey?: string;
-  state?: EngineIncidentState;
-}
+export type IncidentFilter = EngineSearch.IncidentFilter;
+
+/** A paged incident search request: the generated `IncidentSearchQuery` (`filter`, `sort`, `page`). */
+export type IncidentSearchQuery = EngineSearch.IncidentSearchQuery;
 
 /**
  * A single incident (a stuck token — a job out of retries, an unhandled error, a failed
@@ -754,20 +771,22 @@ export interface VariableSummary {
 }
 
 /**
- * Selectors for a job search: which process instance, lifecycle `state`, job `type`, `elementId`,
- * and/or leasing `worker` to match. Used by {@link EngineClient.searchJobs}. `state` is kept a
- * transport-agnostic bare string (the engine's job-state enum is broad and forward-looking — e.g.
- * `CREATED`/`COMPLETED`/`FAILED`/`TIMED_OUT`), so a new engine state flows through without having
- * to be enumerated here. An eventually consistent (zero-wait) read; an unset selector matches
- * every job.
+ * Selectors for a job search — the engine's generated `JobFilter` (process instance, `state`,
+ * `type`, `elementId`, `worker`, `kind`, `retries`, `deadline`, …, each with every advanced
+ * operator). Used by {@link EngineClient.searchJobs}. One back-compat widening: `state` also
+ * accepts any bare string (the pre-#636 contract), so a forward-looking engine state flows
+ * through without being enumerated here. An eventually consistent (zero-wait) read; an unset
+ * selector matches every job, a blank key/legacy selector is rejected (#725).
  */
-export interface JobFilter {
-  processInstanceKey?: string;
-  state?: string;
-  type?: string;
-  elementId?: string;
-  worker?: string;
-}
+export type JobFilter = Omit<EngineSearch.JobFilter, "state"> & {
+  state?: EngineSearch.JobFilter["state"] | (string & {});
+};
+
+/** A paged job search request: the generated `JobSearchQuery` (`sort`, `page`) carrying a
+ *  {@link JobFilter}. */
+export type JobSearchQuery = Omit<EngineSearch.JobSearchQuery, "filter"> & {
+  readonly filter?: JobFilter;
+};
 
 /**
  * A single job as {@link EngineClient.searchJobs} reports it — mirrors the engine's v2
@@ -1009,6 +1028,12 @@ export interface EngineClient {
   searchElementInstances(
     filter?: ElementInstanceFilter,
   ): Promise<ElementInstanceSummary[]>;
+  /** The paged form of {@link searchElementInstances}: the full generated query (`filter`,
+   *  `sort`, `page`) in, mapped element instances plus the engine's page info out (see
+   *  {@link paginate}). `searchElementInstances` is exactly the `items` of this call's first page. */
+  searchElementInstancesPage(
+    query?: ElementInstanceSearchQuery,
+  ): Promise<SearchPage<ElementInstanceSummary>>;
   /**
    * Search the *wait states* of element instances
    * (`POST /v2/element-instances/wait-states/search`) — the parks the deployed engine's
@@ -1028,6 +1053,12 @@ export interface EngineClient {
   searchElementInstanceWaitStates(
     filter?: ElementInstanceWaitStateFilter,
   ): Promise<ElementInstanceWaitState[]>;
+  /** The paged form of {@link searchElementInstanceWaitStates} (same deployed-floor guard): the
+   *  full generated query in, mapped wait states plus the engine's page info out (see
+   *  {@link paginate}). */
+  searchElementInstanceWaitStatesPage(
+    query?: ElementInstanceWaitStateSearchQuery,
+  ): Promise<SearchPage<ElementInstanceWaitState>>;
   /**
    * Fetch a single element instance by its key (`GET /v2/element-instances/{elementInstanceKey}`),
    * or `null` when it cannot be resolved — the key is blank, no such element instance exists
@@ -1049,6 +1080,9 @@ export interface EngineClient {
    * they answer "how far has this instance progressed", this answers "why is it stuck".
    */
   searchIncidents(filter?: IncidentFilter): Promise<IncidentSummary[]>;
+  /** The paged form of {@link searchIncidents}: the full generated query in, mapped incidents plus
+   *  the engine's page info out (see {@link paginate}). */
+  searchIncidentsPage(query?: IncidentSearchQuery): Promise<SearchPage<IncidentSummary>>;
   /**
    * Search process variables by owning process instance and/or scope, optionally narrowed to a
    * single `name` (`POST /v2/variables/search`). The read counterpart to the write-only
@@ -1075,6 +1109,9 @@ export interface EngineClient {
    * `elementId`/`deadline` diagnostics.
    */
   searchJobs(filter?: JobFilter): Promise<JobSummary[]>;
+  /** The paged form of {@link searchJobs}: the full generated query in, mapped jobs plus the
+   *  engine's page info out (see {@link paginate}). */
+  searchJobsPage(query?: JobSearchQuery): Promise<SearchPage<JobSummary>>;
   /**
    * Fetch the deployed BPMN XML of a process definition by its `processDefinitionKey`
    * (`GET /v2/process-definitions/{processDefinitionKey}/xml`), or `null` when the key is blank,
@@ -1204,12 +1241,16 @@ export const ENGINE_CLIENT_METHODS = [
   "searchProcessInstances",
   "searchProcessInstancesPage",
   "searchElementInstances",
+  "searchElementInstancesPage",
   "searchElementInstanceWaitStates",
+  "searchElementInstanceWaitStatesPage",
   "getElementInstance",
   "searchIncidents",
+  "searchIncidentsPage",
   "searchVariables",
   "searchVariablesPage",
   "searchJobs",
+  "searchJobsPage",
   "getProcessDefinitionXml",
   "searchAgentInstances",
   "searchAgentInstanceHistory",

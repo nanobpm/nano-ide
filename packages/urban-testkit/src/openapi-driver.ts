@@ -13,6 +13,7 @@
 // version. A tiny standalone OpenAPI enumerator is trivial and version-robust, and mirrors exactly
 // how the runtime mounts operations (fixed `/app/api` base + the operation's path template).
 
+import { isRecord } from "./guards.ts";
 import { parse as parseYaml } from "yaml";
 import type { HttpResponse } from "@nanobpm/urban/runtime";
 
@@ -23,10 +24,6 @@ const API_BASE = "/app/api";
 /** OpenAPI HTTP method keys, lower-cased as they appear on a Path Item Object. */
 const HTTP_METHODS = ["get", "put", "post", "delete", "patch", "options", "head"] as const;
 type HttpMethod = (typeof HTTP_METHODS)[number];
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 /** One enumerated operation: its id, HTTP method, and OpenAPI path template.
  *  `pathParams` are the `{name}` placeholders in the template — the names a caller MUST supply. */

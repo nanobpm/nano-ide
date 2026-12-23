@@ -100,6 +100,10 @@ function fakeEngine(overrides: Partial<EngineClient> = {}): EngineClient {
     searchUserTasksPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     searchProcessInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     searchVariablesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchElementInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchElementInstanceWaitStatesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchIncidentsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchJobsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     searchAgentInstanceHistoryPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     getAgentInstance: async () => null,
     resolveIncident: async () => {},
@@ -720,6 +724,10 @@ test("urban_debug_search_variables / search_jobs / get_process_definition_xml ar
     searchUserTasksPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     searchProcessInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     searchVariablesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchElementInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchElementInstanceWaitStatesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchIncidentsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchJobsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     searchAgentInstanceHistoryPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     getAgentInstance: async () => null,
   });
@@ -1293,7 +1301,7 @@ test("a read tool trims a padded filter value before querying the engine", async
   // reaches the engine untrimmed, so a padded key like "  pi-1  " becomes a filter that silently
   // matches nothing. `readPresentString` — the single source of truth `requireString` derives from —
   // applies the same trimmed-presence rule to optional reads, so search filters cannot mis-target.
-  const seen: (string | undefined)[] = [];
+  const seen: unknown[] = [];
   const engine = fakeEngine({
     searchIncidents: async (filter) => {
       seen.push(filter?.processInstanceKey);

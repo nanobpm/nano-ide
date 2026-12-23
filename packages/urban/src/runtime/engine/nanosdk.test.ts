@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { type CompleteFailure, PROCESS_INSTANCE_STATES } from "../core/host.ts";
+import type { WaitStateTypeFilterProperty } from "@nanobpm/engine-wasm/readmodel-types";
+import { type CompleteFailure, ENGINE_CLIENT_METHODS, PROCESS_INSTANCE_STATES } from "../core/host.ts";
 import { isRecord } from "../core/guards.ts";
 import { measuringFetch } from "./transport-metrics.ts";
 import type { HttpResponseMetrics } from "./transport-metrics.ts";
@@ -1150,7 +1151,7 @@ test("getElementInstance returns a mapped summary, and null for a blank key or a
   assert.equal(await engine.getElementInstance("missing"), null);
 });
 
-test("searchIncidents normalizes the processInstanceKey selector (trims, drops blank)", async () => {
+test("searchIncidents normalizes the processInstanceKey selector (trims, rejects blank — #725)", async () => {
   let seenInput: { filter?: Record<string, unknown> } | undefined;
   const client = fakeSdkClient({
     async searchIncidents(input) {
@@ -1164,9 +1165,10 @@ test("searchIncidents normalizes the processInstanceKey selector (trims, drops b
   await engine.searchIncidents({ processInstanceKey: "  7  " });
   assert.deepEqual(seenInput?.filter, { processInstanceKey: "7" });
 
-  // A whitespace-only key is treated as absent, not forwarded as a garbage filter segment.
-  await engine.searchIncidents({ processInstanceKey: "   " });
-  assert.deepEqual(seenInput?.filter, {});
+  // A whitespace-only key is rejected (fail closed, #725) — never widened into "every incident".
+  const before = seenInput;
+  await assert.rejects(engine.searchIncidents({ processInstanceKey: "   " }), SearchFilterValidationError);
+  assert.equal(seenInput, before, "a rejected selector never reaches the engine");
 
   // The state selector still passes through untouched.
   await engine.searchIncidents({ state: "ACTIVE" });
@@ -2031,9 +2033,10 @@ async function generatedFilterProperties(typeName: string): Promise<string[]> {
   return props;
 }
 
-// Spec-coverage guard (issue #636): the process-instance, user-task and variable searches forward
-// every generated filter property too — no hand-picked selector list can fall behind the spec.
-for (const { op, typeName, expected, run } of [
+// Spec-coverage guard (issue #636): every other search forwards every generated filter property
+// too — no hand-picked selector list can fall behind the spec. The table is pinned to the WHOLE
+// `search*Page` surface by the exhaustiveness test below, so a new paged search cannot skip it.
+const SPEC_COVERAGE_CASES = [
   {
     op: "searchProcessInstancesPage",
     typeName: "ProcessInstanceFilter",
@@ -2055,7 +2058,50 @@ for (const { op, typeName, expected, run } of [
     run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
       engine.searchVariablesPage({ filter }),
   },
-] as const) {
+  {
+    op: "searchElementInstancesPage",
+    typeName: "ElementInstanceFilter",
+    expected: ["processInstanceKey", "elementId", "state", "type", "hasIncident", "$or"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchElementInstancesPage({ filter }),
+  },
+  {
+    op: "searchElementInstanceWaitStatesPage",
+    typeName: "ElementInstanceWaitStateFilter",
+    expected: ["processInstanceKey", "elementId", "waitStateType", "rootProcessInstanceKey"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchElementInstanceWaitStatesPage({ filter }),
+  },
+  {
+    op: "searchIncidentsPage",
+    typeName: "IncidentFilter",
+    expected: ["processInstanceKey", "state", "errorType", "jobKey", "creationTime"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchIncidentsPage({ filter }),
+  },
+  {
+    op: "searchJobsPage",
+    typeName: "JobFilter",
+    expected: ["processInstanceKey", "state", "type", "elementId", "worker", "kind", "deadline"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchJobsPage({ filter }),
+  },
+] as const;
+
+/** The paged searches whose filter is covered by a dedicated agent spec-coverage test above. */
+const AGENT_SPEC_COVERED = ["searchAgentInstancesPage", "searchAgentInstanceHistoryPage"];
+
+test("spec-coverage guard covers EVERY paged search operation on EngineClient (#636)", () => {
+  const paged = ENGINE_CLIENT_METHODS.filter((m) => /^search\w*Page$/.test(m)).sort();
+  const covered = [...SPEC_COVERAGE_CASES.map((c) => c.op), ...AGENT_SPEC_COVERED].sort();
+  assert.deepEqual(covered, paged, "add the new search*Page operation to SPEC_COVERAGE_CASES");
+  // …and every non-paged search has its paged twin, so none can stay on a hand-written filter.
+  for (const m of ENGINE_CLIENT_METHODS.filter((n) => /^search\w*s$/.test(n))) {
+    assert.ok(paged.some((p) => p === `${m}Page`), `${m} has a ${m}Page twin`);
+  }
+});
+
+for (const { op, typeName, expected, run } of SPEC_COVERAGE_CASES) {
   test(`spec-coverage guard: ${op} forwards every generated ${typeName} property (#636)`, async () => {
     const props = await generatedFilterProperties(typeName);
     for (const e of expected) assert.ok(props.includes(e), `spec filter lists ${e}`);
@@ -2069,6 +2115,10 @@ for (const { op, typeName, expected, run } of [
         searchProcessInstances: capture,
         searchUserTasks: capture,
         searchVariables: capture,
+        searchElementInstances: capture,
+        searchElementInstanceWaitStates: capture,
+        searchIncidents: capture,
+        searchJobs: capture,
       }),
     );
     // `$or` (issue #732) carries alternative groups of nested FIELD filters; every other property
@@ -2132,6 +2182,96 @@ test("search*Page forward sort and page and return the engine page info (#636)",
     assert.deepEqual(out.page, page);
     assert.equal(out.items.length, 1);
   }
+});
+
+test("job/incident/element-instance/wait-state search*Page forward sort and page and return the engine page info (#636)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const page = { totalItems: 7, hasMoreTotalItems: false, startCursor: "s", endCursor: "e" };
+  const reply = (item: Record<string, unknown>) => async (input: Record<string, unknown>) => {
+    seen.push(input);
+    return { items: [item], page };
+  };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchJobs: reply({ jobKey: "1", type: "t", state: "CREATED", processInstanceKey: "9" }),
+      searchIncidents: reply({ incidentKey: "2", processInstanceKey: "9", state: "ACTIVE" }),
+      searchElementInstances: reply({ elementInstanceKey: "3", processInstanceKey: "9", elementId: "a", state: "ACTIVE" }),
+      searchElementInstanceWaitStates: reply({
+        elementInstanceKey: "4",
+        processInstanceKey: "9",
+        elementId: "a",
+        waitStateType: "JOB",
+        details: { jobType: "t" },
+      }),
+    }),
+  );
+  const jobs = await engine.searchJobsPage({
+    filter: { state: { $in: ["CREATED", "FAILED"] }, retries: { $lte: 0 } },
+    sort: [{ field: "deadline", order: "ASC" }],
+    page: { limit: 3, after: "c0" },
+  });
+  const incidents = await engine.searchIncidentsPage({
+    filter: { errorType: "JOB_NO_RETRIES" },
+    sort: [{ field: "creationTime", order: "DESC" }],
+    page: { from: 1 },
+  });
+  const elements = await engine.searchElementInstancesPage({
+    filter: { $or: [{ elementId: "a" }, { type: "USER_TASK" }] },
+    page: { limit: 2 },
+  });
+  const waits = await engine.searchElementInstanceWaitStatesPage({
+    filter: { waitStateType: { $in: ["JOB", "MESSAGE"] } },
+    page: { limit: 4 },
+  });
+  assert.deepEqual(seen, [
+    {
+      filter: { state: { $in: ["CREATED", "FAILED"] }, retries: { $lte: 0 } },
+      sort: [{ field: "deadline", order: "ASC" }],
+      page: { limit: 3, after: "c0" },
+    },
+    { filter: { errorType: "JOB_NO_RETRIES" }, sort: [{ field: "creationTime", order: "DESC" }], page: { from: 1 } },
+    { filter: { $or: [{ elementId: "a" }, { type: "USER_TASK" }] }, page: { limit: 2 } },
+    { filter: { waitStateType: { $in: ["JOB", "MESSAGE"] } }, page: { limit: 4 } },
+  ]);
+  for (const out of [jobs, incidents, elements, waits]) {
+    assert.deepEqual(out.page, page);
+    assert.equal(out.items.length, 1);
+  }
+  // The non-paged reads are exactly the first page's items, through the same request builder.
+  assert.deepEqual(await engine.searchJobs({ type: " t " }), jobs.items);
+  assert.deepEqual(seen.at(-1), { filter: { type: "t" } }, "a legacy bare-string selector is still trimmed");
+});
+
+test("job/incident/element-instance/wait-state searches reject blank legacy selectors and out-of-floor wait types (#636, #725)", async () => {
+  let calls = 0;
+  const count = async () => {
+    calls++;
+    return { items: [] };
+  };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchJobs: count,
+      searchIncidents: count,
+      searchElementInstances: count,
+      searchElementInstanceWaitStates: count,
+    }),
+  );
+  await assert.rejects(engine.searchJobs({ worker: "  " }), SearchFilterValidationError);
+  await assert.rejects(engine.searchJobsPage({ filter: { processInstanceKey: "" } }), SearchFilterValidationError);
+  await assert.rejects(engine.searchIncidentsPage({ filter: { processInstanceKey: " " } }), SearchFilterValidationError);
+  await assert.rejects(engine.searchElementInstances({ elementId: " " }), SearchFilterValidationError);
+  await assert.rejects(engine.searchElementInstanceWaitStates({ processInstanceKey: "" }), SearchFilterValidationError);
+  // The deployed floor is enforced under every operator that names a type, not just a bare value.
+  const outOfFloor: WaitStateTypeFilterProperty[] = ["TIMER", { $eq: "SIGNAL" }, { $neq: "CONDITION" }, { $in: ["JOB", "TIMER"] }];
+  for (const waitStateType of outOfFloor) {
+    await assert.rejects(
+      engine.searchElementInstanceWaitStatesPage({ filter: { waitStateType } }),
+      UnsupportedWaitStateTypeError,
+    );
+  }
+  assert.equal(calls, 0, "a rejected request never reaches the engine");
+  await engine.searchElementInstanceWaitStatesPage({ filter: { waitStateType: { $in: ["JOB", "USER_TASK"] } } });
+  assert.equal(calls, 1, "an in-floor advanced selector is forwarded");
 });
 
 test("searchProcessInstances: legacy processInstanceKeys → $in with a capped page; blank selectors rejected (#636, #725)", async () => {

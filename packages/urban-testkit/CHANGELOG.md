@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.15.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.6...@nanobpm/urban-testkit-1.15.0) (2026-12-23)
+
+
+### Features
+
+* **urban:** generated search types and search*Page for jobs, incidents, element instances, wait states ([#796](https://github.com/nanobpm/nano-ide/issues/796)) ([e2c25f3](https://github.com/nanobpm/nano-ide/commit/e2c25f3c1584d60bde1b937ae01ee2cb1dc9bd01))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^1.0.0 to ^1.1.0
+
 ## [1.14.6](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.5...@nanobpm/urban-testkit-1.14.6) (2026-12-22)
 
 

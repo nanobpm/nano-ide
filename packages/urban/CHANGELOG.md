@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.0.0...@nanobpm/urban-1.1.0) (2026-12-23)
+
+
+### Features
+
+* **urban:** generated search types and search*Page for jobs, incidents, element instances, wait states ([#796](https://github.com/nanobpm/nano-ide/issues/796)) ([e2c25f3](https://github.com/nanobpm/nano-ide/commit/e2c25f3c1584d60bde1b937ae01ee2cb1dc9bd01))
+
 ## [1.0.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.2...@nanobpm/urban-1.0.0) (2026-12-22)
 
 

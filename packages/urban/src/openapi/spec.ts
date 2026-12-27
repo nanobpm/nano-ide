@@ -615,39 +615,59 @@ export function parseCliExtension(ext: unknown, where = "x-cli"): CliExtension |
 }
 
 /** Every schema an instance of `schema` must satisfy at once: its resolved root plus, recursively,
- *  its `allOf` members. Follows only top-level `$ref` chains (via {@link resolveSchema}), never
- *  properties or items, so an unrelated recursive or dangling `$ref` cannot make it throw. */
+ *  its `allOf` members — or `undefined` when one of them is a dangling or cyclic `$ref` chain, since a
+ *  mandatory conjunct that cannot be resolved cannot be proven compatible. Follows only top-level
+ *  `$ref` chains (via {@link resolveSchema}), never properties or items, so an unrelated recursive or
+ *  dangling `$ref` elsewhere in the schema cannot affect it. Revisiting an already-collected member
+ *  (a self-referential `allOf`) adds no constraint and is not an error. */
 function allOfConjuncts(
   doc: OpenApiDoc,
   schema: OpenApiSchema | undefined,
   seen: Set<OpenApiSchema> = new Set(),
-): Set<OpenApiSchema> {
+): Set<OpenApiSchema> | undefined {
+  if (schema === undefined) return seen;
   const root = resolveSchema(doc, schema);
-  if (!root || seen.has(root)) return seen;
+  if (!root) return undefined;
+  if (seen.has(root)) return seen;
   seen.add(root);
-  for (const sub of root.allOf ?? []) allOfConjuncts(doc, sub, seen);
+  for (const sub of root.allOf ?? []) {
+    if (!allOfConjuncts(doc, sub, seen)) return undefined;
+  }
   return seen;
 }
 
+/** Whether every declared `type` among `conjuncts` allows `type`. */
+function conjunctsAllow(conjuncts: Set<OpenApiSchema>, type: string): boolean {
+  for (const c of conjuncts) {
+    const types = schemaTypeList(c);
+    if (types.length > 0 && !types.includes(type)) return false;
+  }
+  return true;
+}
+
 /** Whether `name` is a declared property of `body` that must be an array: looked up through `allOf`
- *  on both the body and the field, with every declared `type` (and `additionalProperties` of the
- *  members that do not declare it) allowing an array. `oneOf`/`anyOf` are not searched, because a
- *  field of one variant is not a field of every accepted body. */
+ *  on both the body and the field. Every body conjunct's declared `type` must allow an object (the
+ *  CLI sends `{name: [...]}`), the field must be declared in some member's `properties`, every
+ *  constraint on it (its own schema in declaring members, `additionalProperties` in the others) must
+ *  allow an array, and at least one must require it. Any unresolvable mandatory conjunct rejects.
+ *  `oneOf`/`anyOf` are not searched, because a field of one variant is not a field of every accepted
+ *  body. */
 function isArrayBodyField(doc: OpenApiDoc, body: OpenApiSchema | undefined, name: string): boolean {
-  let declaredArray = false;
-  for (const part of allOfConjuncts(doc, body)) {
-    const declared = part.properties !== undefined && Object.prototype.hasOwnProperty.call(part.properties, name);
-    const field = declared ? part.properties?.[name] : part.additionalProperties;
+  const parts = allOfConjuncts(doc, body);
+  if (!parts || !conjunctsAllow(parts, "object")) return false;
+  let declared = false;
+  let constrainedArray = false;
+  for (const part of parts) {
+    const own = part.properties !== undefined && Object.prototype.hasOwnProperty.call(part.properties, name);
+    if (own) declared = true;
+    const field = own ? part.properties?.[name] : part.additionalProperties;
     if (field === false) return false;
     if (field === undefined || field === true) continue;
-    for (const constraint of allOfConjuncts(doc, field)) {
-      const types = schemaTypeList(constraint);
-      if (types.length === 0) continue;
-      if (!types.includes("array")) return false;
-      if (declared) declaredArray = true;
-    }
+    const constraints = allOfConjuncts(doc, field);
+    if (!constraints || !conjunctsAllow(constraints, "array")) return false;
+    for (const c of constraints) if (schemaTypeList(c).length > 0) constrainedArray = true;
   }
-  return declaredArray;
+  return declared && constrainedArray;
 }
 
 /** A variadic last positional must bind a request-body field whose schema is `type: array`. Takes

@@ -293,6 +293,10 @@ const accepted: [string, OpenApiDoc][] = [
     "a field refined without a type by another allOf member",
     variadicBodyDoc({ properties: { issues: { minItems: 1 } }, allOf: [{ properties: { issues: STRINGS } }] }),
   ],
+  [
+    "a declared field typed by another allOf member's additionalProperties",
+    variadicBodyDoc({ allOf: [{ properties: { issues: {} } }, { additionalProperties: STRINGS }] }),
+  ],
 ];
 for (const [name, doc] of accepted) {
   test(`collectOperations accepts a variadic positional with ${name}`, () => {
@@ -317,6 +321,20 @@ const rejected: [string, OpenApiDoc][] = [
   ],
   ["is only covered by additionalProperties", variadicBodyDoc({ type: "object", additionalProperties: STRINGS })],
   ["is a cyclic $ref", variadicBodyDoc({ properties: { issues: { $ref: "#/components/schemas/C" } } }, { C: { $ref: "#/components/schemas/C" } }, mcpOff)],
+  ["sits in a non-object body", variadicBodyDoc({ type: "string", properties: { issues: STRINGS } })],
+  ["sits in a body with a non-object allOf member", variadicBodyDoc({ properties: { issues: STRINGS }, allOf: [{ type: "string" }] })],
+  [
+    "has a dangling $ref conjunct",
+    variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { $ref: "#/components/schemas/Missing" }] } } }, {}, mcpOff),
+  ],
+  [
+    "has a cyclic $ref conjunct",
+    variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { $ref: "#/components/schemas/C" }] } } }, { C: { $ref: "#/components/schemas/C" } }, mcpOff),
+  ],
+  [
+    "sits in a body with a dangling $ref allOf member",
+    variadicBodyDoc({ properties: { issues: STRINGS }, allOf: [{ $ref: "#/components/schemas/Missing" }] }, {}, mcpOff),
+  ],
 ];
 for (const [name, doc] of rejected) {
   test(`collectOperations rejects a variadic positional whose field ${name}`, () => {

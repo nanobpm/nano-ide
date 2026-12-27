@@ -323,6 +323,9 @@ const rejected: [string, OpenApiDoc][] = [
   ["is a cyclic $ref", variadicBodyDoc({ properties: { issues: { $ref: "#/components/schemas/C" } } }, { C: { $ref: "#/components/schemas/C" } }, mcpOff)],
   ["sits in a non-object body", variadicBodyDoc({ type: "string", properties: { issues: STRINGS } })],
   ["sits in a body with a non-object allOf member", variadicBodyDoc({ properties: { issues: STRINGS }, allOf: [{ type: "string" }] })],
+  ["has a typeless properties (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { properties: { id: { type: "string" } } }] } } })],
+  ["has a typeless required (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { required: ["id"] }] } } })],
+  ["has a typeless additionalProperties (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { additionalProperties: false }] } } })],
   [
     "has a dangling $ref conjunct",
     variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { $ref: "#/components/schemas/Missing" }] } } }, {}, mcpOff),

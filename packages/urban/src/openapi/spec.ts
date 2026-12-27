@@ -636,10 +636,12 @@ function allOfConjuncts(
   return seen;
 }
 
-/** Whether every declared `type` among `conjuncts` allows `type`. */
+/** Whether every `type` among `conjuncts` allows `type` — declared, or inferred as `object` by
+ *  {@link isObjectSchema} for a typeless conjunct with `properties`/`required`/`additionalProperties`,
+ *  since the validator enforces that inferred object shape too. */
 function conjunctsAllow(conjuncts: Set<OpenApiSchema>, type: string): boolean {
   for (const c of conjuncts) {
-    const types = schemaTypeList(c);
+    const types = isObjectSchema(c) && schemaTypeList(c).length === 0 ? ["object"] : schemaTypeList(c);
     if (types.length > 0 && !types.includes(type)) return false;
   }
   return true;

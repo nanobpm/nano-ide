@@ -636,12 +636,10 @@ function allOfConjuncts(
   return seen;
 }
 
-/** Whether every `type` among `conjuncts` allows `type` — declared, or inferred as `object` by
- *  {@link isObjectSchema} for a typeless conjunct with `properties`/`required`/`additionalProperties`,
- *  since the validator enforces that inferred object shape too. */
+/** Whether every declared `type` among `conjuncts` allows `type`; a typeless conjunct allows any. */
 function conjunctsAllow(conjuncts: Set<OpenApiSchema>, type: string): boolean {
   for (const c of conjuncts) {
-    const types = isObjectSchema(c) && schemaTypeList(c).length === 0 ? ["object"] : schemaTypeList(c);
+    const types = schemaTypeList(c);
     if (types.length > 0 && !types.includes(type)) return false;
   }
   return true;
@@ -651,7 +649,10 @@ function conjunctsAllow(conjuncts: Set<OpenApiSchema>, type: string): boolean {
  *  on both the body and the field. Every body conjunct's declared `type` must allow an object (the
  *  CLI sends `{name: [...]}`), the field must be declared in some member's `properties`, every
  *  constraint on it (its own schema in declaring members, `additionalProperties` in the others) must
- *  allow an array, and at least one must require it. Any unresolvable mandatory conjunct rejects.
+ *  allow an array, and at least one must declare it. A field constraint that {@link isObjectSchema}
+ *  calls an object, whether inferred from its keywords or in a union such as `[array, object]`,
+ *  rejects: the validator shape-checks it as an object, so every submitted array would fail. Any
+ *  unresolvable mandatory conjunct rejects.
  *  `oneOf`/`anyOf` are not searched, because a field of one variant is not a field of every accepted
  *  body. */
 function isArrayBodyField(doc: OpenApiDoc, body: OpenApiSchema | undefined, name: string): boolean {
@@ -667,7 +668,10 @@ function isArrayBodyField(doc: OpenApiDoc, body: OpenApiSchema | undefined, name
     if (field === undefined || field === true) continue;
     const constraints = allOfConjuncts(doc, field);
     if (!constraints || !conjunctsAllow(constraints, "array")) return false;
-    for (const c of constraints) if (schemaTypeList(c).length > 0) constrainedArray = true;
+    for (const c of constraints) {
+      if (isObjectSchema(c)) return false;
+      if (schemaTypeList(c).length > 0) constrainedArray = true;
+    }
   }
   return declared && constrainedArray;
 }

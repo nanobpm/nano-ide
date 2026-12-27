@@ -297,6 +297,7 @@ const accepted: [string, OpenApiDoc][] = [
     "a declared field typed by another allOf member's additionalProperties",
     variadicBodyDoc({ allOf: [{ properties: { issues: {} } }, { additionalProperties: STRINGS }] }),
   ],
+  ["a nullable array field", variadicBodyDoc({ properties: { issues: { type: ["array", "null"], items: { type: "string" } } } })],
 ];
 for (const [name, doc] of accepted) {
   test(`collectOperations accepts a variadic positional with ${name}`, () => {
@@ -326,6 +327,12 @@ const rejected: [string, OpenApiDoc][] = [
   ["has a typeless properties (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { properties: { id: { type: "string" } } }] } } })],
   ["has a typeless required (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { required: ["id"] }] } } })],
   ["has a typeless additionalProperties (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { additionalProperties: false }] } } })],
+  ["is an array/object union", variadicBodyDoc({ properties: { issues: { type: ["array", "object"], items: { type: "string" } } } })],
+  ["has an array/object union conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { type: ["array", "object"] }] } } })],
+  [
+    "is constrained to an array/object union by another allOf member's additionalProperties",
+    variadicBodyDoc({ allOf: [{ properties: { issues: STRINGS } }, { additionalProperties: { type: ["array", "object"] } }] }),
+  ],
   [
     "has a dangling $ref conjunct",
     variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { $ref: "#/components/schemas/Missing" }] } } }, {}, mcpOff),

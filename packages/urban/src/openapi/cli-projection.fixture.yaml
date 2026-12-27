@@ -3,6 +3,7 @@
 # Exercises every `x-cli` form and the documented default so `cli-projection.snapshot.json`
 # (asserted by `cli-projection.test.ts`) pins the parsed `cli` metadata:
 #   - full form (command + positional + aliases)
+#   - variadic last positional (`issues...` → array body field)
 #   - operator audience
 #   - exclude: true (command omitted)
 #   - x-mcp-excluded WITHOUT x-cli  → effective audience `operator` (the default rule)
@@ -28,6 +29,27 @@ paths:
       responses:
         "200":
           description: ok
+  /batches:
+    post:
+      operationId: startBatch
+      x-cli:
+        command: [start, batch]
+        positional: [issues...]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                issues:
+                  type: array
+                  items:
+                    type: string
+                planOnly:
+                  type: boolean
+      responses:
+        "202":
+          description: accepted
   /delivery-graphs/dispatch:
     post:
       operationId: dispatchDeliveryGraph

@@ -107,6 +107,9 @@ const errors: [string, unknown, RegExp][] = [
   ["empty positional", { command: ["a"], positional: [""] }, /^Error: w\.positional\[0\]: must be a non-empty string/],
   ["duplicate positional", { command: ["a"], positional: ["x", "x"] }, /^Error: w\.positional: duplicate field "x"/],
   ["non-string positional", { command: ["a"], positional: [1] }, /^Error: w\.positional\[0\]: must be a non-empty string/],
+  ["variadic marker on a non-last positional", { command: ["a"], positional: ["xs...", "y"] }, /^Error: w\.positional\[0\]: the variadic marker "\.\.\." is only allowed on the last positional/],
+  ["bare variadic marker", { command: ["a"], positional: ["..."] }, /^Error: w\.positional\[0\]: must be a non-empty string/],
+  ["duplicate positional via variadic", { command: ["a"], positional: ["x", "x..."] }, /^Error: w\.positional: duplicate field "x"/],
   ["non-array aliases", { command: ["a"], aliases: "b" }, /^Error: w\.aliases: must be an array of command word arrays/],
   ["non-array alias element", { command: ["a"], aliases: ["b"] }, /^Error: w\.aliases\[0\]: must be a non-empty array/],
   ["non-kebab alias", { command: ["a"], aliases: [["B"]] }, /^Error: w\.aliases\[0\]\[0\]: "B" is not a kebab-case word/],
@@ -182,3 +185,172 @@ test("CLI projection of the fixture matches the committed snapshot", () => {
   if (process.env.UPDATE_CLI_SNAPSHOT === "1") writeFileSync(SNAPSHOT, current);
   assert.equal(current, readFileSync(SNAPSHOT, "utf8"), "regenerate with UPDATE_CLI_SNAPSHOT=1 and review the diff");
 });
+
+test("parseCliExtension: a trailing `...` marks the last positional variadic", () => {
+  assert.deepEqual(parseCliExtension({ command: ["start", "batch"], positional: ["mode", "issues..."] }), {
+    command: ["start", "batch"],
+    exclude: false,
+    positional: ["mode", "issues"],
+    variadic: true,
+    aliases: [],
+  });
+});
+
+function variadicDoc(issuesSchema: unknown): OpenApiDoc {
+  return docWith({
+    "/batch": {
+      operationId: "batch",
+      "x-cli": { command: ["start", "batch"], positional: ["issues..."] },
+      requestBody: {
+        content: { "application/json": { schema: { type: "object", properties: { issues: issuesSchema } } } },
+      },
+    },
+  });
+}
+
+test("collectOperations accepts a variadic positional bound to an array body field", () => {
+  const ops = collectOperations(variadicDoc({ type: "array", items: { type: "string" } }));
+  assert.equal(ops[0].cli?.variadic, true);
+  assert.deepEqual(ops[0].cli?.positional, ["issues"]);
+});
+
+test("collectOperations resolves a $ref'd array field for a variadic positional", () => {
+  const doc = variadicDoc({ $ref: "#/components/schemas/Issues" });
+  doc.components = JSON.parse(JSON.stringify({ schemas: { Issues: { type: "array", items: { type: "string" } } } }));
+  assert.equal(collectOperations(doc)[0].cli?.variadic, true);
+});
+
+test("collectOperations rejects a variadic positional on a non-array field", () => {
+  assert.throws(
+    () => collectOperations(variadicDoc({ type: "string" })),
+    /^Error: paths\.\/batch\.post\.x-cli\.positional\[0\]: variadic positional "issues" must bind a request-body field of type array/,
+  );
+});
+
+test("collectOperations rejects a variadic positional with no matching body field", () => {
+  assert.throws(
+    () => collectOperations(docWith({ "/b": { operationId: "b", "x-cli": { command: ["b"], positional: ["xs..."] } } })),
+    /^Error: paths\.\/b\.post\.x-cli\.positional\[0\]: variadic positional "xs" must bind a request-body field of type array/,
+  );
+});
+
+/** `variadicDoc` with a whole request-body schema, optional components and extra operation keys. */
+function variadicBodyDoc(body: unknown, schemas: Record<string, unknown> = {}, extra: Record<string, unknown> = {}): OpenApiDoc {
+  const doc = docWith({
+    "/batch": {
+      operationId: "batch",
+      "x-cli": { command: ["start", "batch"], positional: ["issues..."] },
+      requestBody: { content: { "application/json": { schema: body } } },
+      ...extra,
+    },
+  });
+  doc.components = JSON.parse(JSON.stringify({ schemas }));
+  return doc;
+}
+
+const NODE = { type: "object", properties: { child: { $ref: "#/components/schemas/Node" } } };
+const STRINGS = { type: "array", items: { type: "string" } };
+const mcpOff = { "x-mcp": false };
+
+const accepted: [string, OpenApiDoc][] = [
+  [
+    "an unrelated recursive property on an x-mcp-excluded op",
+    variadicBodyDoc({ type: "object", properties: { issues: STRINGS, tree: { $ref: "#/components/schemas/Node" } } }, { Node: NODE }, mcpOff),
+  ],
+  [
+    "an unrelated dangling property on an x-mcp-excluded op",
+    variadicBodyDoc({ type: "object", properties: { issues: STRINGS, gone: { $ref: "#/components/schemas/Gone" } } }, {}, mcpOff),
+  ],
+  [
+    "recursive array items on an x-mcp-excluded op",
+    variadicBodyDoc(
+      { type: "object", properties: { issues: { type: "array", items: { $ref: "#/components/schemas/Node" } } } },
+      { Node: NODE },
+      mcpOff,
+    ),
+  ],
+  [
+    "a self-referential allOf body on an x-mcp-excluded op",
+    variadicBodyDoc(
+      { $ref: "#/components/schemas/Body" },
+      { Body: { properties: { issues: STRINGS }, allOf: [{ $ref: "#/components/schemas/Body" }] } },
+      mcpOff,
+    ),
+  ],
+  ["a field declared in an allOf member", variadicBodyDoc({ allOf: [{ type: "object", properties: { issues: STRINGS } }] })],
+  [
+    "a field declared in a nested, $ref'd allOf member",
+    variadicBodyDoc(
+      { allOf: [{ type: "object", properties: { planOnly: { type: "boolean" } } }, { allOf: [{ $ref: "#/components/schemas/Batch" }] }] },
+      { Batch: { type: "object", properties: { issues: STRINGS } } },
+    ),
+  ],
+  [
+    "a field whose own schema is an allOf over an array",
+    variadicBodyDoc({ type: "object", properties: { issues: { allOf: [STRINGS, { minItems: 1 }] } } }),
+  ],
+  [
+    "a field refined without a type by another allOf member",
+    variadicBodyDoc({ properties: { issues: { minItems: 1 } }, allOf: [{ properties: { issues: STRINGS } }] }),
+  ],
+  [
+    "a declared field typed by another allOf member's additionalProperties",
+    variadicBodyDoc({ allOf: [{ properties: { issues: {} } }, { additionalProperties: STRINGS }] }),
+  ],
+  ["a nullable array field", variadicBodyDoc({ properties: { issues: { type: ["array", "null"], items: { type: "string" } } } })],
+];
+for (const [name, doc] of accepted) {
+  test(`collectOperations accepts a variadic positional with ${name}`, () => {
+    assert.equal(collectOperations(doc)[0].cli?.variadic, true);
+  });
+}
+
+const rejected: [string, OpenApiDoc][] = [
+  [
+    "is given conflicting types across allOf members",
+    variadicBodyDoc({ allOf: [{ properties: { issues: STRINGS } }, { properties: { issues: { type: "string" } } }] }),
+  ],
+  [
+    "is forbidden by a closed allOf member",
+    variadicBodyDoc({
+      allOf: [{ properties: { issues: STRINGS } }, { properties: { planOnly: { type: "boolean" } }, additionalProperties: false }],
+    }),
+  ],
+  [
+    "contradicts another allOf member's additionalProperties schema",
+    variadicBodyDoc({ allOf: [{ properties: { issues: STRINGS } }, { additionalProperties: { type: "string" } }] }),
+  ],
+  ["is only covered by additionalProperties", variadicBodyDoc({ type: "object", additionalProperties: STRINGS })],
+  ["is a cyclic $ref", variadicBodyDoc({ properties: { issues: { $ref: "#/components/schemas/C" } } }, { C: { $ref: "#/components/schemas/C" } }, mcpOff)],
+  ["sits in a non-object body", variadicBodyDoc({ type: "string", properties: { issues: STRINGS } })],
+  ["sits in a body with a non-object allOf member", variadicBodyDoc({ properties: { issues: STRINGS }, allOf: [{ type: "string" }] })],
+  ["has a typeless properties (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { properties: { id: { type: "string" } } }] } } })],
+  ["has a typeless required (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { required: ["id"] }] } } })],
+  ["has a typeless additionalProperties (object) conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { additionalProperties: false }] } } })],
+  ["is an array/object union", variadicBodyDoc({ properties: { issues: { type: ["array", "object"], items: { type: "string" } } } })],
+  ["has an array/object union conjunct", variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { type: ["array", "object"] }] } } })],
+  [
+    "is constrained to an array/object union by another allOf member's additionalProperties",
+    variadicBodyDoc({ allOf: [{ properties: { issues: STRINGS } }, { additionalProperties: { type: ["array", "object"] } }] }),
+  ],
+  [
+    "has a dangling $ref conjunct",
+    variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { $ref: "#/components/schemas/Missing" }] } } }, {}, mcpOff),
+  ],
+  [
+    "has a cyclic $ref conjunct",
+    variadicBodyDoc({ properties: { issues: { allOf: [STRINGS, { $ref: "#/components/schemas/C" }] } } }, { C: { $ref: "#/components/schemas/C" } }, mcpOff),
+  ],
+  [
+    "sits in a body with a dangling $ref allOf member",
+    variadicBodyDoc({ properties: { issues: STRINGS }, allOf: [{ $ref: "#/components/schemas/Missing" }] }, {}, mcpOff),
+  ],
+];
+for (const [name, doc] of rejected) {
+  test(`collectOperations rejects a variadic positional whose field ${name}`, () => {
+    assert.throws(
+      () => collectOperations(doc),
+      /^Error: paths\.\/batch\.post\.x-cli\.positional\[0\]: variadic positional "issues" must bind a request-body field of type array/,
+    );
+  });
+}

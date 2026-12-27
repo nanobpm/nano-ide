@@ -414,6 +414,9 @@ export function collectOperations(doc: OpenApiDoc): OperationInfo[] {
       const requestBodySchemaResolved = mcpExcluded
         ? undefined
         : resolveSchemaDeep(doc, requestBodySchema);
+      if (cli?.variadic) {
+        assertVariadicArrayField(doc, cli, requestBodySchema, `paths.${path}.${method}.x-cli`);
+      }
       const responses = isRecord(opRaw.responses) ? opRaw.responses : {};
       // Effective security: an operation's own `security` (even an explicit `[]`, which opts out of
       // a document-level default) wins; otherwise inherit the document-level default; otherwise open.
@@ -456,8 +459,13 @@ export interface CliExtension {
   /** Hide the operation from CLI projection entirely. */
   exclude: boolean;
   audience?: CliAudience;
-  /** Body/parameter field names accepted positionally, in order. */
+  /** Body/parameter field names accepted positionally, in order (the variadic `...` marker is
+   *  stripped — see `variadic`). */
   positional: string[];
+  /** Present (`true`) when the LAST `positional` entry was authored with the trailing `...`
+   *  marker (e.g. `"issues..."`): it takes all remaining arguments and binds them to an array
+   *  request-body field. Validated against the body schema by {@link collectOperations}. */
+  variadic?: true;
   /** Alternative command paths (each a kebab-case word list), e.g. `[["feature", "start"]]`. */
   aliases: string[][];
   /** Table-rendering hint for list/status output (camunda/d8ctl#44). Absent = the CLI decides. */
@@ -478,6 +486,8 @@ export interface CliTable {
 }
 
 const CLI_KEYS: readonly string[] = ["command", "exclude", "audience", "positional", "aliases", "table"];
+/** Trailing marker on the last `x-cli.positional` entry making it variadic (ADR 0068). */
+const VARIADIC_MARKER = "...";
 const CLI_TABLE_KEYS: readonly string[] = ["columns"];
 const CLI_COLUMN_KEYS: readonly string[] = ["path", "header"];
 const DOTTED_PATH = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
@@ -565,14 +575,24 @@ export function parseCliExtension(ext: unknown, where = "x-cli"): CliExtension |
     throw new Error(`${where}.audience: ${JSON.stringify(ext.audience)} is not one of: ${CLI_AUDIENCES.join(", ")}`);
   }
   let positional: string[] = [];
+  let variadic = false;
   if (ext.positional !== undefined) {
     const raw = ext.positional;
     if (!Array.isArray(raw)) throw new Error(`${where}.positional: must be an array of field names`);
     positional = raw.map((f, i) => {
-      if (typeof f !== "string" || f.length === 0) {
+      const name = typeof f === "string" && f.endsWith(VARIADIC_MARKER) ? f.slice(0, -VARIADIC_MARKER.length) : f;
+      if (typeof name !== "string" || name.length === 0) {
         throw new Error(`${where}.positional[${i}]: must be a non-empty string`);
       }
-      return f;
+      if (name !== f) {
+        if (i !== raw.length - 1) {
+          throw new Error(
+            `${where}.positional[${i}]: the variadic marker "${VARIADIC_MARKER}" is only allowed on the last positional`,
+          );
+        }
+        variadic = true;
+      }
+      return name;
     });
     const dup = positional.find((f, i) => positional.indexOf(f) !== i);
     if (dup !== undefined) throw new Error(`${where}.positional: duplicate field "${dup}"`);
@@ -588,9 +608,88 @@ export function parseCliExtension(ext: unknown, where = "x-cli"): CliExtension |
     exclude,
     ...(ext.audience !== undefined && isCliAudience(ext.audience) ? { audience: ext.audience } : {}),
     positional,
+    ...(variadic ? { variadic: true as const } : {}),
     aliases,
     ...(ext.table !== undefined ? { table: parseCliTable(ext.table, `${where}.table`) } : {}),
   };
+}
+
+/** Every schema an instance of `schema` must satisfy at once: its resolved root plus, recursively,
+ *  its `allOf` members — or `undefined` when one of them is a dangling or cyclic `$ref` chain, since a
+ *  mandatory conjunct that cannot be resolved cannot be proven compatible. Follows only top-level
+ *  `$ref` chains (via {@link resolveSchema}), never properties or items, so an unrelated recursive or
+ *  dangling `$ref` elsewhere in the schema cannot affect it. Revisiting an already-collected member
+ *  (a self-referential `allOf`) adds no constraint and is not an error. */
+function allOfConjuncts(
+  doc: OpenApiDoc,
+  schema: OpenApiSchema | undefined,
+  seen: Set<OpenApiSchema> = new Set(),
+): Set<OpenApiSchema> | undefined {
+  if (schema === undefined) return seen;
+  const root = resolveSchema(doc, schema);
+  if (!root) return undefined;
+  if (seen.has(root)) return seen;
+  seen.add(root);
+  for (const sub of root.allOf ?? []) {
+    if (!allOfConjuncts(doc, sub, seen)) return undefined;
+  }
+  return seen;
+}
+
+/** Whether every declared `type` among `conjuncts` allows `type`; a typeless conjunct allows any. */
+function conjunctsAllow(conjuncts: Set<OpenApiSchema>, type: string): boolean {
+  for (const c of conjuncts) {
+    const types = schemaTypeList(c);
+    if (types.length > 0 && !types.includes(type)) return false;
+  }
+  return true;
+}
+
+/** Whether `name` is a declared property of `body` that must be an array: looked up through `allOf`
+ *  on both the body and the field. Every body conjunct's declared `type` must allow an object (the
+ *  CLI sends `{name: [...]}`), the field must be declared in some member's `properties`, every
+ *  constraint on it (its own schema in declaring members, `additionalProperties` in the others) must
+ *  allow an array, and at least one must declare it. A field constraint that {@link isObjectSchema}
+ *  calls an object, whether inferred from its keywords or in a union such as `[array, object]`,
+ *  rejects: the validator shape-checks it as an object, so every submitted array would fail. Any
+ *  unresolvable mandatory conjunct rejects.
+ *  `oneOf`/`anyOf` are not searched, because a field of one variant is not a field of every accepted
+ *  body. */
+function isArrayBodyField(doc: OpenApiDoc, body: OpenApiSchema | undefined, name: string): boolean {
+  const parts = allOfConjuncts(doc, body);
+  if (!parts || !conjunctsAllow(parts, "object")) return false;
+  let declared = false;
+  let constrainedArray = false;
+  for (const part of parts) {
+    const own = part.properties !== undefined && Object.prototype.hasOwnProperty.call(part.properties, name);
+    if (own) declared = true;
+    const field = own ? part.properties?.[name] : part.additionalProperties;
+    if (field === false) return false;
+    if (field === undefined || field === true) continue;
+    const constraints = allOfConjuncts(doc, field);
+    if (!constraints || !conjunctsAllow(constraints, "array")) return false;
+    for (const c of constraints) {
+      if (isObjectSchema(c)) return false;
+      if (schemaTypeList(c).length > 0) constrainedArray = true;
+    }
+  }
+  return declared && constrainedArray;
+}
+
+/** A variadic last positional must bind a request-body field whose schema is `type: array`. Takes
+ *  the RAW body schema: deep resolution would throw on `$ref`s unrelated to the field, which an
+ *  `x-mcp`-excluded operation is allowed to carry. */
+function assertVariadicArrayField(
+  doc: OpenApiDoc,
+  cli: CliExtension,
+  body: OpenApiSchema | undefined,
+  where: string,
+): void {
+  const i = cli.positional.length - 1;
+  const name = cli.positional[i];
+  if (!isArrayBodyField(doc, body, name)) {
+    throw new Error(`${where}.positional[${i}]: variadic positional "${name}" must bind a request-body field of type array`);
+  }
 }
 
 /** Every command path (primary and aliases) of non-excluded operations must be unique across the

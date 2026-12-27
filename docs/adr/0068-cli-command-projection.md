@@ -29,6 +29,7 @@ x-cli:
   exclude: true                  # optional; hide from CLI projection
   audience: operator             # optional; shown only behind an explicit operator switch
   positional: [issue]            # optional; body/param fields accepted positionally, in order
+                                 # (a trailing `...` on the LAST entry, e.g. `issues...`, makes it variadic)
   aliases: [[feature, start]]    # optional; extra command paths
 ```
 
@@ -38,6 +39,17 @@ x-cli:
   `aliases`; and duplicate command paths (primary or alias) across non-excluded
   operations. Every error is path-qualified, e.g.
   `paths./features.post.x-cli.command[1]: "deliveryGraph" is not a kebab-case word`.
+- **Variadic last positional:** the last `positional` entry may end in `...`
+  (e.g. `positional: [issues...]`). It takes **all remaining** CLI arguments and binds
+  them to an **array** request-body field (`nwf start batch o/r#1 o/r#2`). The parsed
+  projection strips the marker and records it as `variadic: true` beside `positional`
+  (`{ positional: ["issues"], variadic: true }`), so CLIs that ignore `variadic` still see
+  a valid field name. The walker rejects the marker on a non-last entry, a bare `...`, and
+  a field that is not a request-body property of `type: array` (after `$ref` resolution,
+  looking through `allOf` but not `oneOf`/`anyOf`, whose fields only some bodies have).
+- **`--dry-run` is not overloaded.** It stays the CLI's global "print the request, send
+  nothing" flag and is never bound to an operation field. A server-side preview is an
+  ordinary body flag projected like any other (e.g. nwf's `--planOnly`).
 - **Served spec:** the extension stays in the served `openapi.json`; CLIs read it at runtime.
 - **Default when absent:** a CLI derives names itself. **An operation that `x-mcp`
   excludes and that has no `x-cli` is treated as `audience: operator`.** This rule is

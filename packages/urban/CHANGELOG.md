@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.1.0...@nanobpm/urban-1.2.0) (2026-12-27)
+
+
+### Features
+
+* **urban:** variadic last positional in the x-cli projection (ADR 0068) ([#801](https://github.com/nanobpm/nano-ide/issues/801)) ([b88c453](https://github.com/nanobpm/nano-ide/commit/b88c453d1b38a733a7c87d7e4939d7b4547e9ad1))
+
 ## [1.1.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.0.0...@nanobpm/urban-1.1.0) (2026-12-23)
 
 

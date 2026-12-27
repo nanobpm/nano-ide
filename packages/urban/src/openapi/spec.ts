@@ -414,6 +414,9 @@ export function collectOperations(doc: OpenApiDoc): OperationInfo[] {
       const requestBodySchemaResolved = mcpExcluded
         ? undefined
         : resolveSchemaDeep(doc, requestBodySchema);
+      if (cli?.variadic) {
+        assertVariadicArrayField(doc, cli, requestBodySchemaResolved ?? resolveSchemaDeep(doc, requestBodySchema), `paths.${path}.${method}.x-cli`);
+      }
       const responses = isRecord(opRaw.responses) ? opRaw.responses : {};
       // Effective security: an operation's own `security` (even an explicit `[]`, which opts out of
       // a document-level default) wins; otherwise inherit the document-level default; otherwise open.
@@ -456,8 +459,13 @@ export interface CliExtension {
   /** Hide the operation from CLI projection entirely. */
   exclude: boolean;
   audience?: CliAudience;
-  /** Body/parameter field names accepted positionally, in order. */
+  /** Body/parameter field names accepted positionally, in order (the variadic `...` marker is
+   *  stripped — see `variadic`). */
   positional: string[];
+  /** Present (`true`) when the LAST `positional` entry was authored with the trailing `...`
+   *  marker (e.g. `"issues..."`): it takes all remaining arguments and binds them to an array
+   *  request-body field. Validated against the body schema by {@link collectOperations}. */
+  variadic?: true;
   /** Alternative command paths (each a kebab-case word list), e.g. `[["feature", "start"]]`. */
   aliases: string[][];
   /** Table-rendering hint for list/status output (camunda/d8ctl#44). Absent = the CLI decides. */
@@ -478,6 +486,8 @@ export interface CliTable {
 }
 
 const CLI_KEYS: readonly string[] = ["command", "exclude", "audience", "positional", "aliases", "table"];
+/** Trailing marker on the last `x-cli.positional` entry making it variadic (ADR 0068). */
+const VARIADIC_MARKER = "...";
 const CLI_TABLE_KEYS: readonly string[] = ["columns"];
 const CLI_COLUMN_KEYS: readonly string[] = ["path", "header"];
 const DOTTED_PATH = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
@@ -565,14 +575,24 @@ export function parseCliExtension(ext: unknown, where = "x-cli"): CliExtension |
     throw new Error(`${where}.audience: ${JSON.stringify(ext.audience)} is not one of: ${CLI_AUDIENCES.join(", ")}`);
   }
   let positional: string[] = [];
+  let variadic = false;
   if (ext.positional !== undefined) {
     const raw = ext.positional;
     if (!Array.isArray(raw)) throw new Error(`${where}.positional: must be an array of field names`);
     positional = raw.map((f, i) => {
-      if (typeof f !== "string" || f.length === 0) {
+      const name = typeof f === "string" && f.endsWith(VARIADIC_MARKER) ? f.slice(0, -VARIADIC_MARKER.length) : f;
+      if (typeof name !== "string" || name.length === 0) {
         throw new Error(`${where}.positional[${i}]: must be a non-empty string`);
       }
-      return f;
+      if (name !== f) {
+        if (i !== raw.length - 1) {
+          throw new Error(
+            `${where}.positional[${i}]: the variadic marker "${VARIADIC_MARKER}" is only allowed on the last positional`,
+          );
+        }
+        variadic = true;
+      }
+      return name;
     });
     const dup = positional.find((f, i) => positional.indexOf(f) !== i);
     if (dup !== undefined) throw new Error(`${where}.positional: duplicate field "${dup}"`);
@@ -588,9 +608,28 @@ export function parseCliExtension(ext: unknown, where = "x-cli"): CliExtension |
     exclude,
     ...(ext.audience !== undefined && isCliAudience(ext.audience) ? { audience: ext.audience } : {}),
     positional,
+    ...(variadic ? { variadic: true as const } : {}),
     aliases,
     ...(ext.table !== undefined ? { table: parseCliTable(ext.table, `${where}.table`) } : {}),
   };
+}
+
+/** A variadic last positional must bind a request-body field whose schema is `type: array`. */
+function assertVariadicArrayField(
+  doc: OpenApiDoc,
+  cli: CliExtension,
+  body: OpenApiSchema | undefined,
+  where: string,
+): void {
+  const i = cli.positional.length - 1;
+  const name = cli.positional[i];
+  const props = isRecord(body) && isRecord(body.properties) ? body.properties : undefined;
+  const field = props && isRecord(props[name]) ? resolveSchemaDeep(doc, props[name]) : undefined;
+  const type = isRecord(field) ? field.type : undefined;
+  const isArray = type === "array" || (Array.isArray(type) && type.includes("array"));
+  if (!isArray) {
+    throw new Error(`${where}.positional[${i}]: variadic positional "${name}" must bind a request-body field of type array`);
+  }
 }
 
 /** Every command path (primary and aliases) of non-excluded operations must be unique across the

@@ -415,7 +415,7 @@ export function collectOperations(doc: OpenApiDoc): OperationInfo[] {
         ? undefined
         : resolveSchemaDeep(doc, requestBodySchema);
       if (cli?.variadic) {
-        assertVariadicArrayField(doc, cli, requestBodySchemaResolved ?? resolveSchemaDeep(doc, requestBodySchema), `paths.${path}.${method}.x-cli`);
+        assertVariadicArrayField(doc, cli, requestBodySchema, `paths.${path}.${method}.x-cli`);
       }
       const responses = isRecord(opRaw.responses) ? opRaw.responses : {};
       // Effective security: an operation's own `security` (even an explicit `[]`, which opts out of
@@ -614,7 +614,45 @@ export function parseCliExtension(ext: unknown, where = "x-cli"): CliExtension |
   };
 }
 
-/** A variadic last positional must bind a request-body field whose schema is `type: array`. */
+/** Every schema an instance of `schema` must satisfy at once: its resolved root plus, recursively,
+ *  its `allOf` members. Follows only top-level `$ref` chains (via {@link resolveSchema}), never
+ *  properties or items, so an unrelated recursive or dangling `$ref` cannot make it throw. */
+function allOfConjuncts(
+  doc: OpenApiDoc,
+  schema: OpenApiSchema | undefined,
+  seen: Set<OpenApiSchema> = new Set(),
+): Set<OpenApiSchema> {
+  const root = resolveSchema(doc, schema);
+  if (!root || seen.has(root)) return seen;
+  seen.add(root);
+  for (const sub of root.allOf ?? []) allOfConjuncts(doc, sub, seen);
+  return seen;
+}
+
+/** Whether `name` is a declared property of `body` that must be an array: looked up through `allOf`
+ *  on both the body and the field, with every declared `type` (and `additionalProperties` of the
+ *  members that do not declare it) allowing an array. `oneOf`/`anyOf` are not searched, because a
+ *  field of one variant is not a field of every accepted body. */
+function isArrayBodyField(doc: OpenApiDoc, body: OpenApiSchema | undefined, name: string): boolean {
+  let declaredArray = false;
+  for (const part of allOfConjuncts(doc, body)) {
+    const declared = part.properties !== undefined && Object.prototype.hasOwnProperty.call(part.properties, name);
+    const field = declared ? part.properties?.[name] : part.additionalProperties;
+    if (field === false) return false;
+    if (field === undefined || field === true) continue;
+    for (const constraint of allOfConjuncts(doc, field)) {
+      const types = schemaTypeList(constraint);
+      if (types.length === 0) continue;
+      if (!types.includes("array")) return false;
+      if (declared) declaredArray = true;
+    }
+  }
+  return declaredArray;
+}
+
+/** A variadic last positional must bind a request-body field whose schema is `type: array`. Takes
+ *  the RAW body schema: deep resolution would throw on `$ref`s unrelated to the field, which an
+ *  `x-mcp`-excluded operation is allowed to carry. */
 function assertVariadicArrayField(
   doc: OpenApiDoc,
   cli: CliExtension,
@@ -623,11 +661,7 @@ function assertVariadicArrayField(
 ): void {
   const i = cli.positional.length - 1;
   const name = cli.positional[i];
-  const props = isRecord(body) && isRecord(body.properties) ? body.properties : undefined;
-  const field = props && isRecord(props[name]) ? resolveSchemaDeep(doc, props[name]) : undefined;
-  const type = isRecord(field) ? field.type : undefined;
-  const isArray = type === "array" || (Array.isArray(type) && type.includes("array"));
-  if (!isArray) {
+  if (!isArrayBodyField(doc, body, name)) {
     throw new Error(`${where}.positional[${i}]: variadic positional "${name}" must bind a request-body field of type array`);
   }
 }

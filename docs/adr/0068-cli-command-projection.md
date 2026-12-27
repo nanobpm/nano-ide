@@ -45,7 +45,8 @@ x-cli:
   projection strips the marker and records it as `variadic: true` beside `positional`
   (`{ positional: ["issues"], variadic: true }`), so CLIs that ignore `variadic` still see
   a valid field name. The walker rejects the marker on a non-last entry, a bare `...`, and
-  a field that is not a request-body property of `type: array` (after `$ref` resolution).
+  a field that is not a request-body property of `type: array` (after `$ref` resolution,
+  looking through `allOf` but not `oneOf`/`anyOf`, whose fields only some bodies have).
 - **`--dry-run` is not overloaded.** It stays the CLI's global "print the request, send
   nothing" flag and is never bound to an operation field. A server-side preview is an
   ordinary body flag projected like any other (e.g. nwf's `--planOnly`).

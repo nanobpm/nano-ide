@@ -233,3 +233,96 @@ test("collectOperations rejects a variadic positional with no matching body fiel
     /^Error: paths\.\/b\.post\.x-cli\.positional\[0\]: variadic positional "xs" must bind a request-body field of type array/,
   );
 });
+
+/** `variadicDoc` with a whole request-body schema, optional components and extra operation keys. */
+function variadicBodyDoc(body: unknown, schemas: Record<string, unknown> = {}, extra: Record<string, unknown> = {}): OpenApiDoc {
+  const doc = docWith({
+    "/batch": {
+      operationId: "batch",
+      "x-cli": { command: ["start", "batch"], positional: ["issues..."] },
+      requestBody: { content: { "application/json": { schema: body } } },
+      ...extra,
+    },
+  });
+  doc.components = JSON.parse(JSON.stringify({ schemas }));
+  return doc;
+}
+
+const NODE = { type: "object", properties: { child: { $ref: "#/components/schemas/Node" } } };
+const STRINGS = { type: "array", items: { type: "string" } };
+const mcpOff = { "x-mcp": false };
+
+const accepted: [string, OpenApiDoc][] = [
+  [
+    "an unrelated recursive property on an x-mcp-excluded op",
+    variadicBodyDoc({ type: "object", properties: { issues: STRINGS, tree: { $ref: "#/components/schemas/Node" } } }, { Node: NODE }, mcpOff),
+  ],
+  [
+    "an unrelated dangling property on an x-mcp-excluded op",
+    variadicBodyDoc({ type: "object", properties: { issues: STRINGS, gone: { $ref: "#/components/schemas/Gone" } } }, {}, mcpOff),
+  ],
+  [
+    "recursive array items on an x-mcp-excluded op",
+    variadicBodyDoc(
+      { type: "object", properties: { issues: { type: "array", items: { $ref: "#/components/schemas/Node" } } } },
+      { Node: NODE },
+      mcpOff,
+    ),
+  ],
+  [
+    "a self-referential allOf body on an x-mcp-excluded op",
+    variadicBodyDoc(
+      { $ref: "#/components/schemas/Body" },
+      { Body: { properties: { issues: STRINGS }, allOf: [{ $ref: "#/components/schemas/Body" }] } },
+      mcpOff,
+    ),
+  ],
+  ["a field declared in an allOf member", variadicBodyDoc({ allOf: [{ type: "object", properties: { issues: STRINGS } }] })],
+  [
+    "a field declared in a nested, $ref'd allOf member",
+    variadicBodyDoc(
+      { allOf: [{ type: "object", properties: { planOnly: { type: "boolean" } } }, { allOf: [{ $ref: "#/components/schemas/Batch" }] }] },
+      { Batch: { type: "object", properties: { issues: STRINGS } } },
+    ),
+  ],
+  [
+    "a field whose own schema is an allOf over an array",
+    variadicBodyDoc({ type: "object", properties: { issues: { allOf: [STRINGS, { minItems: 1 }] } } }),
+  ],
+  [
+    "a field refined without a type by another allOf member",
+    variadicBodyDoc({ properties: { issues: { minItems: 1 } }, allOf: [{ properties: { issues: STRINGS } }] }),
+  ],
+];
+for (const [name, doc] of accepted) {
+  test(`collectOperations accepts a variadic positional with ${name}`, () => {
+    assert.equal(collectOperations(doc)[0].cli?.variadic, true);
+  });
+}
+
+const rejected: [string, OpenApiDoc][] = [
+  [
+    "is given conflicting types across allOf members",
+    variadicBodyDoc({ allOf: [{ properties: { issues: STRINGS } }, { properties: { issues: { type: "string" } } }] }),
+  ],
+  [
+    "is forbidden by a closed allOf member",
+    variadicBodyDoc({
+      allOf: [{ properties: { issues: STRINGS } }, { properties: { planOnly: { type: "boolean" } }, additionalProperties: false }],
+    }),
+  ],
+  [
+    "contradicts another allOf member's additionalProperties schema",
+    variadicBodyDoc({ allOf: [{ properties: { issues: STRINGS } }, { additionalProperties: { type: "string" } }] }),
+  ],
+  ["is only covered by additionalProperties", variadicBodyDoc({ type: "object", additionalProperties: STRINGS })],
+  ["is a cyclic $ref", variadicBodyDoc({ properties: { issues: { $ref: "#/components/schemas/C" } } }, { C: { $ref: "#/components/schemas/C" } }, mcpOff)],
+];
+for (const [name, doc] of rejected) {
+  test(`collectOperations rejects a variadic positional whose field ${name}`, () => {
+    assert.throws(
+      () => collectOperations(doc),
+      /^Error: paths\.\/batch\.post\.x-cli\.positional\[0\]: variadic positional "issues" must bind a request-body field of type array/,
+    );
+  });
+}

@@ -22,7 +22,7 @@ import {
   type OcaClient,
   type OcaJobWorker,
 } from "./nanosdk.ts";
-import { engineAuthConfig } from "../run.ts";
+import { ENGINE_AUTH_ENV_KEYS, engineAuthConfig } from "../run.ts";
 import { BpmnError } from "../core/host.ts";
 import { isRecord } from "../core/guards.ts";
 
@@ -37,6 +37,8 @@ interface Stub {
   upgrades: IncomingHttpHeaders[];
   topologyAuth: (string | undefined)[];
   commands: { path: string; body: unknown }[];
+  /** Form bodies POSTed to the stub's OAuth token endpoint (`/oauth/token`). */
+  tokenRequests: URLSearchParams[];
   close(): Promise<void>;
 }
 
@@ -89,6 +91,7 @@ async function startStub(jobs: StubJob[] = [], failFirstSearches = 0): Promise<S
   const upgrades: IncomingHttpHeaders[] = [];
   const topologyAuth: (string | undefined)[] = [];
   const commands: { path: string; body: unknown }[] = [];
+  const tokenRequests: URLSearchParams[] = [];
   const server: Server = createServer(async (req, res) => {
     const url = req.url ?? "";
     const raw = req.method === "POST" ? await readBody(req) : "";
@@ -106,6 +109,11 @@ async function startStub(jobs: StubJob[] = [], failFirstSearches = 0): Promise<S
           nano: { engine: "nanobpmn", falconPath: "/v2/falcon" },
         }),
       );
+      return;
+    }
+    if (req.method === "POST" && url === "/oauth/token") {
+      tokenRequests.push(new URLSearchParams(raw));
+      res.end(JSON.stringify({ access_token: "issued", token_type: "Bearer", expires_in: 3600 }));
       return;
     }
     if (req.method === "POST" && url === "/v2/jobs/activation") {
@@ -158,6 +166,7 @@ async function startStub(jobs: StubJob[] = [], failFirstSearches = 0): Promise<S
     upgrades,
     topologyAuth,
     commands,
+    tokenRequests,
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
@@ -307,6 +316,134 @@ test("default client, BASIC + auto: the Falcon upgrade carries Authorization and
     await engine.close();
     await stub.close();
   }
+});
+
+/** Run `fn` with `vars` set in `process.env`, restoring the previous values afterwards. */
+async function withProcessEnv(vars: Record<string, string>, fn: () => Promise<void>): Promise<void> {
+  const previous = Object.keys(vars).map((k) => [k, process.env[k]] as const);
+  Object.assign(process.env, vars);
+  try {
+    await fn();
+  } finally {
+    for (const [k, v] of previous) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+const basicHeader = (user: string, pass: string) => `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+
+/** The Authorization header a default client built from `opts` sends on its first REST call. */
+async function firstAuthorization(stub: Stub, opts: { token?: string; config: Record<string, string> }): Promise<string | undefined> {
+  const engine = await createOcaEngineClient({
+    restAddress: stub.base,
+    token: opts.token,
+    config: { CAMUNDA_SDK_LOG_LEVEL: "silent", ...opts.config },
+  });
+  try {
+    await engine.registerWorker("auth-job", async () => ({}));
+    await until(() => stub.topologyAuth.length >= 1, "the topology request");
+    return stub.topologyAuth[0];
+  } finally {
+    await engine.close();
+  }
+}
+
+// #807: oca-js checks a strategy's required keys against the environment before the explicit
+// config, so an empty variable used to mask an explicit value. Every auth setting is emptied for
+// every strategy, so a new key in ENGINE_AUTH_ENV_KEYS joins the guard by itself.
+const EXPLICIT_AUTH: { name: string; token?: string; config: (stub: Stub) => Record<string, string>; authorization: string }[] = [
+  {
+    name: "BASIC",
+    config: () => ({
+      CAMUNDA_AUTH_STRATEGY: "BASIC",
+      CAMUNDA_BASIC_AUTH_USERNAME: "user",
+      CAMUNDA_BASIC_AUTH_PASSWORD: "pass",
+    }),
+    authorization: basicHeader("user", "pass"),
+  },
+  {
+    name: "BEARER via config",
+    config: () => ({ CAMUNDA_AUTH_STRATEGY: "BEARER", CAMUNDA_BEARER_TOKEN: "static" }),
+    authorization: "Bearer static",
+  },
+  { name: "BEARER via token", token: "static", config: () => ({}), authorization: "Bearer static" },
+  {
+    name: "OAUTH",
+    config: (stub) => ({
+      CAMUNDA_AUTH_STRATEGY: "OAUTH",
+      CAMUNDA_CLIENT_ID: "client",
+      CAMUNDA_CLIENT_SECRET: "shh",
+      CAMUNDA_OAUTH_URL: new URL("/oauth/token", stub.base).href,
+      CAMUNDA_OAUTH_SCOPE: "scope-a",
+      CAMUNDA_TOKEN_AUDIENCE: "audience-a",
+    }),
+    authorization: "Bearer issued",
+  },
+];
+
+for (const blank of ["", "  "]) {
+  for (const { name, token, config, authorization } of EXPLICIT_AUTH) {
+    test(`default client: explicit ${name} auth wins over ${JSON.stringify(blank)} environment values (#807)`, async () => {
+      const stub = await startStub();
+      try {
+        await withProcessEnv(Object.fromEntries(ENGINE_AUTH_ENV_KEYS.map((k) => [k, blank])), async () => {
+          assert.equal(await firstAuthorization(stub, { token, config: config(stub) }), authorization);
+          if (name === "OAUTH") {
+            const form = Object.fromEntries(stub.tokenRequests[0]);
+            assert.equal(form.client_id, "client");
+            assert.equal(form.client_secret, "shh");
+            assert.equal(form.scope, "scope-a");
+            assert.equal(form.audience, "audience-a");
+          }
+        });
+      } finally {
+        await stub.close();
+      }
+    });
+  }
+}
+
+test("the explicit-auth guard covers every auth setting urban passes on (#807)", async () => {
+  const stub = await startStub();
+  try {
+    const covered = new Set(EXPLICIT_AUTH.flatMap((c) => Object.keys(c.config(stub))));
+    assert.deepEqual(ENGINE_AUTH_ENV_KEYS.filter((k) => !covered.has(k)), []);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("default client: non-empty environment values keep their precedence next to a shielded one (#807)", async () => {
+  const stub = await startStub();
+  try {
+    await withProcessEnv(
+      {
+        CAMUNDA_AUTH_STRATEGY: "NONE", // explicit config wins over a non-empty value, as before
+        CAMUNDA_BASIC_AUTH_USERNAME: "", // shielded
+        CAMUNDA_BASIC_AUTH_PASSWORD: "env-pass", // not configured: still read from the environment
+      },
+      async () => {
+        const config = { CAMUNDA_AUTH_STRATEGY: "BASIC", CAMUNDA_BASIC_AUTH_USERNAME: "user" };
+        assert.equal(await firstAuthorization(stub, { config }), basicHeader("user", "env-pass"));
+      },
+    );
+  } finally {
+    await stub.close();
+  }
+});
+
+test("default client: a required setting that is empty in the environment and not configured still fails (#807)", async () => {
+  await withProcessEnv({ CAMUNDA_BASIC_AUTH_USERNAME: "", CAMUNDA_BASIC_AUTH_PASSWORD: "" }, async () => {
+    await assert.rejects(
+      createOcaEngineClient({
+        restAddress: "http://localhost:8080/v2",
+        config: { CAMUNDA_AUTH_STRATEGY: "BASIC", CAMUNDA_BASIC_AUTH_USERNAME: "user" },
+      }),
+      /Missing required configuration for BASIC: CAMUNDA_BASIC_AUTH_PASSWORD$/m,
+    );
+  });
 });
 
 test("default client, static token: the Falcon upgrade carries the bearer token", async () => {

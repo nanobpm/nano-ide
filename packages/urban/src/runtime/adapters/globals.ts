@@ -20,6 +20,7 @@ export interface WritableStdio {
 
 export interface ProcessRuntimeGlobal {
   argv?: string[];
+  env?: Record<string, string | undefined>;
   exit?: (code: number) => void;
   stdin?: AsyncIterable<Uint8Array | string> & { setEncoding?(encoding: string): void };
   stdout?: WritableStdio;

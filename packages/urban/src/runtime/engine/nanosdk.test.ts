@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { WaitStateTypeFilterProperty } from "@nanobpm/engine-wasm/readmodel-types";
-import { type CompleteFailure, ENGINE_CLIENT_METHODS, PROCESS_INSTANCE_STATES } from "../core/host.ts";
+import { type AgentInstanceMetrics, type CompleteFailure, ENGINE_CLIENT_METHODS, PROCESS_INSTANCE_STATES } from "../core/host.ts";
 import { isRecord } from "../core/guards.ts";
 import { measuringFetch } from "./transport-metrics.ts";
 import type { HttpResponseMetrics } from "./transport-metrics.ts";
@@ -2074,6 +2074,20 @@ test("spec-coverage guard: searchAgentInstances and getAgentInstance read back e
   const found = await engine.searchAgentInstances();
   assert.deepEqual(found.map((r) => r.metrics), [metrics]);
   assert.deepEqual((await engine.getAgentInstance("ai-1"))?.metrics, metrics);
+});
+
+test("source-compat guard: an AgentInstanceMetrics built without the #814 totals still typechecks", async () => {
+  // Enforced by `npm run typecheck`: a new REQUIRED field on this public type breaks this literal.
+  const legacy: AgentInstanceMetrics = { inputTokens: 1, outputTokens: 2, modelCalls: 1, toolCalls: 0 };
+  // The engine client itself always fills the totals, so its readers see 0 for an older engine.
+  const row = { agentInstanceKey: "ai-1", processInstanceKey: "10", status: "COMPLETED", metrics: legacy };
+  const engine = new SdkEngineClient(fakeSdkClient({ getAgentInstance: async () => row }));
+  assert.deepEqual((await engine.getAgentInstance("ai-1"))?.metrics, {
+    ...legacy,
+    reasoningTokenCount: 0,
+    cacheCreationTokenCount: 0,
+    cacheReadTokenCount: 0,
+  });
 });
 
 /** Every property of a generated filter type — fields AND the logical-OR `$or` member — following

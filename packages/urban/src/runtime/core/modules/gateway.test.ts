@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNodeHost } from "../../adapters/node.ts";
 import { makeGateway, Table, type DataSource } from "./gateway.ts";
+import { MissingVariableError } from "../required-vars.ts";
 
 interface Order {
   id: number;
@@ -311,5 +312,27 @@ test("insert throws a distinct message for a genuinely empty row", async () => {
     const orders = src.table<Order>("orders");
     const empty: Partial<Order> = {};
     await assert.rejects(orders.insert(empty), /empty row/);
+  });
+});
+
+test("Table filters/primary keys reject an undefined bound value naming the column (#154)", async () => {
+  await withGateway(async (src) => {
+    const orders = src.table<Order>("orders");
+    await orders.insert({ status: "new", total: 1 });
+    const filter: Partial<Order> = { status: undefined };
+    const named = (op: string, col: string) => (err: unknown) =>
+      err instanceof MissingVariableError &&
+      err.variable === col &&
+      err.message.includes(`Table(orders).${op}`) &&
+      err.message.includes(`\`${col}\``) &&
+      !err.message.includes("unsupported SQLite parameter type");
+    await assert.rejects(orders.find(filter), named("find", "status"));
+    await assert.rejects(orders.findOne(filter), named("findOne", "status"));
+    await assert.rejects(orders.count(filter), named("count", "status"));
+    await assert.rejects(orders.get(undefined), named("get", "id"));
+    await assert.rejects(orders.delete(undefined), named("delete", "id"));
+    await assert.rejects(orders.update(undefined, { status: "x" }), named("update", "id"));
+    // An explicit null is still a legitimate bound value (matches nothing via `= NULL`).
+    assert.deepEqual(await src.table("orders").find({ status: null }), []);
   });
 });

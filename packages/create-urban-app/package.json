@@ -1,6 +1,6 @@
 {
   "name": "create-urban-app",
-  "version": "0.15.3",
+  "version": "0.15.4",
   "description": "Scaffold a runnable Urban app (nano.app.json + processes/forms/db/workers, or a code-first defineFlow app) that runs on both Node and Deno via @nanobpm/urban. The create-react-app of Urban (ADR 0052).",
   "license": "Apache-2.0",
   "type": "module",
@@ -46,7 +46,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test --test-timeout=60000 --test-force-exit --experimental-strip-types \"src/**/*.test.ts\""
+    "test": "node ../../scripts/run-tests.mjs \"src/**/*.test.ts\""
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.10",

@@ -12,6 +12,8 @@ import {
   LOOPBACK_HOST,
   ALL_INTERFACES_HOST,
   NETWORK_KEYS,
+  AGENTIC_KEYS,
+  type AgenticConfig,
   type NetworkConfig,
 } from "./manifest.ts";
 
@@ -65,6 +67,17 @@ test("NETWORK_KEYS lists every NetworkConfig key (issue #235)", () => {
     assert.ok(
       NETWORK_KEYS.some((known) => known === key),
       `NETWORK_KEYS is missing the '${key}' NetworkConfig key`,
+    );
+  }
+});
+
+// Drift guard: AGENTIC_KEYS is the validator's source of truth for `agentic`'s allowed keys.
+test("AGENTIC_KEYS lists every AgenticConfig key (issue #768)", () => {
+  const sample = { mode: "secure" } satisfies Required<AgenticConfig>;
+  for (const key of Object.keys(sample)) {
+    assert.ok(
+      AGENTIC_KEYS.some((known) => known === key),
+      `AGENTIC_KEYS is missing the '${key}' AgenticConfig key`,
     );
   }
 });

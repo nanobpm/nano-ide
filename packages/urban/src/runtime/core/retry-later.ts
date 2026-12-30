@@ -13,7 +13,7 @@
  * incident.
  *
  * {@link planRetryLater} is the single canonical decision shared by every engine adapter (the
- * live nano-sdk adapter and the urban-testkit WASM engine), so the two cannot drift.
+ * live oca-js adapter and the urban-testkit WASM engine), so the two cannot drift.
  */
 
 /** Local variable (on the job's element instance) holding the retry-later deadline (epoch ms). */

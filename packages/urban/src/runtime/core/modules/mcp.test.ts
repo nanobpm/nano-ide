@@ -25,6 +25,7 @@ import type {
   ProcessInstanceSnapshot,
   SqliteDb,
 } from "../host.ts";
+import { PROCESS_INSTANCE_STATES } from "../host.ts";
 import { makeRouter } from "../router.ts";
 import { mountApi } from "./api.ts";
 import { makeGateway } from "./gateway.ts";
@@ -96,6 +97,13 @@ function fakeEngine(overrides: Partial<EngineClient> = {}): EngineClient {
     searchAgentInstances: async () => [],
     searchAgentInstanceHistory: async () => [],
     searchAgentInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchUserTasksPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchProcessInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchVariablesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchElementInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchElementInstanceWaitStatesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchIncidentsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchJobsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     searchAgentInstanceHistoryPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     getAgentInstance: async () => null,
     resolveIncident: async () => {},
@@ -643,6 +651,40 @@ test("urban_debug_search_process_instances forwards a processDefinitionId select
   assert.deepEqual(seen, [{ state: "ACTIVE", processDefinitionId: "order" }]);
 });
 
+test("urban_debug_search_process_instances advertises and forwards every ProcessInstanceState (issue #723)", async () => {
+  const seen: unknown[] = [];
+  const engine = fakeEngine({
+    searchProcessInstances: async (filter) => {
+      seen.push(filter);
+      return [];
+    },
+  });
+  const { router } = buildHarness({ engine });
+  const session = await connect(router);
+  const list = await rpc(router, session, "tools/list", {});
+  const tools = list.result?.tools;
+  assert.ok(Array.isArray(tools));
+  const tool = tools.find((t) => Reflect.get(t, "name") === "urban_debug_search_process_instances");
+  const props = Reflect.get(Reflect.get(tool ?? {}, "inputSchema") ?? {}, "properties");
+  assert.deepEqual(Reflect.get(Reflect.get(props ?? {}, "state") ?? {}, "enum"), [...PROCESS_INSTANCE_STATES]);
+
+  for (const state of PROCESS_INSTANCE_STATES) {
+    await rpc(router, session, "tools/call", {
+      name: "urban_debug_search_process_instances",
+      arguments: { state },
+    });
+  }
+  assert.deepEqual(
+    seen,
+    PROCESS_INSTANCE_STATES.map((state) => ({ state })),
+  );
+
+  const debugTool = tools.find((t) => Reflect.get(t, "name") === "urban_debug_instance_state");
+  const description = Reflect.get(debugTool ?? {}, "description");
+  assert.equal(typeof description, "string");
+  assert.ok(String(description).includes(`(${PROCESS_INSTANCE_STATES.join("/")})`));
+});
+
 test("urban_debug_search_variables / search_jobs / get_process_definition_xml are read tools returning engine truth", async () => {
   const variable = {
     variableKey: "v-1",
@@ -679,6 +721,13 @@ test("urban_debug_search_variables / search_jobs / get_process_definition_xml ar
     searchAgentInstances: async () => [],
     searchAgentInstanceHistory: async () => [],
     searchAgentInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchUserTasksPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchProcessInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchVariablesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchElementInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchElementInstanceWaitStatesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchIncidentsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+    searchJobsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     searchAgentInstanceHistoryPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
     getAgentInstance: async () => null,
   });
@@ -857,6 +906,25 @@ test("urban_debug_instance_state returns engine truth for a live (ACTIVE) instan
   assert.deepEqual(state, { processInstanceKey: "pi-7", state: "ACTIVE", waitingOnHuman: false });
 });
 
+test("urban_debug_instance_state returns every engine process-instance state unchanged (incl. SUSPENDED)", async () => {
+  for (const engineState of PROCESS_INSTANCE_STATES) {
+    const snapshot: ProcessInstanceSnapshot = { processInstanceKey: "pi-7", state: engineState };
+    const engine = fakeEngine({
+      searchProcessInstances: async () => [snapshot],
+      openUserTasks: async () => [],
+    });
+    const { router } = buildHarness({ engine });
+    const session = await connect(router);
+
+    const call = await rpc(router, session, "tools/call", {
+      name: "urban_debug_instance_state",
+      arguments: { processInstanceKey: "pi-7" },
+    });
+    const state = JSON.parse(toolContentText(call.result));
+    assert.equal(state.state, engineState, `state ${engineState} must round-trip through the tool`);
+  }
+});
+
 test("urban_debug_instance_state reports waitingOnHuman from open user tasks", async () => {
   const snapshot: ProcessInstanceSnapshot = { processInstanceKey: "pi-7", state: "ACTIVE" };
   const engine = fakeEngine({
@@ -875,6 +943,22 @@ test("urban_debug_instance_state reports waitingOnHuman from open user tasks", a
   });
   const state = JSON.parse(toolContentText(call.result));
   assert.deepEqual(state, { processInstanceKey: "pi-7", state: "ACTIVE", waitingOnHuman: true });
+});
+
+test("urban_debug_instance_state: a SUSPENDED instance with open user tasks is NOT waiting on a human (issue #750)", async () => {
+  const snapshot: ProcessInstanceSnapshot = { processInstanceKey: "pi-7", state: "SUSPENDED" };
+  const engine = fakeEngine({
+    searchProcessInstances: async () => [snapshot],
+    openUserTasks: async () => [{ userTaskKey: "ut-1", processInstanceKey: "pi-7" }],
+  });
+  const { router } = buildHarness({ engine });
+  const session = await connect(router);
+  const call = await rpc(router, session, "tools/call", {
+    name: "urban_debug_instance_state",
+    arguments: { processInstanceKey: "pi-7" },
+  });
+  const state = JSON.parse(toolContentText(call.result));
+  assert.deepEqual(state, { processInstanceKey: "pi-7", state: "SUSPENDED", waitingOnHuman: false });
 });
 
 test("urban_debug_instance_state returns null when the engine has no such instance", async () => {
@@ -1217,7 +1301,7 @@ test("a read tool trims a padded filter value before querying the engine", async
   // reaches the engine untrimmed, so a padded key like "  pi-1  " becomes a filter that silently
   // matches nothing. `readPresentString` — the single source of truth `requireString` derives from —
   // applies the same trimmed-presence rule to optional reads, so search filters cannot mis-target.
-  const seen: (string | undefined)[] = [];
+  const seen: unknown[] = [];
   const engine = fakeEngine({
     searchIncidents: async (filter) => {
       seen.push(filter?.processInstanceKey);

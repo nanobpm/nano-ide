@@ -1,5 +1,22 @@
 [
   {
+    "operationId": "startBatch",
+    "method": "post",
+    "path": "/batches",
+    "cli": {
+      "command": [
+        "start",
+        "batch"
+      ],
+      "exclude": false,
+      "positional": [
+        "issues"
+      ],
+      "variadic": true,
+      "aliases": []
+    }
+  },
+  {
     "operationId": "dispatchDeliveryGraph",
     "method": "post",
     "path": "/delivery-graphs/dispatch",

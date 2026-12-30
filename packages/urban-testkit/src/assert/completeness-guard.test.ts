@@ -41,7 +41,7 @@ import type { ApiResponse } from "../openapi-driver.ts";
 //
 // `Record<ProcessInstanceState, keyof InstanceAssert>` makes this map EXHAUSTIVE
 // over the union and TYPE-CHECKED against the matcher names: adding a new
-// `ProcessInstanceState` member (e.g. "SUSPENDED") without a matcher fails `tsc`
+// `ProcessInstanceState` member without a matcher fails `tsc`
 // with a missing-key error, and renaming a state matcher fails because the value
 // is no longer `keyof InstanceAssert`. The guard thus tracks the union at the
 // type level, not via a duplicated literal list.
@@ -49,6 +49,7 @@ const PROCESS_INSTANCE_STATE_MATCHERS = {
   ACTIVE: "isActive",
   COMPLETED: "hasCompleted",
   TERMINATED: "isTerminated",
+  SUSPENDED: "isSuspended",
 } satisfies Record<ProcessInstanceState, keyof InstanceAssert>;
 
 // ---------------------------------------------------------------------------
@@ -165,8 +166,8 @@ test("(a) every ProcessInstanceState member has an assertThatInstance state matc
     const states = Object.keys(PROCESS_INSTANCE_STATE_MATCHERS);
     assert.deepEqual(
       [...states].sort(),
-      ["ACTIVE", "COMPLETED", "TERMINATED"],
-      "the ProcessInstanceState union must map to exactly {ACTIVE, COMPLETED, TERMINATED}",
+      ["ACTIVE", "COMPLETED", "SUSPENDED", "TERMINATED"],
+      "the ProcessInstanceState union must map to exactly {ACTIVE, COMPLETED, SUSPENDED, TERMINATED}",
     );
     for (const [state, matcher] of Object.entries(PROCESS_INSTANCE_STATE_MATCHERS)) {
       assert.ok(

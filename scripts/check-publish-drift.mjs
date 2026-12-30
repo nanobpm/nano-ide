@@ -34,6 +34,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
+import { upsertTrackingIssue } from "./lib/tracking-issue.mjs";
 import { isNpmNotPublishedError, settlePublishDrift, versionPathspec } from "./lib/publish-drift.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -200,8 +201,8 @@ function describe(d) {
 
 /** Open or update a tracking issue so the freeze is visible outside CI logs.
  *  Best-effort: a `gh` failure never changes the exit code (the ::error:: and
- *  non-zero exit already make the run red). Idempotent — reuses the one open
- *  issue carrying the marker instead of opening a new one every run, and edits
+ *  non-zero exit already make the run red). Idempotent — reuses the one open,
+ *  bot-authored, `publish-drift`-labelled issue whose body starts with the marker instead of opening a new one every run, and edits
  *  that issue's body in place (rather than appending a comment each run) so a
  *  persistent drift keeps a single up-to-date issue instead of accreting a pile
  *  of duplicate payload comments. */
@@ -222,45 +223,17 @@ function openTrackingIssue(drifted) {
 		`Re-run the Release workflow (or fix its publish auth/Trusted Publisher) so npm ` +
 		`catches up to \`main\`. This issue auto-updates while the drift persists.`;
 
-	// Find an existing open issue carrying the marker.
-	const found = tryOut("gh", [
-		"issue",
-		"list",
-		"--state",
-		"open",
-		"--search",
-		`in:body ${MARKER}`,
-		"--json",
-		"number",
-		"--limit",
-		"1",
-	]);
-	let number = null;
-	if (found) {
-		try {
-			number = JSON.parse(found)[0]?.number ?? null;
-		} catch {
-			number = null;
-		}
-	}
-
-	if (number) {
-		// Edit the existing issue's body in place so it stays current instead of
-		// accumulating a duplicate comment on every run of a persistent drift.
-		if (tryOut("gh", ["issue", "edit", String(number), "--body", body]) !== null) {
-			console.log(`updated tracking issue #${number}`);
-		}
-	} else {
-		const url = tryOut("gh", [
-			"issue",
-			"create",
-			"--title",
-			"🚨 Publish drift: a merged package version is not on npm",
-			"--body",
-			body,
-		]);
-		if (url) console.log(`opened tracking issue ${url}`);
-	}
+	// Identity is a dedicated label + verified bot author + body starting with the
+	// marker — never full-text search, which once matched and clobbered a human
+	// epic (issue #792). See scripts/lib/tracking-issue.mjs.
+	const r = upsertTrackingIssue((args) => tryOut("gh", args), {
+		marker: MARKER,
+		label: "publish-drift",
+		title: "🚨 Publish drift: a merged package version is not on npm",
+		body,
+	});
+	if (r.action === "updated") console.log(`updated tracking issue #${r.number}`);
+	else if (r.action === "created") console.log(`opened tracking issue ${r.url}`);
 }
 
 const opts = parseArgs(process.argv.slice(2));

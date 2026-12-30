@@ -63,6 +63,7 @@ import {
 } from "../../../openapi/spec.ts";
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { errorMessage } from "../guards.ts";
+import { isProcessInstanceState, PROCESS_INSTANCE_STATES } from "../host.ts";
 import type {
   ElementInstanceWaitStateFilter,
   EngineIncidentState,
@@ -484,7 +485,7 @@ function readStringArray(args: Record<string, unknown>, key: string): string[] |
 
 function readProcessInstanceState(args: Record<string, unknown>, key: string): ProcessInstanceState | undefined {
   const v = args[key];
-  return v === "ACTIVE" || v === "COMPLETED" || v === "TERMINATED" ? v : undefined;
+  return isProcessInstanceState(v) ? v : undefined;
 }
 
 function readUserTaskState(args: Record<string, unknown>, key: string): UserTaskState | undefined {
@@ -546,13 +547,13 @@ function buildDebugTools(app: AppApi): DebugTool[] {
     {
       name: `${DEBUG_PREFIX}search_process_instances`,
       description:
-        "Engine truth: search process instances by key, BPMN process id (processDefinitionId, any version), and/or lifecycle state.",
+        `Engine truth: search process instances by key, BPMN process id (processDefinitionId, any version), and/or lifecycle state (${PROCESS_INSTANCE_STATES.join("/")} — SUSPENDED is a paused, non-terminal state).`,
       inputSchema: {
         type: "object",
         properties: {
           processInstanceKeys: { type: "array", items: OPTIONAL_STRING },
           processDefinitionId: OPTIONAL_STRING,
-          state: { type: "string", enum: ["ACTIVE", "COMPLETED", "TERMINATED"] },
+          state: { type: "string", enum: [...PROCESS_INSTANCE_STATES] },
         },
       },
       run: (args) => {
@@ -790,7 +791,7 @@ function buildDebugTools(app: AppApi): DebugTool[] {
     {
       name: `${DEBUG_PREFIX}instance_state`,
       description:
-        "Engine truth: the live lifecycle state of a process instance (ACTIVE/COMPLETED/TERMINATED) via searchProcessInstances, plus `waitingOnHuman` from its open user tasks. `null` means the engine has no such instance (not merely 'not yet terminal').",
+        `Engine truth: the live lifecycle state of a process instance (${PROCESS_INSTANCE_STATES.join("/")}) via searchProcessInstances, plus \`waitingOnHuman\` from its open user tasks (always false for a SUSPENDED instance: its tasks are paused). \`null\` means the engine has no such instance (not merely 'not yet terminal').`,
       inputSchema: {
         type: "object",
         properties: { processInstanceKey: OPTIONAL_STRING },
@@ -801,7 +802,7 @@ function buildDebugTools(app: AppApi): DebugTool[] {
         const [snapshot] = await app.engine.searchProcessInstances({ processInstanceKeys: [key] });
         if (!snapshot) return null;
         const openTasks = await app.engine.openUserTasks({ processInstanceKey: key });
-        return { processInstanceKey: key, state: snapshot.state, waitingOnHuman: openTasks.length > 0 };
+        return { processInstanceKey: key, state: snapshot.state, waitingOnHuman: snapshot.state !== "SUSPENDED" && openTasks.length > 0 };
       },
     },
     {

@@ -14,11 +14,13 @@
 
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { errorMessage } from "../guards.ts";
+import { isSearchFilterValidationError } from "../search-filter-error.ts";
 import type { HttpRequest, HttpResponse } from "../host.ts";
 import { ANONYMOUS_CALLER, CSRF_FETCH_JS, CSRF_HEADER, type Caller } from "./auth.ts";
 import { MODULE_EXTENSION_CANDIDATES } from "../module-path.ts";
 import { html, json, normalizeRoutePath, type Route } from "../router.ts";
 import { resolveAppPath } from "./datasource.ts";
+import { viewerTimeZone } from "../timezone.ts";
 import { type ApiBinding, DEFAULT_API_DIR, readApiBinding } from "../../../openapi/binding.ts";
 import {
   collectOperations,
@@ -186,6 +188,10 @@ export interface OperationInput<Req extends OperationContract = DefaultContract>
   /** The verified caller (ADR 0069): from the OIDC session cookie or bearer token, else
    *  `ANONYMOUS_CALLER`. Take identity from here — never from the request body. */
   caller: Caller;
+  /** The viewer's validated IANA timezone (issue #705): from the browser runtime's
+   *  `x-nano-timezone` header, else the host zone. Use it (e.g. with `localDay`) to bucket by the
+   *  viewer's calendar day; it is safe to bind as a SQL parameter, never interpolate it. */
+  viewerTimeZone: string;
   params: Req["params"];
   query: Req["query"];
   body: Req["body"];
@@ -711,7 +717,7 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
     };
     try {
       const result = await handler(
-        { req, caller, params: coercedParams, query: coercedQuery, body: handlerBody },
+        { req, caller, viewerTimeZone: viewerTimeZone(req), params: coercedParams, query: coercedQuery, body: handlerBody },
         requestApp,
       );
       if (!result) return { status: 204 };
@@ -745,6 +751,10 @@ export function mountApi(ctx: RuntimeContext, app: AppApi): ApiHandle {
       // a NotImplemented throw → 501, distinct from an unexpected fault (500).
       if (isNotImplemented(e)) {
         return json({ error: errorMessage(e), operationId: op.operationId }, 501);
+      }
+      // A blank legacy search selector is client input the runtime refuses (fail closed, #725).
+      if (isSearchFilterValidationError(e)) {
+        return json({ error: errorMessage(e), code: e.code, field: e.field }, 400);
       }
       return json({ error: errorMessage(e) }, 500);
     }

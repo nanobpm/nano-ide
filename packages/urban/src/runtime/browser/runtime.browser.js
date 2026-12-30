@@ -260,12 +260,36 @@ function apiUrl(u) {
     : u;
 }
 
+// The viewer's IANA timezone travels with every app request (issue #705), so a server-side
+// datasource/derivation can bucket by the VIEWER's calendar day rather than the host zone. The
+// server validates it (core/timezone.ts, VIEWER_TIMEZONE_HEADER — a test pins this literal to it).
+const VIEWER_TIMEZONE_HEADER = "x-nano-timezone";
+/** @returns {string | undefined} */
+function viewerTimeZone() {
+  try {
+    return new Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** Add the viewer-timezone header to a request init, preserving any caller-set headers.
+ * @param {RequestInit=} opts
+ * @returns {RequestInit}
+ */
+function withViewerTimeZone(opts) {
+  const tz = viewerTimeZone();
+  if (!tz) return opts || {};
+  const headers = new Headers(opts && opts.headers);
+  if (!headers.has(VIEWER_TIMEZONE_HEADER)) headers.set(VIEWER_TIMEZONE_HEADER, tz);
+  return { ...(opts || {}), headers };
+}
+
 /** @param {string} url
  * @param {RequestInit=} opts
  * @returns {Promise<any>}
  */
 async function getJSON(url, opts) {
-  const r = await fetch(apiUrl(url), opts);
+  const r = await fetch(apiUrl(url), withViewerTimeZone(opts));
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.error || ("HTTP " + r.status));
   return body;
@@ -2010,7 +2034,14 @@ function buildEngineForm(cfg, row, onSuccess) {
   const pik = row[pikField] != null ? row[pikField] : row.processInstanceKey;
   const varsP =
     pik != null && pik !== ""
-      ? getJSON("/app/actions/variables?processInstanceKey=" + encodeURIComponent(String(pik))).catch(() => ({}))
+      ? getJSON(
+          "/app/actions/variables?processInstanceKey=" +
+            encodeURIComponent(String(pik)) +
+            // Scope the context to THIS task's own scope chain (#704): a task inside a
+            // sub-process sees the variables seeded on that sub-process instance.
+            "&userTaskKey=" +
+            encodeURIComponent(String(userTaskKey)),
+        ).catch(() => ({}))
       : Promise.resolve({});
   Promise.all([getJSON("/app/actions/form?formKey=" + encodeURIComponent(String(formKey))), varsP])
     .then(([f, context]) => {
@@ -2969,11 +3000,34 @@ function autoSizeAppView(frame) {
   let observer = null;
   /** @type {any} */
   let mutations = null;
+  /** @type {any} */
+  let embedWindow = null;
+  /** @type {any} */
+  let restoreWindow = null;
   const detach = () => {
     if (observer) { observer.disconnect(); observer = null; }
     if (mutations) { mutations.disconnect(); mutations = null; }
+    if (embedWindow) { embedWindow.removeEventListener("pagehide", onHide); embedWindow = null; }
+    if (restoreWindow) { restoreWindow.removeEventListener("pageshow", onShow); restoreWindow = null; }
   };
-  const attach = () => {
+  /** @param {any} ev */
+  const onHide = (ev) => {
+    const win = embedWindow;
+    detach();
+    // A persisted pagehide means the document went into the back/forward cache: restoring
+    // it fires `pageshow` (persisted), NOT another iframe `load`, so re-attach from there
+    // or sizing would stay disconnected and later growth would clip (nano-ide#702).
+    if (ev && ev.persisted && win) {
+      restoreWindow = win;
+      win.addEventListener("pageshow", onShow);
+    }
+  };
+  /** @param {any} ev */
+  const onShow = (ev) => {
+    if (ev && ev.persisted) attach();
+  };
+  /** @returns {void} */
+  function attach() {
     detach();
     const messageSized = appViewMessageSized.has(frame);
     appViewMessageSized.delete(frame);
@@ -3004,6 +3058,15 @@ function autoSizeAppView(frame) {
       if (root.scrollHeight > (Number.parseInt(frame.style.height, 10) || 0)) frame.setAttribute("scrolling", "auto");
     };
     observer = new RO(measure);
+    // Detach as the embed document unloads (in-frame navigation), not only on the next
+    // `load`: an observer still watching the outgoing document sees it torn down and a real
+    // browser reports a "ResizeObserver loop completed with undelivered notifications"
+    // error for it (nano-ide#702). The next `load` re-attaches to the incoming document.
+    const win = root.ownerDocument && root.ownerDocument.defaultView;
+    if (win && typeof win.addEventListener === "function") {
+      embedWindow = win;
+      win.addEventListener("pagehide", onHide);
+    }
     observer.observe(root);
     const body = root.ownerDocument && root.ownerDocument.body;
     if (body) observer.observe(body);
@@ -3015,7 +3078,7 @@ function autoSizeAppView(frame) {
       mutations.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
     }
     measure();
-  };
+  }
   frame.addEventListener("load", attach);
   return () => {
     frame.removeEventListener("load", attach);
@@ -3241,4 +3304,4 @@ function boot() {
 // renderer functions / RENDERERS registry can be imported directly.
 if (typeof document !== "undefined" && document.getElementById("page")) boot();
 
-export { RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, applyAppViewResize, autoSizeAppView, applyPageWidth, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };
+export { VIEWER_TIMEZONE_HEADER, withViewerTimeZone, getJSON, RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, applyAppViewResize, autoSizeAppView, applyPageWidth, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };

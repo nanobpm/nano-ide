@@ -50,9 +50,14 @@ Deno users can still import the TypeScript source directly via the `./source` ex
 
 The engine address comes from `$CAMUNDA_REST_ADDRESS` (default
 `http://localhost:8080/v2`). Transport comes from `$CAMUNDA_TRANSPORT` (default
-`auto`): the `@nanobpm/nano-sdk` client upgrades instance creation and job
+`auto`): the oca-js (`@camunda8/orchestration-cluster-api`) client upgrades job
 serving to Falcon on a Nano server and falls back to REST elsewhere. Set it to
-`rest`, `falcon`, or `embedded` to pin a specific transport.
+`rest` or `falcon` to pin a specific worker transport. Credentials come from
+`$CAMUNDA_TOKEN` (bearer) or the oca-js auth settings (`$CAMUNDA_AUTH_STRATEGY`,
+`$CAMUNDA_BASIC_AUTH_USERNAME`/`_PASSWORD`, `$CAMUNDA_CLIENT_ID`/`_SECRET`,
+`$CAMUNDA_OAUTH_URL`, …); the Falcon upgrade carries the same auth as REST for
+every strategy. Each worker logs the transport it actually selected
+(`worker <type> transport: falcon|rest`, a REST fallback at `warn`).
 
 ### `urban data --serve` — the long-lived data gateway
 
@@ -152,10 +157,14 @@ await app.start();
 await app.stop();                                // releases workers, server, datasources
 ```
 
-The runtime has a single engine client, `SdkEngineClient`, backed by one
-`@nanobpm/nano-sdk` client (a direct dependency). `createNanoSdkEngineClient`
-selects the wire transport via `CAMUNDA_TRANSPORT`: `auto` (default) upgrades to
-Falcon on a Nano server and falls back to REST elsewhere.
+The runtime has a single engine client, `SdkEngineClient`, backed by one oca-js
+(`@camunda8/orchestration-cluster-api`) client (a direct dependency). `createOcaEngineClient`
+selects the job-worker transport via `CAMUNDA_TRANSPORT` (oca-js `CAMUNDA_WORKER_TRANSPORT`):
+`auto` (default) upgrades to Falcon on a Nano server and falls back to REST elsewhere. An app
+can inject its own oca-js client with no glue:
+`createOcaEngineClient({ restAddress, client: createCamundaClient({ config }) })`. The
+nano-sdk-era names (`createNanoSdkEngineClient`, `NanoSdkClient`, …) remain as deprecated
+aliases for one minor release.
 
 ### Failing a job: throw, retry later, or model a timer
 
@@ -185,11 +194,11 @@ normally (spending retries), so a permanently down dependency still ends in an i
 urban-testkit WASM engine honours the back-off on its virtual clock (`engine.advanceTime`), so
 "fails during the window → succeeds after reset, no incident" is deterministic to test.
 
-> **Transport caveat:** nano-sdk's Falcon transport (selected by the default `CAMUNDA_TRANSPORT=auto`
-> on a Nano server) currently drops `retryBackOff`. Preserving retries there would re-activate the job
+> **Transport caveat:** the Falcon transport (selected by the default `CAMUNDA_TRANSPORT=auto`
+> on a Nano server) is not relied on to forward `retryBackOff`. Preserving retries there would re-activate the job
 > immediately in a hot loop, so on any transport other than `rest` a retry-later **fails closed** to a
 > normal, retry-consuming failure. Set `CAMUNDA_TRANSPORT=rest` to get back-off without spending
-> retries (or pass `retryBackOff: true` to `createNanoSdkEngineClient` once your transport forwards it).
+> retries (or pass `retryBackOff: true` to `createOcaEngineClient` once your transport forwards it).
 
 ### Structured logging
 
@@ -291,6 +300,21 @@ entry (validated as a positive integer of ms):
     { "taskType": "media.transcode", "handler": "workers/transcode.ts", "timeoutMs": 3600000 }
   ]
 }
+```
+
+When a handler succeeds but reporting its result (`complete`) fails, the job is
+left locked for engine redelivery. Pass `onCompleteFailure` to
+`EngineClient.registerWorker` to observe that seam — it receives the job, the
+HTTP status (if any) and the raw cause, so an app can tell e.g. a 404 for a
+cancelled instance from an expired lock or a duplicate completion. A throwing
+hook is logged and swallowed:
+
+```ts
+await engine.registerWorker("svc", handler, {
+  onCompleteFailure: ({ job, status, cause }) => {
+    if (status === 404) classifyNotFound(job, cause);
+  },
+});
 ```
 
 Connector-backed workers resolve the lock timeout from three sources, first
@@ -496,6 +520,7 @@ configured every caller is `anonymous` and nothing changes. Enable it with the m
   "mode": "oidc",
   "providers": [{ "id": "dex", "type": "oidc", "issuer": "https://dex.example.com",
     "clientId": "my-app", "clientSecret": "${MY_APP_OIDC_SECRET}",
+    "audience": ["my-app-api"],
     "groupRoles": { "acme:ops": ["operator"] } }]
 }
 ```
@@ -505,7 +530,50 @@ cookie, CSRF-checked on state changes); machines send `Authorization: Bearer <jw
 against the issuer's JWKS. Every operation delegate and action handler gets
 `caller: { kind, username?, clientId?, login?, groups, roles, claims }` — take identity from there,
 never from the body. `x-urban-required-role: operator` on an OpenAPI operation answers 401/403.
+**Bearer tokens need their own API audience.** A bearer token's `aud` must contain the configured
+`audience` (`URBAN_OIDC_AUDIENCE` or `security.providers[].audience`), which must **differ from the
+client id** — otherwise an ID token issued to the app (for example one leaked from a browser) would
+pass as an access token. There is no default: with no audience, or a list that contains the client
+id, bearer access is **disabled** (every bearer request is a 401, and a startup warning names the
+setting to fix); browser login keeps working either way. **Migrating** from the old client-id
+default: register an API audience at the issuer (Dex: a client such as `my-app-api` whose
+`trustedPeers` lists your machine clients, requested with the scope
+`audience:server:client_id:my-app-api`), set `URBAN_OIDC_AUDIENCE=my-app-api`, and drop the client
+id from the list. Policy and rationale: ADR 0069, "Bearer audience policy".
 Walkthrough with GitHub via Dex: [`docs/examples/oidc-dex-github.md`](../../docs/examples/oidc-dex-github.md).
+
+### The viewer's timezone — bucketing by the viewer's calendar day
+
+Datasources and operations run server-side in the host process zone (`process.env.TZ`), so a
+per-day derivation (e.g. "merged per day") is off by a day for a viewer in another zone. The
+browser page runtime therefore sends the viewer's IANA zone
+(`Intl.DateTimeFormat().resolvedOptions().timeZone`) in the `x-nano-timezone` header
+(`VIEWER_TIMEZONE_HEADER`) on every app request it makes — datasource reads, actions and pages.
+
+The server treats it as untrusted input: it is accepted only when it is a real IANA name
+(`isIanaTimeZone`; UTC-offset strings and anything else are rejected) and otherwise falls back to the
+host zone. An operation delegate receives the validated value as `input.viewerTimeZone`; any other
+handler can call `viewerTimeZone(req)`. Bucket in JS with `localDay` (SQLite has no zone database):
+
+```ts
+import { defineOperation, localDay } from "@nanobpm/urban/runtime";
+
+export default defineOperation("mergedPerDay", async ({ viewerTimeZone }) => {
+  const rows = await loadMergedPulls(); // your read of the datasource
+  const perDay: Record<string, number> = {};
+  for (const r of rows) {
+    const day = localDay(String(r.merged_at), viewerTimeZone); // "YYYY-MM-DD" in the viewer's zone
+    perDay[day] = (perDay[day] ?? 0) + 1;
+  }
+  return { body: perDay };
+});
+```
+
+If you pass the zone to SQL, bind it as a `?` parameter — never interpolate it.
+
+The generic page table read (`GET /app/data/<source>/<table>`) runs no app code: it returns raw
+rows (instants, not day buckets), so there is nothing zone-dependent to bucket there. A per-day
+derivation belongs in an operation as above, which is where the validated zone is delivered.
 
 ### Effect — typed errors & scoped resources (`@nanobpm/urban/effect`)
 

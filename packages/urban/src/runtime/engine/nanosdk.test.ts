@@ -1,19 +1,34 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { WaitStateTypeFilterProperty } from "@nanobpm/engine-wasm/readmodel-types";
+import { type CompleteFailure, ENGINE_CLIENT_METHODS, PROCESS_INSTANCE_STATES } from "../core/host.ts";
+import { isRecord } from "../core/guards.ts";
+import { measuringFetch } from "./transport-metrics.ts";
+import type { HttpResponseMetrics } from "./transport-metrics.ts";
 import {
-  createNanoSdkEngineClient,
+  agentHistorySearchRequest,
+  agentInstanceSearchRequest,
+  createOcaEngineClient,
+  jobSearchRequest,
   normalizeProcessInstanceState,
   normalizeElementInstanceState,
   normalizeWaitStateType,
+  processInstanceSearchRequest,
   requireProcessInstanceKey,
   SdkEngineClient,
-  type NanoSdkActivatedJob,
-  type NanoSdkClient,
-  type NanoSdkJobWorker,
-  type NanoSdkJobWorkerConfig,
+  splitUserTaskVariableFilter,
+  userTaskSearchRequest,
+  variableSearchRequest,
+  type OcaActivatedJob,
+  type OcaClient,
+  type OcaJobWorker,
+  type OcaJobWorkerConfig,
 } from "./nanosdk.ts";
 import { BpmnError } from "../core/host.ts";
+import { requireVar } from "../core/required-vars.ts";
+import { WorkerSettlementError } from "../core/modules/workers.ts";
 import { RETRY_LATER_UNTIL_VARIABLE, RetryLaterError } from "../core/retry-later.ts";
+import { SearchFilterValidationError } from "../core/search-filter-error.ts";
 import {
   assertDeployedWaitStateType,
   DEPLOYED_WAIT_STATE_TYPES,
@@ -23,29 +38,29 @@ import { __resetExecStoreForTests, installExecStore, runInJobContext } from "../
 import { readLineage } from "../core/lineage.ts";
 import { createNodeHost } from "../adapters/node.ts";
 
-/** A fake nano-sdk client that records calls and lets a test drive its job worker. */
-function fakeSdkClient(overrides: Partial<NanoSdkClient> = {}): NanoSdkClient & {
+/** A fake oca-js client that records calls and lets a test drive its job worker. */
+function fakeSdkClient(overrides: Partial<OcaClient> = {}): OcaClient & {
   calls: string[];
   deployments: File[][];
   workers: {
-    cfg: NanoSdkJobWorkerConfig;
+    cfg: OcaJobWorkerConfig;
     started: number;
     stopped: number;
-    dispatch: (job: NanoSdkActivatedJob) => Promise<unknown> | unknown;
+    dispatch: (job: OcaActivatedJob) => Promise<unknown> | unknown;
   }[];
   closed: number;
 } {
   const calls: string[] = [];
   const deployments: File[][] = [];
   const workers: {
-    cfg: NanoSdkJobWorkerConfig;
+    cfg: OcaJobWorkerConfig;
     started: number;
     stopped: number;
-    dispatch: (job: NanoSdkActivatedJob) => Promise<unknown> | unknown;
+    dispatch: (job: OcaActivatedJob) => Promise<unknown> | unknown;
   }[] = [];
   let closed = 0;
 
-  const client: NanoSdkClient & {
+  const client: OcaClient & {
     calls: string[];
     deployments: File[][];
     workers: typeof workers;
@@ -102,6 +117,10 @@ function fakeSdkClient(overrides: Partial<NanoSdkClient> = {}): NanoSdkClient & 
       calls.push("searchVariables");
       return { items: [] };
     },
+    async searchUserTaskEffectiveVariables() {
+      calls.push("searchUserTaskEffectiveVariables");
+      return { items: [] };
+    },
     async searchJobs() {
       calls.push("searchJobs");
       return { items: [] };
@@ -146,7 +165,7 @@ function fakeSdkClient(overrides: Partial<NanoSdkClient> = {}): NanoSdkClient & 
       calls.push("createJobWorker");
       const rec = { cfg, started: 0, stopped: 0, dispatch: cfg.jobHandler };
       workers.push(rec);
-      const worker: NanoSdkJobWorker = {
+      const worker: OcaJobWorker = {
         start() {
           rec.started++;
         },
@@ -308,7 +327,7 @@ test("searchUserTasks passes zero-wait consistency and maps items", async () => 
   assert.equal(input?.filter?.processInstanceKey, "pi");
   assert.deepEqual(tasks, [
     { userTaskKey: "7", elementId: "task_a", variables: { x: 1 } },
-    { userTaskKey: "8", elementId: undefined, variables: undefined },
+    { userTaskKey: "8", elementId: undefined },
   ]);
 });
 
@@ -343,7 +362,7 @@ test("openUserTasks pins state=CREATED onto the underlying search", async () => 
   // selectors pass through unchanged.
   assert.equal(input?.filter?.state, "CREATED", "openUserTasks pins state=CREATED");
   assert.equal(input?.filter?.processInstanceKey, "pi");
-  assert.deepEqual(tasks, [{ userTaskKey: "9", elementId: "approve", variables: undefined }]);
+  assert.deepEqual(tasks, [{ userTaskKey: "9", elementId: "approve" }]);
 });
 
 test("searchUserTasks surfaces the resolved form linkage", async () => {
@@ -359,16 +378,16 @@ test("searchUserTasks surfaces the resolved form linkage", async () => {
   const engine = new SdkEngineClient(client);
   const tasks = await engine.searchUserTasks();
   assert.deepEqual(tasks, [
-    { userTaskKey: "5", elementId: "approve", variables: undefined, formKey: "42" },
-    { userTaskKey: "6", elementId: "review", variables: undefined, externalFormReference: "https://x/form" },
-    { userTaskKey: "7", elementId: "plain", variables: undefined },
+    { userTaskKey: "5", elementId: "approve", formKey: "42" },
+    { userTaskKey: "6", elementId: "review", externalFormReference: "https://x/form" },
+    { userTaskKey: "7", elementId: "plain" },
   ]);
 });
 
-test("searchUserTasks normalizes the process-instance key selectors and drops blank ones", async () => {
+test("searchUserTasks normalizes the process-instance key selectors and rejects blank ones", async () => {
   // Guards the selector-normalization defect class: a padded selector (`" 42 "`) must reach the
   // engine trimmed (so it matches the normalized keys the adapter surfaces), a blank/whitespace-only
-  // selector must be *dropped* (not forwarded as a present filter that silently matches nothing),
+  // selector must be *rejected* (fail closed, #725 — never dropped into a widened "no filter"),
   // and unrelated selectors must pass through untouched — mirroring `searchProcessInstances`.
   let input: { filter?: Record<string, unknown> } | undefined;
   const client = fakeSdkClient({
@@ -380,14 +399,13 @@ test("searchUserTasks normalizes the process-instance key selectors and drops bl
   const engine = new SdkEngineClient(client);
   await engine.searchUserTasks({
     processInstanceKey: " 42 ", // padded → trimmed to "42"
-    parentProcessInstanceKey: "   ", // whitespace-only → dropped
-    rootProcessInstanceKey: "", // blank → dropped
     assignee: "alice", // unrelated selector passes through unchanged
   });
   const filter = input?.filter ?? {};
   assert.equal(filter.processInstanceKey, "42", "padded key selector is trimmed");
-  assert.equal("parentProcessInstanceKey" in filter, false, "whitespace-only parent selector is dropped");
-  assert.equal("rootProcessInstanceKey" in filter, false, "blank root selector is dropped");
+  for (const blank of [{ parentProcessInstanceKey: "   " }, { rootProcessInstanceKey: "" }]) {
+    await assert.rejects(engine.searchUserTasks({ processInstanceKey: "42", ...blank }), SearchFilterValidationError);
+  }
   assert.equal(filter.assignee, "alice", "unrelated selectors pass through unchanged");
 });
 
@@ -422,12 +440,11 @@ test("searchUserTasks surfaces the process-instance linkage keys and drops blank
     {
       userTaskKey: "1",
       elementId: "a",
-      variables: undefined,
       processInstanceKey: "10",
       parentProcessInstanceKey: "20",
       rootProcessInstanceKey: "30",
     },
-    { userTaskKey: "2", elementId: "b", variables: undefined, processInstanceKey: "11" },
+    { userTaskKey: "2", elementId: "b", processInstanceKey: "11" },
   ]);
 });
 
@@ -560,7 +577,7 @@ test("searchProcessInstances filters by keys ($in) + state with a matching page 
   });
   const engine = new SdkEngineClient(client);
   const out = await engine.searchProcessInstances({
-    processInstanceKeys: ["7", "8", ""], // empty key dropped from the $in
+    processInstanceKeys: ["7", " 8 "], // padded key trimmed in the $in
     state: "TERMINATED",
   });
   assert.deepEqual(seenInput, {
@@ -572,6 +589,24 @@ test("searchProcessInstances filters by keys ($in) + state with a matching page 
     { processInstanceKey: "7", state: "TERMINATED" },
     { processInstanceKey: "8", state: "ACTIVE" },
   ]);
+});
+
+test("searchProcessInstances forwards every PROCESS_INSTANCE_STATES value as the engine state filter (issue #747)", async () => {
+  const seen: unknown[] = [];
+  const client = fakeSdkClient({
+    searchProcessInstances: async (input) => {
+      seen.push(input);
+      return { items: [] };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  for (const state of PROCESS_INSTANCE_STATES) {
+    await engine.searchProcessInstances({ state });
+  }
+  assert.deepEqual(
+    seen,
+    PROCESS_INSTANCE_STATES.map((state) => ({ filter: { state } })),
+  );
 });
 
 test("searchProcessInstances with no keys sends no key filter and no page cap", async () => {
@@ -592,20 +627,53 @@ test("searchProcessInstances skips keyless and unrecognized-state rows", async (
     searchProcessInstances: async () => ({
       items: [
         { processInstanceKey: "", state: "TERMINATED" }, // keyless → skipped
-        { processInstanceKey: 9, state: "SUSPENDED" }, // unknown state → skipped
+        { processInstanceKey: 9, state: "MIGRATING" }, // unknown state → skipped
         { processInstanceKey: 10, state: "completed" }, // case-insensitive → mapped
+        { processInstanceKey: 11, state: "SUSPENDED" }, // suspended is a real state → mapped (issue #723)
       ],
     }),
   });
   const engine = new SdkEngineClient(client);
   const out = await engine.searchProcessInstances();
-  assert.deepEqual(out, [{ processInstanceKey: "10", state: "COMPLETED" }]);
+  assert.deepEqual(out, [
+    { processInstanceKey: "10", state: "COMPLETED" },
+    { processInstanceKey: "11", state: "SUSPENDED" },
+  ]);
 });
 
-test("searchProcessInstances normalizes the parent/root key selectors and drops blank ones", async () => {
+test("searchProcessInstancesPage filtered to SUSPENDED keeps the suspended rows and the engine's count (issue #723)", async () => {
+  // The #723 regression: a SUSPENDED-filtered paged search returned empty `items` while the
+  // engine's `totalItems` was positive, because the row mapper dropped SUSPENDED rows.
+  let seenInput: unknown;
+  const page = { totalItems: 2, hasMoreTotalItems: false, startCursor: "s", endCursor: "e" };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchProcessInstances: async (input) => {
+        seenInput = input;
+        return {
+          items: [
+            { processInstanceKey: 21, state: "SUSPENDED" },
+            { processInstanceKey: "22", state: "suspended" },
+          ],
+          page,
+        };
+      },
+    }),
+  );
+  const out = await engine.searchProcessInstancesPage({ filter: { state: "SUSPENDED" }, page: { limit: 10 } });
+  assert.deepEqual(seenInput, { filter: { state: "SUSPENDED" }, page: { limit: 10 } });
+  assert.deepEqual(out.items, [
+    { processInstanceKey: "21", state: "SUSPENDED" },
+    { processInstanceKey: "22", state: "SUSPENDED" },
+  ]);
+  assert.deepEqual(out.page, page);
+  assert.equal(out.items.length, out.page.totalItems, "items agree with the engine's count");
+});
+
+test("searchProcessInstances normalizes the parent/root key selectors and rejects blank ones", async () => {
   // Guards the request-mapping defect class for the reduced path's parent/root selectors: a padded
-  // selector must be trimmed, a blank/whitespace-only selector must be dropped rather than sent as
-  // an empty filter that matches nothing — mirroring `searchUserTasks` (No Drift Surfaces).
+  // selector must be trimmed, a blank/whitespace-only selector must be REJECTED (fail closed, #725)
+  // rather than dropped into "no filter" — mirroring `searchUserTasks` (No Drift Surfaces).
   let seenInput: { filter?: Record<string, unknown> } | undefined;
   const client = fakeSdkClient({
     searchProcessInstances: async (input) => {
@@ -616,11 +684,13 @@ test("searchProcessInstances normalizes the parent/root key selectors and drops 
   const engine = new SdkEngineClient(client);
   await engine.searchProcessInstances({
     parentProcessInstanceKey: " 42 ", // padded → trimmed to "42"
-    rootProcessInstanceKey: "   ", // whitespace-only → dropped
   });
   const filter = seenInput?.filter ?? {};
   assert.equal(filter.parentProcessInstanceKey, "42", "padded parent selector is trimmed");
-  assert.equal("rootProcessInstanceKey" in filter, false, "whitespace-only root selector is dropped");
+  await assert.rejects(
+    engine.searchProcessInstances({ parentProcessInstanceKey: "42", rootProcessInstanceKey: "   " }),
+    SearchFilterValidationError,
+  );
   // A selector-only search carries no key `$in` and no page cap.
   assert.deepEqual(seenInput, { filter: { parentProcessInstanceKey: "42" } });
 });
@@ -660,7 +730,7 @@ test("searchProcessInstances surfaces the parent/root linkage keys and drops bla
   ]);
 });
 
-test("searchProcessInstances forwards a processDefinitionId selector (trimmed, blank dropped)", async () => {
+test("searchProcessInstances forwards a processDefinitionId selector (trimmed, blank rejected #725)", async () => {
   const seen: unknown[] = [];
   const client = fakeSdkClient({
     searchProcessInstances: async (input) => {
@@ -670,11 +740,8 @@ test("searchProcessInstances forwards a processDefinitionId selector (trimmed, b
   });
   const engine = new SdkEngineClient(client);
   await engine.searchProcessInstances({ processDefinitionId: " order ", state: "ACTIVE" });
-  await engine.searchProcessInstances({ processDefinitionId: "   " });
-  assert.deepEqual(seen, [
-    { filter: { state: "ACTIVE", processDefinitionId: "order" } },
-    { filter: {} },
-  ]);
+  await assert.rejects(engine.searchProcessInstances({ processDefinitionId: "   " }), SearchFilterValidationError);
+  assert.deepEqual(seen, [{ filter: { state: "ACTIVE", processDefinitionId: "order" } }]);
 });
 
 test("searchProcessInstances surfaces each instance's definition identity", async () => {
@@ -705,11 +772,14 @@ test("searchProcessInstances surfaces each instance's definition identity", asyn
   ]);
 });
 
-test("normalizeProcessInstanceState maps the terminal set and rejects others", () => {
-  assert.equal(normalizeProcessInstanceState("ACTIVE"), "ACTIVE");
-  assert.equal(normalizeProcessInstanceState("completed"), "COMPLETED");
-  assert.equal(normalizeProcessInstanceState("Terminated"), "TERMINATED");
-  assert.equal(normalizeProcessInstanceState("SUSPENDED"), undefined);
+test("normalizeProcessInstanceState maps every PROCESS_INSTANCE_STATES member and rejects others", () => {
+  // Derived from the canonical tuple: a new member is covered (case-insensitively) without editing this test.
+  for (const state of PROCESS_INSTANCE_STATES) {
+    assert.equal(normalizeProcessInstanceState(state), state);
+    assert.equal(normalizeProcessInstanceState(state.toLowerCase()), state);
+  }
+  assert.equal(normalizeProcessInstanceState("SUSPENDED"), "SUSPENDED"); // issue #723
+  assert.equal(normalizeProcessInstanceState("MIGRATING"), undefined);
   assert.equal(normalizeProcessInstanceState(42), undefined);
   assert.equal(normalizeProcessInstanceState(undefined), undefined);
 });
@@ -1082,7 +1152,7 @@ test("getElementInstance returns a mapped summary, and null for a blank key or a
   assert.equal(await engine.getElementInstance("missing"), null);
 });
 
-test("searchIncidents normalizes the processInstanceKey selector (trims, drops blank)", async () => {
+test("searchIncidents normalizes the processInstanceKey selector (trims, rejects blank — #725)", async () => {
   let seenInput: { filter?: Record<string, unknown> } | undefined;
   const client = fakeSdkClient({
     async searchIncidents(input) {
@@ -1096,9 +1166,10 @@ test("searchIncidents normalizes the processInstanceKey selector (trims, drops b
   await engine.searchIncidents({ processInstanceKey: "  7  " });
   assert.deepEqual(seenInput?.filter, { processInstanceKey: "7" });
 
-  // A whitespace-only key is treated as absent, not forwarded as a garbage filter segment.
-  await engine.searchIncidents({ processInstanceKey: "   " });
-  assert.deepEqual(seenInput?.filter, {});
+  // A whitespace-only key is rejected (fail closed, #725) — never widened into "every incident".
+  const before = seenInput;
+  await assert.rejects(engine.searchIncidents({ processInstanceKey: "   " }), SearchFilterValidationError);
+  assert.equal(seenInput, before, "a rejected selector never reaches the engine");
 
   // The state selector still passes through untouched.
   await engine.searchIncidents({ state: "ACTIVE" });
@@ -1191,7 +1262,7 @@ test("registerWorker creates a worker the SDK auto-starts, and dispatches + comp
   assert.equal(rec.started, 1);
 
   let completedWith: Record<string, unknown> | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: 12,
     processInstanceKey: 34,
     elementId: "e1",
@@ -1237,7 +1308,7 @@ test("registerWorker fails the job when the handler throws", async () => {
   });
   const rec = client.workers[0];
   let failBody: { errorMessage: string; retries?: number } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1267,7 +1338,7 @@ test("registerWorker leaves a job for redelivery when complete() fails (transpor
   });
   const rec = client.workers[0];
   let failCalled = false;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     // The handler succeeded, but reporting the result to the engine fails transiently.
@@ -1287,6 +1358,73 @@ test("registerWorker leaves a job for redelivery when complete() fails (transpor
   assert.equal(result, undefined);
 });
 
+test("registerWorker hands a complete() failure (job, HTTP status, cause) to onCompleteFailure (#769)", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client);
+  const seen: CompleteFailure[] = [];
+  await engine.registerWorker("svc", () => ({ ok: true }), {
+    onCompleteFailure: (f) => {
+      seen.push(f);
+    },
+  });
+  const cause = Object.assign(new Error("Not Found"), { response: { status: 404 } });
+  let failCalled = false;
+  const job: OcaActivatedJob = {
+    jobKey: "j404",
+    processInstanceKey: "p1",
+    elementId: "task",
+    variables: { a: 1 },
+    async complete() {
+      throw cause;
+    },
+    async fail() {
+      failCalled = true;
+    },
+  };
+  assert.equal(await client.workers[0].dispatch(job), undefined);
+  assert.equal(failCalled, false);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].status, 404);
+  assert.equal(seen[0].cause, cause);
+  assert.equal(seen[0].job.jobKey, "j404");
+  assert.equal(seen[0].job.processInstanceKey, "p1");
+  assert.equal(seen[0].job.jobType, "svc");
+});
+
+test("onCompleteFailure: status is undefined for a status-less error, and a throwing hook is swallowed", async () => {
+  const client = fakeSdkClient();
+  const logs: string[] = [];
+  const engine = new SdkEngineClient(client, (_lvl, msg) => logs.push(msg));
+  const seen: CompleteFailure[] = [];
+  await engine.registerWorker("svc", () => ({}), {
+    onCompleteFailure: async (f) => {
+      seen.push(f);
+      throw new Error("hook boom");
+    },
+  });
+  const job: OcaActivatedJob = {
+    jobKey: "j1",
+    variables: {},
+    async complete() {
+      throw new Error("socket hang up");
+    },
+    async fail() {},
+  };
+  assert.equal(await client.workers[0].dispatch(job), undefined);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].status, undefined);
+  assert.ok(logs.some((m) => m.includes("onCompleteFailure hook threw")));
+});
+
+test("onCompleteFailure is not called when complete() succeeds", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client);
+  let called = false;
+  await engine.registerWorker("svc", () => ({}), { onCompleteFailure: () => { called = true; } });
+  await client.workers[0].dispatch({ jobKey: "j1", variables: {}, async complete() { return "ok"; }, async fail() {} });
+  assert.equal(called, false);
+});
+
 test("registerWorker routes a thrown BpmnError to the engine's error()", async () => {
   const client = fakeSdkClient();
   const engine = new SdkEngineClient(client);
@@ -1295,7 +1433,7 @@ test("registerWorker routes a thrown BpmnError to the engine's error()", async (
   });
   const rec = client.workers[0];
   let errorBody: { errorCode: string; errorMessage?: string } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1322,7 +1460,7 @@ test("registerWorker falls back to fail() for a BpmnError when the SDK has no er
   });
   const rec = client.workers[0];
   let failBody: { errorMessage: string; retries?: number } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1349,7 +1487,7 @@ test("registerWorker falls back to fail() when the BPMN error report itself thro
   });
   const rec = client.workers[0];
   let failBody: { errorMessage: string; retries?: number } | undefined;
-  const job: NanoSdkActivatedJob = {
+  const job: OcaActivatedJob = {
     jobKey: "j1",
     variables: {},
     async complete() {
@@ -1368,6 +1506,31 @@ test("registerWorker falls back to fail() when the BPMN error report itself thro
   assert.equal(failBody?.errorMessage, "no such record");
   // A BpmnError is a modelled, deterministic outcome: pin retries:0 so it does NOT consume the
   // retry budget (unlike a generic handler failure, which omits retries to self-heal).
+  assert.equal(failBody?.retries, 0);
+});
+
+test("registerWorker fails a missing required variable with retries:0 and a message naming it (#154)", async () => {
+  const client = fakeSdkClient();
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", (job) => {
+    requireVar(job.variables, "planKey");
+  });
+  const rec = client.workers[0];
+  let failBody: { errorMessage: string; retries?: number } | undefined;
+  const job: OcaActivatedJob = {
+    jobKey: "j1",
+    variables: {},
+    async complete() {
+      throw new Error("should not complete");
+    },
+    async fail(body: { errorMessage: string; retries?: number }) {
+      failBody = body;
+      return "failed";
+    },
+  };
+  await rec.dispatch(job);
+  assert.equal(failBody?.errorMessage, "required variable `planKey` is not set");
+  // Deterministic: redelivery would re-fail identically, so it parks as an incident at once.
   assert.equal(failBody?.retries, 0);
 });
 
@@ -1413,17 +1576,17 @@ test("exposes the underlying nano-sdk client as .sdk", () => {
   assert.equal(engine.sdk, client, "sdk returns the exact client the adapter was built from");
 });
 
-test("createNanoSdkEngineClient uses an injected client", async () => {
+test("createOcaEngineClient uses an injected client", async () => {
   const client = fakeSdkClient();
-  const engine = await createNanoSdkEngineClient({ restAddress: "http://x/v2", client });
+  const engine = await createOcaEngineClient({ restAddress: "http://x/v2", client });
   await engine.createInstance({ processDefinitionId: "p" });
   assert.ok(client.calls.includes("createProcessInstance"));
 });
 
-test("createNanoSdkEngineClient uses an injected client factory with the resolved transport", async () => {
-  let seen: { restAddress: string; token?: string; transport?: string } | undefined;
+test("createOcaEngineClient uses an injected client factory with the resolved transport", async () => {
+  let seen: { restAddress: string; token?: string; transport?: string; fetch?: unknown } | undefined;
   const client = fakeSdkClient();
-  const engine = await createNanoSdkEngineClient({
+  const engine = await createOcaEngineClient({
     restAddress: "http://x/v2",
     token: "t",
     transport: "falcon",
@@ -1432,16 +1595,18 @@ test("createNanoSdkEngineClient uses an injected client factory with the resolve
       return client;
     },
   });
-  assert.deepEqual(seen, { restAddress: "http://x/v2", token: "t", transport: "falcon" });
+  const { fetch: measured, ...rest } = seen ?? { restAddress: "" };
+  assert.deepEqual(rest, { restAddress: "http://x/v2", token: "t", transport: "falcon" });
+  assert.equal(typeof measured, "function", "the built client is handed a measuring fetch (#749)");
   assert.ok(engine);
 });
 
 // --- Lineage auto-threading (issue #254) ---------------------------------------
 
 /** A fake client that captures the variables handed to createProcessInstance/publishMessage. */
-function capturingClient(): NanoSdkClient & { createVars?: Record<string, unknown>; msgVars?: Record<string, unknown> } {
+function capturingClient(): OcaClient & { createVars?: Record<string, unknown>; msgVars?: Record<string, unknown> } {
   const base = fakeSdkClient();
-  const cap: NanoSdkClient & { createVars?: Record<string, unknown>; msgVars?: Record<string, unknown> } = {
+  const cap: OcaClient & { createVars?: Record<string, unknown>; msgVars?: Record<string, unknown> } = {
     ...base,
     async createProcessInstance(input) {
       cap.createVars = input.variables;
@@ -1559,7 +1724,6 @@ test("searchAgentInstances normalizes selectors, reads zero-wait, and maps rows"
   const engine = new SdkEngineClient(client);
   const out = await engine.searchAgentInstances({
     processInstanceKey: " 10 ", // padded → trimmed
-    rootProcessInstanceKey: "   ", // whitespace-only → dropped
     status: "THINKING",
     elementId: "agent",
   });
@@ -1715,7 +1879,6 @@ test("searchAgentInstancesPage forwards the full generated filter, sort and page
       lastUpdatedDate: { $gte: "2026-11-24T00:00:00Z", $lt: "2026-11-25T00:00:00Z" },
       agentDefinitionKey: { $in: ["1", "2"] },
       tenantId: " t1 ",
-      elementId: "   ",
       status: { $neq: "COMPLETED" },
     },
     sort: [{ field: "lastUpdatedDate", order: "ASC" }],
@@ -1850,6 +2013,298 @@ test("spec-coverage guard: searchAgentInstanceHistoryPage forwards every generat
   assert.deepEqual(Object.keys(seen ?? {}).sort(), [...props].sort());
 });
 
+/** Every property of a generated filter type — fields AND the logical-OR `$or` member — following
+ *  its intersections (`ProcessInstanceFilter = ProcessInstanceFilterFields & { $or? }` →
+ *  `BaseProcessInstanceFilterFields & { … }`), so a composite spec filter is enumerated whole. */
+async function generatedFilterProperties(typeName: string): Promise<string[]> {
+  const { readFile } = await import("node:fs/promises");
+  const entry = new URL(import.meta.resolve("@nanobpm/engine-wasm/readmodel-types"));
+  const source = await readFile(new URL("./types.gen.d.ts", entry), "utf8");
+  const collect = (name: string): string[] => {
+    const head = `export type ${name} = `;
+    const start = source.indexOf(head);
+    assert.notEqual(start, -1, `generated type ${name} not found`);
+    const decl = source.slice(start + head.length, source.indexOf("\n};", start));
+    const bases = [...decl.matchAll(/^(\w+) & /gm)].map((m) => m[1] ?? "");
+    const own = [...decl.matchAll(/^ {4}([\w$]+)\?:/gm)].map((m) => m[1] ?? "");
+    return [...bases.flatMap(collect), ...own];
+  };
+  const props = [...new Set(collect(typeName))];
+  assert.ok(props.length > 0, `generated type ${typeName} has no properties`);
+  return props;
+}
+
+// Spec-coverage guard (issue #636): every other search forwards every generated filter property
+// too — no hand-picked selector list can fall behind the spec. The table is pinned to the WHOLE
+// `search*Page` surface by the exhaustiveness test below, so a new paged search cannot skip it.
+const SPEC_COVERAGE_CASES = [
+  {
+    op: "searchProcessInstancesPage",
+    typeName: "ProcessInstanceFilter",
+    expected: ["processDefinitionKey", "startDate", "hasIncident", "parentProcessInstanceKey", "$or"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchProcessInstancesPage({ filter }),
+  },
+  {
+    op: "searchUserTasksPage",
+    typeName: "UserTaskFilter",
+    expected: ["assignee", "candidateGroup", "dueDate", "processInstanceKey", "$or"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchUserTasksPage({ filter }),
+  },
+  {
+    op: "searchVariablesPage",
+    typeName: "VariableFilter",
+    expected: ["name", "value", "scopeKey", "isTruncated"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchVariablesPage({ filter }),
+  },
+  {
+    op: "searchElementInstancesPage",
+    typeName: "ElementInstanceFilter",
+    expected: ["processInstanceKey", "elementId", "state", "type", "hasIncident", "$or"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchElementInstancesPage({ filter }),
+  },
+  {
+    op: "searchElementInstanceWaitStatesPage",
+    typeName: "ElementInstanceWaitStateFilter",
+    expected: ["processInstanceKey", "elementId", "waitStateType", "rootProcessInstanceKey"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchElementInstanceWaitStatesPage({ filter }),
+  },
+  {
+    op: "searchIncidentsPage",
+    typeName: "IncidentFilter",
+    expected: ["processInstanceKey", "state", "errorType", "jobKey", "creationTime"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchIncidentsPage({ filter }),
+  },
+  {
+    op: "searchJobsPage",
+    typeName: "JobFilter",
+    expected: ["processInstanceKey", "state", "type", "elementId", "worker", "kind", "deadline"],
+    run: (engine: SdkEngineClient, filter: Record<string, unknown>) =>
+      engine.searchJobsPage({ filter }),
+  },
+] as const;
+
+/** The paged searches whose filter is covered by a dedicated agent spec-coverage test above. */
+const AGENT_SPEC_COVERED = ["searchAgentInstancesPage", "searchAgentInstanceHistoryPage"];
+
+test("spec-coverage guard covers EVERY paged search operation on EngineClient (#636)", () => {
+  const paged = ENGINE_CLIENT_METHODS.filter((m) => /^search\w*Page$/.test(m)).sort();
+  const covered = [...SPEC_COVERAGE_CASES.map((c) => c.op), ...AGENT_SPEC_COVERED].sort();
+  assert.deepEqual(covered, paged, "add the new search*Page operation to SPEC_COVERAGE_CASES");
+  // …and every non-paged search has its paged twin, so none can stay on a hand-written filter.
+  for (const m of ENGINE_CLIENT_METHODS.filter((n) => /^search\w*s$/.test(n))) {
+    assert.ok(paged.some((p) => p === `${m}Page`), `${m} has a ${m}Page twin`);
+  }
+});
+
+for (const { op, typeName, expected, run } of SPEC_COVERAGE_CASES) {
+  test(`spec-coverage guard: ${op} forwards every generated ${typeName} property (#636)`, async () => {
+    const props = await generatedFilterProperties(typeName);
+    for (const e of expected) assert.ok(props.includes(e), `spec filter lists ${e}`);
+    let seen: Record<string, unknown> | undefined;
+    const capture = async (input: { filter?: Record<string, unknown> }) => {
+      seen = input.filter;
+      return { items: [] };
+    };
+    const engine = new SdkEngineClient(
+      fakeSdkClient({
+        searchProcessInstances: capture,
+        searchUserTasks: capture,
+        searchVariables: capture,
+        searchElementInstances: capture,
+        searchElementInstanceWaitStates: capture,
+        searchIncidents: capture,
+        searchJobs: capture,
+      }),
+    );
+    // `$or` (issue #732) carries alternative groups of nested FIELD filters; every other property
+    // gets an advanced-operator value. The whole filter must reach the wire verbatim.
+    const fields = props.filter((p) => p !== "$or");
+    const filter: Record<string, unknown> = Object.fromEntries(fields.map((p) => [p, { $exists: true }]));
+    if (props.includes("$or")) {
+      filter.$or = [
+        Object.fromEntries(fields.map((p) => [p, { $exists: true }])),
+        { [fields[0] ?? ""]: { $exists: false } },
+      ];
+    }
+    await run(engine, filter);
+    assert.deepEqual(Object.keys(seen ?? {}).sort(), [...props].sort());
+    assert.deepEqual(seen, filter, `${op} forwards the filter (including any $or groups) verbatim`);
+  });
+}
+
+test("search*Page forward sort and page and return the engine page info (#636)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const page = { totalItems: 9, hasMoreTotalItems: true, startCursor: "s", endCursor: "e" };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchProcessInstances: async (input) => {
+        seen.push(input);
+        return { items: [{ processInstanceKey: "1", state: "ACTIVE" }], page };
+      },
+      searchUserTasks: async (input) => {
+        seen.push(input);
+        return { items: [{ userTaskKey: "2" }], page };
+      },
+      searchVariables: async (input) => {
+        seen.push(input);
+        return {
+          items: [{ variableKey: "3", name: "x", value: "1", processInstanceKey: "1" }],
+          page,
+        };
+      },
+    }),
+  );
+  const pi = await engine.searchProcessInstancesPage({
+    filter: { state: { $in: ["ACTIVE", "COMPLETED"] }, startDate: { $gte: "2026-01-01T00:00:00Z" } },
+    sort: [{ field: "startDate", order: "DESC" }],
+    page: { limit: 5, after: "c0" },
+  });
+  const ut = await engine.searchUserTasksPage({
+    filter: { state: "CREATED", assignee: { $in: ["a", "b"] } },
+    page: { limit: 1 },
+  });
+  const vars = await engine.searchVariablesPage({ filter: { name: { $like: "pr*" } }, page: { from: 2 } });
+  assert.deepEqual(seen, [
+    {
+      filter: { state: { $in: ["ACTIVE", "COMPLETED"] }, startDate: { $gte: "2026-01-01T00:00:00Z" } },
+      sort: [{ field: "startDate", order: "DESC" }],
+      page: { limit: 5, after: "c0" },
+    },
+    { filter: { state: "CREATED", assignee: { $in: ["a", "b"] } }, page: { limit: 1 } },
+    { filter: { name: { $like: "pr*" } }, page: { from: 2 } },
+  ]);
+  for (const out of [pi, ut, vars]) {
+    assert.deepEqual(out.page, page);
+    assert.equal(out.items.length, 1);
+  }
+});
+
+test("job/incident/element-instance/wait-state search*Page forward sort and page and return the engine page info (#636)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const page = { totalItems: 7, hasMoreTotalItems: false, startCursor: "s", endCursor: "e" };
+  const reply = (item: Record<string, unknown>) => async (input: Record<string, unknown>) => {
+    seen.push(input);
+    return { items: [item], page };
+  };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchJobs: reply({ jobKey: "1", type: "t", state: "CREATED", processInstanceKey: "9" }),
+      searchIncidents: reply({ incidentKey: "2", processInstanceKey: "9", state: "ACTIVE" }),
+      searchElementInstances: reply({ elementInstanceKey: "3", processInstanceKey: "9", elementId: "a", state: "ACTIVE" }),
+      searchElementInstanceWaitStates: reply({
+        elementInstanceKey: "4",
+        processInstanceKey: "9",
+        elementId: "a",
+        waitStateType: "JOB",
+        details: { jobType: "t" },
+      }),
+    }),
+  );
+  const jobs = await engine.searchJobsPage({
+    filter: { state: { $in: ["CREATED", "FAILED"] }, retries: { $lte: 0 } },
+    sort: [{ field: "deadline", order: "ASC" }],
+    page: { limit: 3, after: "c0" },
+  });
+  const incidents = await engine.searchIncidentsPage({
+    filter: { errorType: "JOB_NO_RETRIES" },
+    sort: [{ field: "creationTime", order: "DESC" }],
+    page: { from: 1 },
+  });
+  const elements = await engine.searchElementInstancesPage({
+    filter: { $or: [{ elementId: "a" }, { type: "USER_TASK" }] },
+    page: { limit: 2 },
+  });
+  const waits = await engine.searchElementInstanceWaitStatesPage({
+    filter: { waitStateType: { $in: ["JOB", "MESSAGE"] } },
+    page: { limit: 4 },
+  });
+  assert.deepEqual(seen, [
+    {
+      filter: { state: { $in: ["CREATED", "FAILED"] }, retries: { $lte: 0 } },
+      sort: [{ field: "deadline", order: "ASC" }],
+      page: { limit: 3, after: "c0" },
+    },
+    { filter: { errorType: "JOB_NO_RETRIES" }, sort: [{ field: "creationTime", order: "DESC" }], page: { from: 1 } },
+    { filter: { $or: [{ elementId: "a" }, { type: "USER_TASK" }] }, page: { limit: 2 } },
+    { filter: { waitStateType: { $in: ["JOB", "MESSAGE"] } }, page: { limit: 4 } },
+  ]);
+  for (const out of [jobs, incidents, elements, waits]) {
+    assert.deepEqual(out.page, page);
+    assert.equal(out.items.length, 1);
+  }
+  // The non-paged reads are exactly the first page's items, through the same request builder.
+  assert.deepEqual(await engine.searchJobs({ type: " t " }), jobs.items);
+  assert.deepEqual(seen.at(-1), { filter: { type: "t" } }, "a legacy bare-string selector is still trimmed");
+});
+
+test("job/incident/element-instance/wait-state searches reject blank legacy selectors and out-of-floor wait types (#636, #725)", async () => {
+  let calls = 0;
+  const count = async () => {
+    calls++;
+    return { items: [] };
+  };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchJobs: count,
+      searchIncidents: count,
+      searchElementInstances: count,
+      searchElementInstanceWaitStates: count,
+    }),
+  );
+  await assert.rejects(engine.searchJobs({ worker: "  " }), SearchFilterValidationError);
+  await assert.rejects(engine.searchJobsPage({ filter: { processInstanceKey: "" } }), SearchFilterValidationError);
+  await assert.rejects(engine.searchIncidentsPage({ filter: { processInstanceKey: " " } }), SearchFilterValidationError);
+  await assert.rejects(engine.searchElementInstances({ elementId: " " }), SearchFilterValidationError);
+  await assert.rejects(engine.searchElementInstanceWaitStates({ processInstanceKey: "" }), SearchFilterValidationError);
+  // The deployed floor is enforced under every operator that names a type, not just a bare value.
+  const outOfFloor: WaitStateTypeFilterProperty[] = ["TIMER", { $eq: "SIGNAL" }, { $neq: "CONDITION" }, { $in: ["JOB", "TIMER"] }];
+  for (const waitStateType of outOfFloor) {
+    await assert.rejects(
+      engine.searchElementInstanceWaitStatesPage({ filter: { waitStateType } }),
+      UnsupportedWaitStateTypeError,
+    );
+  }
+  assert.equal(calls, 0, "a rejected request never reaches the engine");
+  await engine.searchElementInstanceWaitStatesPage({ filter: { waitStateType: { $in: ["JOB", "USER_TASK"] } } });
+  assert.equal(calls, 1, "an in-floor advanced selector is forwarded");
+});
+
+test("searchProcessInstances: legacy processInstanceKeys → $in with a capped page; blank selectors rejected (#636, #725)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchProcessInstances: async (input) => {
+        seen.push(input);
+        return { items: [] };
+      },
+    }),
+  );
+  await engine.searchProcessInstances({
+    processInstanceKeys: [" 1 ", "2"],
+    rootProcessInstanceKey: " 9 ",
+  });
+  await assert.rejects(engine.searchProcessInstances({ processInstanceKeys: ["  "] }), SearchFilterValidationError);
+  await assert.rejects(
+    engine.searchProcessInstances({ processInstanceKeys: ["1"], processDefinitionId: "   " }),
+    SearchFilterValidationError,
+  );
+  await engine.searchProcessInstancesPage({ filter: { processInstanceKeys: ["1"] }, page: { limit: 50 } });
+  assert.deepEqual(seen, [
+    { filter: { processInstanceKey: { $in: ["1", "2"] }, rootProcessInstanceKey: "9" }, page: { limit: 2 } },
+    { filter: { processInstanceKey: { $in: ["1"] } }, page: { limit: 50 } },
+  ]);
+  await assert.rejects(
+    engine.searchProcessInstances({ processInstanceKeys: ["1"], processInstanceKey: "2" }),
+    TypeError,
+  );
+});
+
 test("agent search filters: a generated string filter is forwarded verbatim, so bare and $eq forms agree (#637 review)", async () => {
   const seen: Record<string, unknown>[] = [];
   const client = fakeSdkClient({
@@ -1871,10 +2326,15 @@ test("agent search filters: a generated string filter is forwarded verbatim, so 
     { tenantId: "t1" },
     { tenantId: { $eq: "t1" } },
   ]);
-  // The legacy selectors keep their historical trim/drop-blank presence rule.
+  // The legacy selectors are trimmed; a blank one is rejected, never dropped (#725).
   seen.length = 0;
-  await engine.searchAgentInstancesPage({ filter: { processInstanceKey: " 42 ", elementId: "  " } });
+  await engine.searchAgentInstancesPage({ filter: { processInstanceKey: " 42 " } });
   assert.deepEqual(seen, [{ processInstanceKey: "42" }]);
+  await assert.rejects(
+    engine.searchAgentInstancesPage({ filter: { processInstanceKey: "42", elementId: "  " } }),
+    SearchFilterValidationError,
+  );
+  assert.equal(seen.length, 1);
 });
 
 // Retry-later (issue #696): fail with back-off, keeping the job's current retries.
@@ -1883,7 +2343,7 @@ function retryLaterJob(
   variables: Record<string, unknown>,
   sink: { body?: RetryLaterFailBody },
   elementInstanceKey: string | null = "77",
-): NanoSdkActivatedJob {
+): OcaActivatedJob {
   return {
     jobKey: "j1",
     retries: 3,
@@ -1959,12 +2419,12 @@ test("registerWorker fails a RetryLaterError normally when the transport may dro
   assert.deepEqual(sink.body, { errorMessage: "rate limited" }, "no hot loop: a plain retry-consuming failure");
 });
 
-test("createNanoSdkEngineClient enables retry-later back-off only on the REST transport (or explicit opt-in)", async () => {
+test("createOcaEngineClient enables retry-later back-off only on the REST transport (or explicit opt-in)", async () => {
   for (const [transport, retryBackOff, expectBackOff] of [
-    ["rest", undefined, true], ["auto", undefined, false], ["falcon", undefined, false], [undefined, undefined, false], ["auto", true, true],
+    ["rest", undefined, true], ["REST", undefined, true], [" rest ", undefined, true], ["auto", undefined, false], ["falcon", undefined, false], [undefined, undefined, false], ["auto", true, true],
   ] as const) {
     const client = fakeSdkClient({ async createElementInstanceVariables() { return {}; } });
-    const engine = await createNanoSdkEngineClient({
+    const engine = await createOcaEngineClient({
       restAddress: "http://x", client, ...(transport ? { transport } : {}), ...(retryBackOff === undefined ? {} : { retryBackOff }),
     });
     await engine.registerWorker("svc", () => {
@@ -1995,4 +2455,505 @@ test("registerWorker hides the internal retry-later variable from handler variab
   job.complete = async () => "ok";
   await client.workers[0].dispatch(job);
   assert.deepEqual(seen, [{ keep: 1 }]);
+});
+
+test("searchVariables with a userTaskKey reads the task's effective variables (#704)", async () => {
+  const seen: unknown[] = [];
+  const client = fakeSdkClient({
+    async searchVariables() {
+      throw new Error("a task-scoped read must not fall back to the flat variables search");
+    },
+    async searchUserTaskEffectiveVariables(input, consistency) {
+      seen.push(input, consistency);
+      return {
+        items: [
+          { variableKey: "1", name: "top", value: "1", scopeKey: "3", processInstanceKey: "3", isTruncated: false },
+          { variableKey: "2", name: "label", value: "\"A\"", scopeKey: "6", processInstanceKey: "3", isTruncated: false },
+          { variableKey: "9", name: "stray", value: "0", scopeKey: "99", processInstanceKey: "99", isTruncated: false },
+        ],
+      };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  const rows = await engine.searchVariables({ processInstanceKey: "3", userTaskKey: "11" });
+  assert.deepEqual(seen, [{ userTaskKey: "11", page: { from: 0, limit: 100 } }, { consistency: { waitUpToMs: 0 } }]);
+  assert.deepEqual(rows.map((r) => [r.name, r.scopeKey]), [["top", "3"], ["label", "6"]]);
+  seen.length = 0;
+  await engine.searchVariables({ userTaskKey: "11", name: "label" });
+  assert.deepEqual(seen[0], { userTaskKey: "11", filter: { name: "label" }, page: { from: 0, limit: 100 } });
+});
+
+test("effective-variables read walks every offset page (#704)", async () => {
+  const pages: unknown[] = [];
+  const rows = Array.from({ length: 205 }, (_, i) => ({
+    variableKey: String(i + 1), name: `v${i}`, value: "1", scopeKey: "3", processInstanceKey: "3", isTruncated: false,
+  }));
+  const client = fakeSdkClient({
+    async searchUserTaskEffectiveVariables(input) {
+      const from = typeof input.page?.from === "number" ? input.page.from : 0;
+      const limit = typeof input.page?.limit === "number" ? input.page.limit : 0;
+      const page = { from, limit };
+      pages.push(page);
+      return { items: rows.slice(page.from, page.from + page.limit), page: { totalItems: rows.length } };
+    },
+  });
+  const out = await new SdkEngineClient(client).searchVariables({ userTaskKey: "11" });
+  assert.equal(out.length, 205);
+  assert.deepEqual(pages, [{ from: 0, limit: 100 }, { from: 100, limit: 100 }, { from: 200, limit: 100 }]);
+});
+
+for (const status of [501, 404]) {
+  test(`effective-variables ${status} falls back to the flat process-instance search (#704)`, async () => {
+    const flat: unknown[] = [];
+    const client = fakeSdkClient({
+      async searchUserTaskEffectiveVariables() {
+        throw Object.assign(new Error("not implemented"), { status });
+      },
+      async searchVariables(input) {
+        flat.push(input);
+        return { items: [{ variableKey: "1", name: "top", value: "1", scopeKey: "3", processInstanceKey: "3", isTruncated: false }] };
+      },
+    });
+    const engine = new SdkEngineClient(client);
+    const rows = await engine.searchVariables({ processInstanceKey: "3", userTaskKey: "11" });
+    assert.deepEqual(rows.map((r) => r.name), ["top"]);
+    assert.deepEqual(flat, [{ filter: { processInstanceKey: "3", scopeKey: "3" } }]);
+    // No instance to bound the fallback: fail closed rather than list every instance's variables.
+    assert.deepEqual(await engine.searchVariables({ userTaskKey: "11" }), []);
+    assert.equal(flat.length, 1);
+  });
+}
+
+test("effective-variables errors other than 501/404 propagate (#704)", async () => {
+  const client = fakeSdkClient({
+    async searchUserTaskEffectiveVariables() {
+      throw Object.assign(new Error("boom"), { status: 500 });
+    },
+  });
+  await assert.rejects(new SdkEngineClient(client).searchVariables({ processInstanceKey: "3", userTaskKey: "11" }), /boom/);
+});
+
+test("userTaskSearchRequest forwards the exact-match `name` filter verbatim (blank and padded)", () => {
+  assert.deepEqual(userTaskSearchRequest({ filter: { name: "" } }).filter, { name: "" });
+  assert.deepEqual(userTaskSearchRequest({ filter: { name: "  Review  " } }).filter, { name: "  Review  " });
+});
+
+test("legacy trimming is scoped per operation: exact-match selectors outside it are forwarded verbatim (#721 review)", () => {
+  // Agent search: processDefinitionId is an exact string filter, never trimmed or widened.
+  assert.deepEqual(agentInstanceSearchRequest({ filter: { processDefinitionId: "" } }).filter, { processDefinitionId: "" });
+  assert.deepEqual(agentInstanceSearchRequest({ filter: { processDefinitionId: " p " } }).filter, { processDefinitionId: " p " });
+  // User-task search: elementId is exact; only the process-instance linkage keys keep the legacy rule.
+  assert.deepEqual(userTaskSearchRequest({ filter: { elementId: "" } }).filter, { elementId: "" });
+  assert.deepEqual(userTaskSearchRequest({ filter: { elementId: " t " } }).filter, { elementId: " t " });
+  assert.deepEqual(
+    userTaskSearchRequest({ filter: { processInstanceKey: " 1 ", parentProcessInstanceKey: " 3 " } }).filter,
+    { processInstanceKey: "1", parentProcessInstanceKey: "3" },
+  );
+  // Process-instance search keeps its legacy processDefinitionId and linkage-key trimming.
+  assert.deepEqual(
+    processInstanceSearchRequest({ filter: { processDefinitionId: " p ", parentProcessInstanceKey: " 2 " } }).filter,
+    { processDefinitionId: "p", parentProcessInstanceKey: "2" },
+  );
+});
+
+test("variableSearchRequest trims a padded legacy `name` selector", () => {
+  assert.deepEqual(variableSearchRequest({ filter: { name: "  total " } }).filter, { name: "total" });
+});
+
+// Issue #725: a blank legacy key/id selector fails closed (400) — it is never dropped/widened into
+// "no filter". One case per search family, for every legacy selector, both "" and whitespace.
+const BLANK_SELECTOR_FAMILIES: ReadonlyArray<{ family: string; fields: readonly string[]; build: (filter: Record<string, unknown>) => unknown }> = [
+  { family: "searchAgentInstances", fields: ["processInstanceKey", "rootProcessInstanceKey", "elementInstanceKey", "status", "elementId"], build: (filter) => agentInstanceSearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+  { family: "searchAgentHistory", fields: ["processInstanceKey", "rootProcessInstanceKey", "elementInstanceKey", "elementId", "role"], build: (filter) => agentHistorySearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+  { family: "searchUserTasks", fields: ["processInstanceKey", "parentProcessInstanceKey", "rootProcessInstanceKey"], build: (filter) => userTaskSearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+  { family: "searchProcessInstances", fields: ["processInstanceKey", "parentProcessInstanceKey", "rootProcessInstanceKey", "processDefinitionId"], build: (filter) => processInstanceSearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+  { family: "searchVariables", fields: ["processInstanceKey", "scopeKey", "name"], build: (filter) => variableSearchRequest(JSON.parse(JSON.stringify({ filter }))) },
+];
+
+for (const { family, fields, build } of BLANK_SELECTOR_FAMILIES) {
+  test(`${family} rejects a blank legacy selector with a 400 SearchFilterValidationError (#725)`, () => {
+    for (const field of fields) {
+      for (const blank of ["", "   "]) {
+        assert.throws(
+          () => build({ [field]: blank }),
+          (e: unknown) =>
+            e instanceof SearchFilterValidationError && e.status === 400 && e.field === field && e.message.includes(family),
+          `${family}.${field}=${JSON.stringify(blank)}`,
+        );
+      }
+    }
+  });
+}
+
+test("searchProcessInstances rejects a blank `processInstanceKeys` entry instead of dropping it (#725)", () => {
+  for (const keys of [[""], [" "], ["1", "  "]]) {
+    assert.throws(
+      () => processInstanceSearchRequest({ filter: { processInstanceKeys: keys } }),
+      (e: unknown) => e instanceof SearchFilterValidationError && e.field === "processInstanceKeys",
+    );
+  }
+  assert.deepEqual(processInstanceSearchRequest({ filter: { processInstanceKeys: [] } }).filter, {});
+});
+
+test("splitUserTaskVariableFilter rejects a blank userTaskKey or blank combined selector (#725)", () => {
+  assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: " " }), SearchFilterValidationError);
+  for (const field of ["processInstanceKey", "scopeKey", "name"]) {
+    assert.throws(
+      () => splitUserTaskVariableFilter(JSON.parse(JSON.stringify({ userTaskKey: "11", [field]: "  " }))),
+      (e: unknown) => e instanceof SearchFilterValidationError && e.field === field,
+    );
+  }
+});
+
+test("SdkEngineClient searches reject a blank selector without calling the engine (#725)", async () => {
+  let calls = 0;
+  const client = fakeSdkClient({
+    async searchUserTasks() { calls++; return { items: [] }; },
+    async searchProcessInstances() { calls++; return { items: [] }; },
+  });
+  const engine = new SdkEngineClient(client);
+  await assert.rejects(engine.searchUserTasksPage({ filter: { processInstanceKey: "" } }), SearchFilterValidationError);
+  await assert.rejects(engine.searchProcessInstances({ processInstanceKeys: [" "] }), SearchFilterValidationError);
+  assert.equal(calls, 0);
+});
+
+test("splitUserTaskVariableFilter keeps userTaskKey off the generated filter and rejects selectors it cannot honour (#704, #636)", () => {
+  assert.deepEqual(splitUserTaskVariableFilter({ name: { $like: "a*" } }), {
+    taskKey: undefined,
+    filter: { name: { $like: "a*" } },
+  });
+  assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "  ", scopeKey: "3" }), SearchFilterValidationError);
+  const split = splitUserTaskVariableFilter({ userTaskKey: "11", processInstanceKey: "3", name: " label " });
+  assert.equal(split.taskKey, "11");
+  assert.equal(split.processInstanceKey, "3");
+  assert.equal(split.name, "label");
+  assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "11", name: { $like: "a*" } }), /plain-string `name`/);
+  assert.throws(() => splitUserTaskVariableFilter({ userTaskKey: "11", value: "1" }), /cannot be combined with value/);
+});
+
+test("close() does not re-await a worker whose unsubscribe is already draining (issue #449 self-stop)", async () => {
+  // A handler that awaits app.stop() keeps its worker's graceful stop pending; the module's bounded
+  // unsubscribe owns that wait. close() must not await the same draining worker a second time, or
+  // the self-stopping handler deadlocks teardown outside the settlement deadline.
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let gracefulStops = 0;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          gracefulStops++;
+          return draining;
+        },
+      };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  const sub = await engine.registerWorker("svc", () => ({}));
+  const unsubscribing = sub.unsubscribe();
+  const closed = await Promise.race([
+    engine.close().then(() => "closed"),
+    new Promise((resolve) => setTimeout(() => resolve("hung"), 200)),
+  ]);
+  assert.equal(closed, "closed");
+  assert.equal(gracefulStops, 1);
+  release();
+  await unsubscribing;
+});
+
+test("close() skips a worker unsubscribed while it was draining an earlier one (issue #449 self-stop)", async () => {
+  let releaseFirst!: () => void;
+  const firstDrain = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondDrain = new Promise<void>(() => {}); // owned by unsubscribe; never re-awaited by close()
+  const stops: number[] = [];
+  let n = 0;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      const id = n++;
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          stops.push(id);
+          return id === 0 ? firstDrain : secondDrain;
+        },
+      };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("a", () => ({}));
+  const second = await engine.registerWorker("b", () => ({}));
+  const closing = engine.close().then(() => "closed");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  void second.unsubscribe(); // ownership of worker b's drain transfers to unsubscribe()
+  releaseFirst();
+  const closed = await Promise.race([closing, new Promise((resolve) => setTimeout(() => resolve("hung"), 200))]);
+  assert.equal(closed, "closed");
+  assert.deepEqual(stops, [0, 1]);
+});
+
+test("a concurrent close() shares the in-flight shutdown instead of closing the transport under a drain (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let transportClosed = false;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return { start() {}, stop() {}, stopGracefully: () => draining };
+    },
+    close() {
+      transportClosed = true;
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", () => ({}));
+  const first = engine.close();
+  const second = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(transportClosed, false, "no close may close the transport while a close-owned drain is pending");
+  release();
+  await Promise.all([first, second]);
+  assert.equal(transportClosed, true);
+});
+
+test("a close() re-entered synchronously from a worker drain shares the shutdown (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let transportClosed = false;
+  let engine!: SdkEngineClient;
+  let reentered: Promise<void> | undefined;
+  const client = fakeSdkClient({
+    createJobWorker() {
+      return {
+        start() {},
+        stop() {},
+        stopGracefully: () => {
+          reentered = engine.close(); // synchronous re-entry before the outer close() returned
+          return draining;
+        },
+      };
+    },
+    close() {
+      transportClosed = true;
+    },
+  });
+  engine = new SdkEngineClient(client);
+  await engine.registerWorker("svc", () => ({}));
+  const first = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(transportClosed, false, "a re-entered close() must not close the transport under the drain");
+  release();
+  await Promise.all([first, reentered]);
+  assert.equal(transportClosed, true);
+});
+
+test("close() also drains a worker registered while an earlier drain was pending (issue #449)", async () => {
+  let release!: () => void;
+  const draining = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const stops: number[] = [];
+  let n = 0;
+  let stoppedBeforeTransportClose: number[] = [];
+  const client = fakeSdkClient({
+    createJobWorker() {
+      const id = n++;
+      return {
+        start() {},
+        stop() {},
+        stopGracefully() {
+          stops.push(id);
+          return id === 0 ? draining : Promise.resolve();
+        },
+      };
+    },
+    close() {
+      stoppedBeforeTransportClose = [...stops];
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  await engine.registerWorker("a", () => ({}));
+  const closing = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await engine.registerWorker("late", () => ({}));
+  release();
+  await closing;
+  assert.deepEqual(stoppedBeforeTransportClose, [0, 1]);
+});
+
+for (const phase of ["stopAllWorkers", "close"] as const) {
+  test(`registerWorker() is rejected once close() reaches the final ${phase}() await (issue #449)`, async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached!: () => void;
+    const atPhase = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let created = 0;
+    const block = () => {
+      reached();
+      return blocked;
+    };
+    const client = fakeSdkClient({
+      createJobWorker() {
+        created++;
+        return { start() {}, stop() {} };
+      },
+      ...(phase === "stopAllWorkers" ? { stopAllWorkers: block } : { close: block }),
+    });
+    const engine = new SdkEngineClient(client);
+    const closing = engine.close();
+    await atPhase;
+    await assert.rejects(engine.registerWorker("late", () => ({})), /closing|closed/);
+    assert.equal(created, 0, "no SDK worker may be created once shutdown is sealed");
+    release();
+    await closing;
+  });
+}
+
+// A handler awaiting its own shutdown (app.stop() → engine.close()) keeps the drain that close()
+// awaits pending — through a per-worker stopGracefully() (external close draining the worker) or the
+// SDK's bulk stopAllWorkers() (worker already unsubscribed). Both must fail closed within the
+// settlement deadline instead of deadlocking, leave the transport open, and let a retry finish.
+for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
+  test(`close() bounds a ${via}() drain that waits on a handler awaiting close() (issue #449)`, async () => {
+    let engine!: SdkEngineClient;
+    let handlerJoin: Promise<unknown> | undefined;
+    let drainCalls = 0;
+    // The "handler": joins close() and only lets the drain finish once its close() call settled.
+    const drain = () => {
+      drainCalls++;
+      if (drainCalls > 1) return Promise.resolve(); // the handler is gone on retry
+      handlerJoin ??= engine.close().then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+      return handlerJoin.then(() => undefined);
+    };
+    let transportClosed = false;
+    const client = fakeSdkClient({
+      createJobWorker() {
+        return via === "stopGracefully"
+          ? { start() {}, stop() {}, stopGracefully: drain }
+          : { start() {}, stop() {} };
+      },
+      ...(via === "stopAllWorkers" ? { stopAllWorkers: drain } : {}),
+      close() {
+        transportClosed = true;
+      },
+    });
+    engine = new SdkEngineClient(client, () => {}, { settleTimeoutMs: 30 });
+    await engine.registerWorker("svc", () => ({}));
+    const outcome = await Promise.race([
+      engine.close().then(() => "closed", (e: unknown) => e),
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 500)),
+    ]);
+    assert.ok(outcome instanceof WorkerSettlementError, `expected a settlement error, got ${String(outcome)}`);
+    assert.ok((await handlerJoin) instanceof WorkerSettlementError, "the self-stopping handler is released too");
+    assert.equal(transportClosed, false, "the transport stays open while the handler may still use it");
+    await engine.close(); // retry: the drain has settled, so shutdown completes
+    assert.equal(transportClosed, true);
+  });
+}
+
+// A close() retry after a timed-out first close must not forget the outstanding drain: the worker
+// left the live set when the first close started draining it, so a fresh drain would find nothing
+// and close the transport/data layer under a still-running handler (issue #449).
+for (const via of ["stopGracefully", "stopAllWorkers"] as const) {
+  test(`a close() retry awaits the timed-out ${via}() drain before closing the transport (issue #449)`, async () => {
+    let finishHandler!: () => void;
+    const handlerRunning = new Promise<void>((resolve) => {
+      finishHandler = resolve;
+    });
+    let handlerDone = false;
+    void handlerRunning.then(() => {
+      handlerDone = true;
+    });
+    const drain = () => handlerRunning;
+    let closedWhileHandlerRunning: boolean | undefined;
+    const client = fakeSdkClient({
+      createJobWorker() {
+        return via === "stopGracefully"
+          ? { start() {}, stop() {}, stopGracefully: drain }
+          : { start() {}, stop() {} };
+      },
+      ...(via === "stopAllWorkers" ? { stopAllWorkers: drain } : {}),
+      close() {
+        closedWhileHandlerRunning = !handlerDone;
+      },
+    });
+    const engine = new SdkEngineClient(client, () => {}, { settleTimeoutMs: 20 });
+    await engine.registerWorker("svc", () => ({}));
+    await assert.rejects(engine.close(), WorkerSettlementError);
+    const retry = engine.close().then(() => "closed", (e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(closedWhileHandlerRunning, undefined, "the retry must not close while the handler runs");
+    finishHandler();
+    // The retry may itself time out first; keep retrying until the drain is observed settled.
+    let outcome = await retry;
+    while (outcome !== "closed") outcome = await engine.close().then(() => "closed", (e: unknown) => e);
+    assert.equal(closedWhileHandlerRunning, false, "the transport closes only after the handler finished");
+  });
+}
+
+test("PROCESS_INSTANCE_STATES is frozen so consumers cannot mutate runtime validation", () => {
+  assert.equal(Object.isFrozen(PROCESS_INSTANCE_STATES), true);
+  assert.throws(() => Reflect.apply(Array.prototype.pop, PROCESS_INSTANCE_STATES, []), TypeError);
+});
+
+test("searchAgentInstancesPage reports responseBytes over every metered response, retries included, isolated per call (#749)", async () => {
+  const sizes = new Map<string, number[]>([["a", [10, 32]], ["b", [5]]]);
+  const hook: HttpResponseMetrics[] = [];
+  const wire = measuringFetch(async (input) => {
+    const u = String(input);
+    return new Response("{}", { status: 200, headers: { "content-length": u.endsWith("/1") ? "32" : u.endsWith("/0") ? "10" : "5" } });
+  }, (m) => hook.push(m));
+  const client = fakeSdkClient({
+    searchAgentInstances: async (input) => {
+      const tenant = String(isRecord(input.filter) ? input.filter.tenantId : "");
+      // Tenant "a" retries once (two responses); "b" answers in one.
+      const n = sizes.get(tenant)?.length ?? 0;
+      for (let i = 0; i < n; i++) {
+        await new Promise((r) => setTimeout(r, 1));
+        await wire(tenant === "a" ? `http://x/${i}` : "http://x/b", { method: "post" });
+      }
+      return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } };
+    },
+  });
+  const engine = new SdkEngineClient(client);
+  const [a, b] = await Promise.all([
+    engine.searchAgentInstancesPage({ filter: { tenantId: "a" } }),
+    engine.searchAgentInstancesPage({ filter: { tenantId: "b" } }),
+  ]);
+  assert.equal(a.responseBytes, 42);
+  assert.equal(b.responseBytes, 5);
+  assert.equal(hook.length, 3);
+  assert.deepEqual(hook.find((m) => m.url === "http://x/b"), { method: "POST", url: "http://x/b", status: 200, bytes: 5 });
+});
+
+test("searchAgentInstancesPage omits responseBytes when the transport is not metered (#749)", async () => {
+  const engine = new SdkEngineClient(fakeSdkClient());
+  const out = await engine.searchAgentInstancesPage();
+  assert.equal("responseBytes" in out, false);
+});
+
+test("jobSearchRequest forwards an explicit null on spec-nullable selectors (deadline/isDenied), drops it elsewhere (#636)", () => {
+  // `deadline: null` selects jobs WITHOUT a deadline — dropping it would widen into "every job".
+  assert.deepEqual(jobSearchRequest({ filter: { deadline: null, isDenied: null } }).filter, { deadline: null, isDenied: null });
+  // A null on a non-nullable selector stays "unset" (dropped), as before.
+  assert.deepEqual(
+    jobSearchRequest(JSON.parse('{"filter":{"type":null,"worker":null,"deadline":null}}')).filter,
+    { deadline: null },
+  );
 });

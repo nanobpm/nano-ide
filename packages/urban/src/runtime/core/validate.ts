@@ -11,7 +11,14 @@
 import schema from "@nanobpm/nano-app-schema/schema" with { type: "json" };
 import { isRecord } from "./guards.ts";
 import { collectPageWidthDefaultIssues } from "./page-layout.ts";
-import { BIND_MODES, NETWORK_KEYS, isBindMode, isConfiguredStatusSelector } from "./manifest.ts";
+import {
+  AGENTIC_KEYS,
+  AGENTIC_MODES,
+  BIND_MODES,
+  NETWORK_KEYS,
+  isAgenticMode,
+  isBindMode,
+  isConfiguredStatusSelector } from "./manifest.ts";
 import type { AppManifest } from "./manifest.ts";
 import {
   DEFAULT_DERIVED_STATUS_COLUMN,
@@ -65,6 +72,9 @@ export function collectManifestIssues(m: unknown): ValidationIssue[] {
   // (NetworkConfig) lives in manifest.ts — mirrored like the `api` binding (ADR 0058),
   // never via a `declare module` augmentation (CI bans augmenting the schema type).
   allowed.add("network");
+  // `agentic` (issue #768, nano-bpm#2917 gateway exemption) is mirrored the same way until the
+  // published schema ships it; then it flows from `S.properties` and this line goes.
+  allowed.add("agentic");
   if (S.additionalProperties === false) {
     for (const k of Object.keys(obj)) {
       if (!allowed.has(k)) {
@@ -89,6 +99,24 @@ export function collectManifestIssues(m: unknown): ValidationIssue[] {
       for (const k of Object.keys(network)) {
         if (!NETWORK_KEYS.some((known) => known === k)) {
           issues.push({ path: `network.${k}`, message: "unknown key (network additionalProperties: false)" });
+        }
+      }
+    }
+  }
+  if ("agentic" in obj) {
+    const agentic = isRecord(obj.agentic) ? obj.agentic : undefined;
+    if (!agentic) {
+      issues.push({ path: "agentic", message: "must be an object" });
+    } else {
+      if ("mode" in agentic && !isAgenticMode(agentic.mode)) {
+        issues.push({
+          path: "agentic.mode",
+          message: `must be one of: ${AGENTIC_MODES.map((mode) => `"${mode}"`).join(", ")}`,
+        });
+      }
+      for (const k of Object.keys(agentic)) {
+        if (!AGENTIC_KEYS.some((known) => known === k)) {
+          issues.push({ path: `agentic.${k}`, message: "unknown key (agentic additionalProperties: false)" });
         }
       }
     }

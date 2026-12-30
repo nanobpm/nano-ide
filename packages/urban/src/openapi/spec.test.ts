@@ -129,6 +129,25 @@ test("parseSpec still parses JSON (accepted interchange format)", () => {
   assert.equal(parsed.openapi, "3.0.0");
 });
 
+test("parseSpec parses a given spec text once per process, then serves the memo (#720)", () => {
+  // Spy on the underlying JSON parser: a memo miss invokes it, a hit must not.
+  const text = JSON.stringify({ openapi: "3.1.0", info: { title: `memo-${Date.now()}`, version: "1" }, paths: {} });
+  const original = JSON.parse;
+  let calls = 0;
+  JSON.parse = (...args: Parameters<typeof original>) => {
+    if (args[0] === text) calls++;
+    return original(...args);
+  };
+  try {
+    const first = parseSpec(text);
+    const second = parseSpec(text);
+    assert.equal(calls, 1, "the same spec text is parsed only once");
+    assert.deepEqual(second, first);
+  } finally {
+    JSON.parse = original;
+  }
+});
+
 test("collectOperations returns id-bearing ops in stable (path, method) order", () => {
   const ops = collectOperations(doc);
   assert.deepEqual(
@@ -1090,4 +1109,25 @@ test("specCoherenceIssues keeps accumulated findings when an operation-collectin
   assert.ok(rules.includes("operation-without-response"), rules.join(","));
   assert.ok(rules.includes("invalid-spec"), rules.join(","));
   assert.equal(rules.filter((r) => r === "invalid-spec").length, 1, "one throw reported once, not per lint");
+});
+
+// Issue #720: parseSpec is memoised per process by content, so every caller must still get an
+// independent document — a mutation by one caller (or one test-app boot) must never leak into the
+// next parse of the same text.
+test("parseSpec memoises by content but hands each caller an independent copy", () => {
+  const text = "openapi: 3.1.0\ninfo: { title: memo, version: '1' }\npaths:\n  /a:\n    get: { operationId: getA }\n";
+  const first = parseSpec(text);
+  const second = parseSpec(text);
+  assert.deepEqual(second, first);
+  assert.notEqual(second, first, "each call returns its own object");
+  Reflect.set(first, "mutated", true);
+  Reflect.deleteProperty(first, "paths");
+  const third = parseSpec(text);
+  assert.equal(Reflect.get(third, "mutated"), undefined, "a caller's mutation does not leak");
+  assert.ok(Reflect.get(third, "paths"), "a caller's deletion does not leak");
+});
+
+test("parseSpec does not cache a rejected spec", () => {
+  assert.throws(() => parseSpec("42"), /must be an object/);
+  assert.throws(() => parseSpec("42"), /must be an object/);
 });

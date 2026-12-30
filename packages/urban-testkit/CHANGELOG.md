@@ -1,5 +1,287 @@
 # Changelog
 
+## [1.15.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.15.0...@nanobpm/urban-testkit-1.15.1) (2026-12-27)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^1.1.0 to ^1.2.0
+
+## [1.15.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.6...@nanobpm/urban-testkit-1.15.0) (2026-12-23)
+
+
+### Features
+
+* **urban:** generated search types and search*Page for jobs, incidents, element instances, wait states ([#796](https://github.com/nanobpm/nano-ide/issues/796)) ([e2c25f3](https://github.com/nanobpm/nano-ide/commit/e2c25f3c1584d60bde1b937ae01ee2cb1dc9bd01))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^1.0.0 to ^1.1.0
+
+## [1.14.6](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.5...@nanobpm/urban-testkit-1.14.6) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.113.2 to ^1.0.0
+
+## [1.14.5](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.4...@nanobpm/urban-testkit-1.14.5) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.113.1 to ^0.113.2
+
+## [1.14.4](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.3...@nanobpm/urban-testkit-1.14.4) (2026-12-22)
+
+
+### Performance Improvements
+
+* **urban-testkit:** reuse parsed BPMN models across bootTestApp boots ([#779](https://github.com/nanobpm/nano-ide/issues/779)) ([8595c69](https://github.com/nanobpm/nano-ide/commit/8595c69006c8b7301eb9afd6beacbead0eb93376))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.113.0 to ^0.113.1
+
+## [1.14.3](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.2...@nanobpm/urban-testkit-1.14.3) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.112.2 to ^0.113.0
+
+## [1.14.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.1...@nanobpm/urban-testkit-1.14.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **urban:** reject blank legacy search selectors with a 400 instead of widening ([#780](https://github.com/nanobpm/nano-ide/issues/780)) ([3de0e24](https://github.com/nanobpm/nano-ide/commit/3de0e24e77544809fd8a6c427c2078fa7185384a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.112.1 to ^0.112.2
+
+## [1.14.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.14.0...@nanobpm/urban-testkit-1.14.1) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.112.0 to ^0.112.1
+
+## [1.14.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.13.2...@nanobpm/urban-testkit-1.14.0) (2026-12-21)
+
+
+### Features
+
+* **urban:** expose a completion-failure hook (HTTP status + cause) in registerWorker ([#770](https://github.com/nanobpm/nano-ide/issues/770)) ([fae9131](https://github.com/nanobpm/nano-ide/commit/fae9131a0def06886410db3613414ff85ba778e5))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.111.0 to ^0.112.0
+
+## [1.13.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit@1.13.1...@nanobpm/urban-testkit-1.13.2) (2026-12-21)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.110.0 to ^0.111.0
+
+## [1.13.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.13.0...@nanobpm/urban-testkit-1.13.1) (2026-12-20)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.109.0 to ^0.110.0
+
+## [1.13.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.8...@nanobpm/urban-testkit-1.13.0) (2026-12-20)
+
+
+### Features
+
+* **urban-testkit:** assert SUSPENDED instances via engine-testkit isSuspended ([#758](https://github.com/nanobpm/nano-ide/issues/758)) ([8123e26](https://github.com/nanobpm/nano-ide/commit/8123e26d332f32d647ceb627c33c36a6c7650388))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.108.0 to ^0.109.0
+
+## [1.12.8](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.7...@nanobpm/urban-testkit-1.12.8) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.6 to ^0.108.0
+
+## [1.12.7](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.6...@nanobpm/urban-testkit-1.12.7) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.5 to ^0.107.6
+
+## [1.12.6](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.5...@nanobpm/urban-testkit-1.12.6) (2026-12-19)
+
+
+### Performance Improvements
+
+* **urban-testkit:** cut bootTestApp per-boot overhead ([#746](https://github.com/nanobpm/nano-ide/issues/746)) ([a8239b8](https://github.com/nanobpm/nano-ide/commit/a8239b829d79a076343965453da258568de3fefd))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.4 to ^0.107.5
+
+## [1.12.5](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.4...@nanobpm/urban-testkit-1.12.5) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** map SUSPENDED process instances instead of dropping them ([#745](https://github.com/nanobpm/nano-ide/issues/745)) ([2e76a8e](https://github.com/nanobpm/nano-ide/commit/2e76a8ede33e3574e2c1e7c030d41c8c9246ea6a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.3 to ^0.107.4
+
+## [1.12.4](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.3...@nanobpm/urban-testkit-1.12.4) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.2 to ^0.107.3
+
+## [1.12.3](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.2...@nanobpm/urban-testkit-1.12.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** lifecycle-lock app teardown so in-flight work never hits a closed data layer or freed engine ([#715](https://github.com/nanobpm/nano-ide/issues/715)) ([499b2ad](https://github.com/nanobpm/nano-ide/commit/499b2ad2ca7cbd0b52a974640e3d66b16a26bda5))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.1 to ^0.107.2
+
+## [1.12.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.1...@nanobpm/urban-testkit-1.12.2) (2026-12-19)
+
+
+### Performance Improvements
+
+* **test:** bound test concurrency, fix build-order failures and document targeted runs ([#731](https://github.com/nanobpm/nano-ide/issues/731)) ([ff497e2](https://github.com/nanobpm/nano-ide/commit/ff497e2573252723c4b0b58c5eac57c8e114d7cd))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.107.0 to ^0.107.1
+
+## [1.12.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.12.0...@nanobpm/urban-testkit-1.12.1) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.106.0 to ^0.107.0
+
+## [1.12.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.11.0...@nanobpm/urban-testkit-1.12.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** process-instance/user-task/variable searches take generated filters + paging ([#721](https://github.com/nanobpm/nano-ide/issues/721)) ([4d42d0d](https://github.com/nanobpm/nano-ide/commit/4d42d0d248b983d4678ab07010f06d4b9e33c33e))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.105.0 to ^0.106.0
+
+## [1.11.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.10.0...@nanobpm/urban-testkit-1.11.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** build user-task form context from the task's scope chain ([#716](https://github.com/nanobpm/nano-ide/issues/716)) ([97b1bfd](https://github.com/nanobpm/nano-ide/commit/97b1bfd5a1583618e2d86f2d3cecd125d14cf812))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.104.0 to ^0.105.0
+
+## [1.10.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.9.0...@nanobpm/urban-testkit-1.10.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** api: { enabled: true } with conventional spec + spec coherence lints in urban check ([#710](https://github.com/nanobpm/nano-ide/issues/710)) ([0a3fc1d](https://github.com/nanobpm/nano-ide/commit/0a3fc1df1e98d8c6fa252ad969df4bbc56ae72a5))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.103.0 to ^0.104.0
+
+## [1.9.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.14...@nanobpm/urban-testkit-1.9.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** let workers fail a job with back-off without spending a retry ([#697](https://github.com/nanobpm/nano-ide/issues/697)) ([6fe8a11](https://github.com/nanobpm/nano-ide/commit/6fe8a114989e0049f3179d6b5def172d5d59cc8f))
+* **urban:** typed non-retryable incident for missing required variables ([#706](https://github.com/nanobpm/nano-ide/issues/706)) ([83a6784](https://github.com/nanobpm/nano-ide/commit/83a6784fc1180186d58af633c7e5c867f3ad2ed3))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^0.102.2 to ^0.103.0
+
 ## [1.8.14](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.8.13...@nanobpm/urban-testkit-1.8.14) (2026-12-15)
 
 

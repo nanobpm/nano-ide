@@ -12,28 +12,40 @@
 // deterministically and with no wall-clock waits.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { TestEngine } from "@nanobpm/engine-wasm/readmodel";
+import type { ParsedDefinitions, TestEngine } from "@nanobpm/engine-wasm/readmodel";
 // The engine's derived read-model DTO types — the single source of truth for the
 // shapes its REST read channel returns (`searchUserTasks` / `searchProcessInstances` /
 // `getFormByKey`). Generated from the Camunda-parity OpenAPI in engine-wasm (#881), so
 // this adapter reads those results through the *derived* types instead of hand-mirroring
 // their fields — No Drift Surfaces (AGENTS.md). Type-only, so nothing is pulled at runtime.
-import type {
-  FormResult,
-  ProcessInstanceSearchQuery,
-  ProcessInstanceSearchQueryResult,
-  UserTaskSearchQuery,
-  UserTaskSearchQueryResult,
-  VariableSearchQuery,
-  VariableSearchQueryResult,
-} from "@nanobpm/engine-wasm/readmodel-types";
+import type { FormResult, IncidentErrorTypeEnum } from "@nanobpm/engine-wasm/readmodel-types";
+import { isRecord } from "./guards.ts";
+import { assertSearchRequestSupported, matchesSearchFilter, type SearchRowSchema, sortSearchRows } from "./search-filter.ts";
 import {
   agentHistorySearchRequest,
   agentInstanceSearchRequest,
   applyAmbientLineage,
-  assertDeployedWaitStateType,
+  elementInstanceSearchRequest,
+  elementInstanceWaitStateSearchRequest,
+  incidentSearchRequest,
+  jobSearchRequest,
   mapAgentHistoryPage,
   mapAgentInstancePage,
+  mapProcessInstanceRow,
+  mapSearchPage,
+  mapUserTaskRow,
+  mapVariableRow,
+  processInstanceSearchRequest,
+  splitUserTaskVariableFilter,
+  userTaskSearchRequest,
+  variableSearchRequest,
+  type ProcessInstanceFilter,
+  type RegisterWorkerOptions,
+  type ProcessInstanceSearchQuery,
+  type UserTaskSearchFilter,
+  type UserTaskSearchQuery,
+  type UserTaskSummary,
+  type VariableSearchQuery,
   type AgentHistoryFilter,
   type AgentHistoryRecord,
   type AgentHistorySearchQuery,
@@ -44,17 +56,24 @@ import {
   type EngineClient,
   type ElementInstanceSummary,
   type ElementInstanceFilter,
+  type ElementInstanceSearchQuery,
   type ElementInstanceWaitState,
   type ElementInstanceWaitStateFilter,
+  type ElementInstanceWaitStateSearchQuery,
   type EngineJob,
   isBpmnError,
   isRetryLaterError,
+  pickProcessDefinitionIdentity,
   planRetryLater,
+  type ProcessDefinitionIdentity,
+  type ProcessInstanceState as EngineProcessInstanceState,
   RETRY_LATER_UNTIL_VARIABLE,
   retryLaterHandlerVariables,
   type IncidentFilter,
+  type IncidentSearchQuery,
   type IncidentSummary,
   type JobFilter,
+  type JobSearchQuery,
   type JobHandler,
   type JobSummary,
   type UserTaskState,
@@ -62,7 +81,9 @@ import {
   type VariableFilter,
   type VariableSummary,
   type WorkerSubscription,
+  WorkerSettlementError,
 } from "@nanobpm/urban/runtime";
+import * as urbanRuntime from "@nanobpm/urban/runtime";
 import { applyOutcome, MockWorkerBuilder } from "./worker-mock.ts";
 
 // `ProcessInstanceState` and the wasm→state projection
@@ -81,65 +102,18 @@ import {
 } from "@nanobpm/engine-testkit";
 export { type ProcessInstanceState, wasmStateToProcessInstanceState };
 
-/** Which deployed definition an instance runs, and the single mapping both {@link
- *  EngineClient.createInstance} and {@link EngineClient.searchProcessInstances} use to report it.
- *  Declared *locally* (a structural mirror of urban's `ProcessDefinitionIdentity`), **not** value-
- *  imported from `@nanobpm/urban/runtime`: `pickProcessDefinitionIdentity` is introduced by this
- *  change, so it exists in no published urban release — a value import would force this testkit's
- *  peer floor up to an urban version that does not yet exist, breaking a scaffolded app that pins a
- *  long-published release (AGENTS.md: depend on an unreleased sibling only after it is published).
- *  The mirror is kept behaviourally identical to the canonical normalizer (`core/process-identity.ts`).
- *  The drift guard today is *not* the shared `runEngineClientContract` — that suite is registered only
- *  for this WASM adapter (`wasm-engine.test.ts` and the scaffold templates), never against the live SDK
- *  adapter. Instead, the SDK adapter's own fake-client cases in `engine/nanosdk.test.ts` pin the
- *  canonical normalizer's behaviour while this adapter's identity cases pin this copy to the same
- *  behaviour. Follow-up #585 replaces this mirror with the canonical import once the urban release
- *  carrying it is published, at which point both adapters run the one implementation. */
-export interface ProcessDefinitionIdentity {
-  readonly processDefinitionKey?: string;
-  readonly processDefinitionId?: string;
-  readonly processDefinitionVersion?: number;
-}
-
-/** The {@link ProcessDefinitionIdentity} a read-model process-instance row reports — the single
- *  mapping both `createInstance` and `searchProcessInstances` use. Behaviourally identical to the
- *  canonical urban `pickProcessDefinitionIdentity`: a key is a present *finite* number (coerced to a
- *  string) or a non-blank string, an id a non-blank string, a version only a positive-integer number.
- *  A non-finite number key (`NaN`/`Infinity`) is absent — never coerced to `"NaN"`/`"Infinity"`
- *  (fail-closed), mirroring the canonical normalizer so neither adapter leaks a garbage key. */
-export function pickProcessDefinitionIdentity(row: {
-  processDefinitionKey?: unknown;
-  processDefinitionId?: unknown;
-  processDefinitionVersion?: unknown;
-}): ProcessDefinitionIdentity {
-  const rawKey = row.processDefinitionKey;
-  const processDefinitionKey =
-    typeof rawKey === "number" && !Number.isFinite(rawKey) ? undefined : presentKey(rawKey);
-  const processDefinitionId = presentString(row.processDefinitionId);
-  const version = row.processDefinitionVersion;
-  const processDefinitionVersion =
-    typeof version === "number" && Number.isInteger(version) && version > 0 ? version : undefined;
-  return {
-    ...(processDefinitionKey ? { processDefinitionKey } : {}),
-    ...(processDefinitionId ? { processDefinitionId } : {}),
-    ...(processDefinitionVersion !== undefined ? { processDefinitionVersion } : {}),
-  };
-}
-
 /** A single process instance's lifecycle snapshot, as returned by
- *  {@link EngineClient.searchProcessInstances}. Structurally identical to urban's. */
+ *  {@link EngineClient.searchProcessInstances}. Structurally identical to urban's: its `state` is
+ *  urban's full engine-reported union (it is mapped by urban's `mapProcessInstanceRow`, so it
+ *  includes `SUSPENDED`); the re-exported `ProcessInstanceState` above is the set the
+ *  engine-testkit assertion DSL projects from wasm snapshots and has matchers for. */
 export interface ProcessInstanceSnapshot extends ProcessDefinitionIdentity {
   readonly processInstanceKey: string;
-  readonly state: ProcessInstanceState;
+  readonly state: EngineProcessInstanceState;
   readonly parentProcessInstanceKey?: string;
   readonly rootProcessInstanceKey?: string;
 }
 
-/** Narrow an untyped JSON value to a plain object. Used to bridge the wasm
- *  engine's JSON-string API into the typed `EngineClient` contract. */
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 /** Defensively narrow an untyped read-model search response to its object rows. The DTO
  *  annotation on a `JSON.parse`d body is a shape *claim*, not a runtime guarantee, so guard
@@ -154,7 +128,7 @@ export function searchRows<T>(body: { items: T[] }): T[] {
 
 /** The paging fields of a spec search request/response this adapter drives. Kept structural so
  *  every derived `…SearchQuery` / `…SearchQueryResult` DTO satisfies it. */
-type PagedQuery = { page?: { after?: string; limit?: number } };
+type PagedQuery = { filter?: Record<string, unknown>; page?: { after?: string; limit?: number } };
 type PagedResult<T> = { items: T[]; page?: { endCursor?: string | null } };
 
 /** Exhaust a read-model `/…/search` channel: engine-wasm >= 0.14 applies the spec default page
@@ -181,6 +155,55 @@ export function searchAll<T>(call: (query: string) => string, query: PagedQuery)
     seen.add(cursor);
     after = cursor;
   }
+}
+
+/** The opaque cursor a client-side-filtered page issues: the offset into the filtered result. */
+const OFFSET_CURSOR = /^offset:(\d+)$/;
+
+/** Decode a cursor this adapter issued (see {@link paginateFiltered}); a foreign cursor (e.g. one
+ *  minted by the engine over UNFILTERED rows) cannot address the filtered result, so it fails loudly
+ *  instead of silently returning the wrong page. */
+function decodeOffsetCursor(cursor: unknown): number | undefined {
+  if (cursor === undefined || cursor === null) return undefined;
+  const m = typeof cursor === "string" ? OFFSET_CURSOR.exec(cursor) : null;
+  if (m === null) {
+    throw new Error(
+      "cursor paging (page.after/page.before) over a client-side-filtered search accepts only the cursors that search issued (page.endCursor/startCursor); use those or page.from/page.limit",
+    );
+  }
+  return Number(m[1]);
+}
+
+/** Apply a caller's page to an already-filtered, complete result, so a client-side-filtered `*Page`
+ *  read honours the page it was asked for: an offset page (`from`/`limit`), or a cursor page
+ *  (`after`/`before`) using the opaque `offset:<n>` cursors this function issues as
+ *  `endCursor`/`startCursor` — so the result walks with `paginate()` like an engine page does. */
+export function paginateFiltered<T>(
+  items: readonly T[],
+  page: Record<string, unknown> | undefined,
+): SearchPage<T> {
+  const after = decodeOffsetCursor(page?.after);
+  const before = decodeOffsetCursor(page?.before);
+  const limit =
+    typeof page?.limit === "number" && page.limit >= 0 ? Math.floor(page.limit) : items.length;
+  let start: number;
+  let end: number;
+  if (before !== undefined) {
+    end = Math.min(before, items.length);
+    start = Math.max(0, end - limit);
+  } else {
+    start = after ?? (typeof page?.from === "number" && page.from > 0 ? Math.floor(page.from) : 0);
+    end = Math.min(items.length, start + limit);
+  }
+  return {
+    items: items.slice(start, end),
+    page: {
+      totalItems: items.length,
+      hasMoreTotalItems: false,
+      startCursor: start > 0 ? `offset:${start}` : null,
+      endCursor: end < items.length ? `offset:${end}` : null,
+    },
+  };
 }
 
 /** Whether a deploy resource is an executable engine model (BPMN or DMN) the WASM engine can parse.
@@ -224,6 +247,11 @@ const DEFAULT_MAX_JOBS = 32;
 /** A hard cap on drain iterations, so a worker that endlessly re-creates work
  *  (a modelling bug) surfaces as a thrown error instead of hanging the test. */
 const MAX_DRAIN_ITERATIONS = 100_000;
+/** Default real-time bound on how long {@link WasmEngineClient.close} waits for in-flight handlers
+ *  and operations to settle (issue #449). The iteration cap only bounds work that keeps RE-CREATING
+ *  in-flight work; a handler parked on real-time work that never settles (a stalled dependency) is a
+ *  single pending promise and would hang teardown forever without a wall-clock bound. */
+export const DEFAULT_CLOSE_SETTLE_TIMEOUT_MS = 30_000;
 
 /** A real-timer macrotask yield: runs after every currently-queued microtask, so awaiting it
  *  lets a just-dispatched worker handler's async chain drain to the point it either completes
@@ -244,6 +272,8 @@ interface RegisteredWorker {
   /** When set, a job surfaces only this subset of variables (mirrors the live
    *  SDK adapter's `fetchVariables`, which the engine applies server-side). */
   readonly fetchVariables?: readonly string[];
+  /** Completion-failure hook (issue #769), mirroring the live SDK adapter's seam. */
+  readonly onCompleteFailure?: RegisterWorkerOptions["onCompleteFailure"];
 }
 
 /** Per-handler async-context payload (see {@link WasmEngineClient.close}/`#track`/`#handlerContext`):
@@ -307,6 +337,67 @@ function bootEngineWasm(): Promise<typeof import("@nanobpm/engine-wasm/readmodel
     });
   }
   return bootPromise;
+}
+
+/** Bound on {@link parsedModelFor}'s memo: a long-lived process that deploys many distinct
+ *  models must not retain every parse forever. The oldest entry is evicted once the limit
+ *  is reached. */
+const PARSED_MODEL_CACHE_LIMIT = 64;
+const parsedModelsByContent = new Map<string, ParsedDefinitions>();
+let parsedModelParses = 0;
+
+/** How many BPMN parses {@link parsedModelFor} has performed in this process (cache misses).
+ *  Internal observability seam for the #743 guard test; not re-exported from the package. */
+export function parsedModelParseCount(): number {
+  return parsedModelParses;
+}
+
+/** True when `xml` is a DMN document. The engine's shared-parse entry point
+ *  (`ParsedDefinitions.parse`) only accepts BPMN, so DMN keeps the plain `deploy` path. */
+function isDmnXml(name: string | undefined, xml: string): boolean {
+  return (name ?? "").toLowerCase().endsWith(".dmn") || xml.includes("omg.org/spec/DMN/");
+}
+
+/** The engine-wasm shared-parse surface {@link parseUnretained} drives. */
+export interface SharedParser<T> {
+  parse(xml: string): T;
+  clearCache(): void;
+}
+
+/** Parse `xml` without leaving it in engine-wasm's own content cache. `ParsedDefinitions.parse`
+ *  also memoises every document in an unbounded WASM-side cache; clearing it right after the
+ *  parse (returned handles stay valid) leaves {@link parsedModelsByContent} as the single,
+ *  bounded owner of parse retention. Cleared on failure too, so no path can leave an entry. */
+export function parseUnretained<T>(parser: SharedParser<T>, xml: string): T {
+  try {
+    return parser.parse(xml);
+  } finally {
+    parser.clearCache();
+  }
+}
+
+/** The BPMN document `xml`, parsed at most once per process for a given text (#743).
+ *  `bootTestApp` builds a fresh engine per boot and re-deploys the same unchanged models;
+ *  every engine deploys this one shared parse via `TestEngine.deployParsed`. Keyed by the
+ *  full content, so a changed model is a cache miss and is re-parsed. A parse failure is
+ *  thrown and not cached. */
+export async function parsedModelFor(xml: string): Promise<ParsedDefinitions> {
+  const cached = parsedModelsByContent.get(xml);
+  if (cached !== undefined) return cached;
+  const mod = await bootEngineWasm();
+  // Re-check after the await: a concurrent caller may have parsed the same text meanwhile.
+  const raced = parsedModelsByContent.get(xml);
+  if (raced !== undefined) return raced;
+  const parsed = parseUnretained(mod.ParsedDefinitions, xml);
+  parsedModelParses++;
+  if (parsedModelsByContent.size >= PARSED_MODEL_CACHE_LIMIT) {
+    // Drop the reference only — never `free()` here: a caller that already holds the evicted
+    // handle may not have deployed it yet. wasm-bindgen's finalizer reclaims it once unreachable.
+    const oldest = parsedModelsByContent.keys().next();
+    if (!oldest.done) parsedModelsByContent.delete(oldest.value);
+  }
+  parsedModelsByContent.set(xml, parsed);
+  return parsed;
 }
 
 /**
@@ -387,6 +478,12 @@ export class WasmEngineClient implements EngineClient {
    *  and may have enqueued fresh engine work, so it loops for another activation pass instead of
    *  returning early on `!activatedAny` and leaving that work undrained until a later `settle`. */
   #completions = 0;
+  /** In-flight public MUTATING operations (see {@link #op}). A public op can be suspended
+   *  across {@link close} — e.g. `createInstance({ awaitCompletion: true })` awaits `drain()` and only
+   *  then reads the instance's variables — so close() awaits these alongside {@link #inflight} before
+   *  `free()`, instead of letting the continuation touch a released engine (issue #449). Every op is
+   *  awaited, including one issued by a handler parked in close(): the op itself never awaits close(). */
+  readonly #ops = new Set<Promise<void>>();
   /** Shutdown lifecycle for {@link close}. `#closing` flips true the instant close() begins and
    *  gates {@link drain} so a concurrently-suspended drain cannot activate jobs on an engine that is
    *  being (or has been) freed. `#shutdown` is aborted at the same point and surfaced via
@@ -430,6 +527,54 @@ export class WasmEngineClient implements EngineClient {
     return this.#engine;
   }
 
+  /** The single operation gate every public mutating {@link EngineClient} op runs through (issue
+   *  #449). Once {@link close} has begun (`#closing`), a NEW op is rejected up front with the same
+   *  categorical "used after close()" fault as {@link #liveEngine}; an op already running is tracked
+   *  in {@link #ops} so close() awaits it to settlement before `free()` — the lifecycle lock spans
+   *  the whole public operation, not just `drain()`'s activation pass. */
+  #op<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      this.#admit();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    // Publish the op into `#ops` BEFORE `run()` executes (the same deferred pattern as `#track`):
+    // `run()` can synchronously dispatch a handler (e.g. registerWorker draining an already-waiting
+    // job) that re-enters close() before `run()` returns. Were the op added only afterwards, that
+    // close() would see no pending op and free the engine under the still-running operation.
+    let settleOp!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      settleOp = resolve;
+    });
+    this.#ops.add(settled);
+    let result: Promise<T>;
+    try {
+      result = run();
+    } catch (err) {
+      result = Promise.reject(err);
+    }
+    void result.then(
+      () => undefined,
+      () => undefined,
+    ).then(() => {
+      this.#ops.delete(settled);
+      settleOp();
+    });
+    return result;
+  }
+
+  /** Shared shutdown admission for every public MUTATING entry point — the async {@link #op} gate
+   *  and the synchronous testkit drivers ({@link leaseJobs}, {@link createAgentInstance},
+   *  {@link updateAgentInstance}) alike — so none can change engine state once {@link close} has
+   *  begun. Reads and continuations of already-accepted operations are not gated here. */
+  #admit(): void {
+    if (this.#closing) {
+      throw new Error(
+        "WasmEngineClient: engine used after close() — the engine is shutting down and accepts no new operations",
+      );
+    }
+  }
+
   /** A shutdown {@link AbortSignal} that aborts when {@link close} begins. The test kit threads it
    *  into the scheduler backing `app.wait()`, so a worker handler parked on the virtual clock is
    *  cancelled at teardown rather than wedging `close()` on a timer that will never fire (the
@@ -451,30 +596,51 @@ export class WasmEngineClient implements EngineClient {
   async deployResources(
     resources: { name: string; content: string; contentType: string }[],
   ): Promise<{ deployed: number }> {
-    // The runtime's `deployModels` sends every deployable here — BPMN + DMN (`text/xml`),
-    // `.form` (`application/json`), and, under ADR 0062 deploy-by-convention, any other file
-    // swept from `resources/`. Only executable models can run under the WASM engine: BPMN/DMN
-    // are parsed by the engine. This adapter does *not* forward `.form` resources into the engine
-    // (only `isEngineModel` resources are deployed above), so a deployed `.form` is accepted and
-    // counted but is not resolvable here — deploying it populates no read model. The `getForm`
-    // read path delegates to the engine's real read model (`getFormByKey`), not a JS shadow store,
-    // but it can only return a form once the `.form` *write* path (Magikcraft/nano-bpm#815) lands
-    // *and* this adapter is updated to forward `.form` content; that does not happen automatically.
-    // Any *other* generic resource likewise has no read surface here. Every non-executable resource
-    // is inert to the BPMN parser here.
-    //
-    // The authored XML is deployed UNMODIFIED: a `<bpmn:callActivity>` reaches the engine as-is and
-    // executes natively — the engine instantiates the called process as a real child instance and
-    // the parent parks until it completes (`@nanobpm/engine-wasm` ≥ 0.6.0). Consequence for
-    // consumers: the called process must be deployed to this same engine, or the engine raises a
-    // recoverable `CalledElementError` incident on the call activity — production-faithful behaviour.
-    for (const r of resources) {
-      if (isEngineModel(r)) this.#liveEngine.deploy(r.content);
-    }
-    // Match `SdkEngineClient.deployResources`: the deployment accepts every resource, so the
-    // `deployed` count is the total — a form (or any non-executable asset) still counts as
-    // deployed even though the WASM engine doesn't execute it.
-    return { deployed: resources.length };
+    return this.#op(async () => {
+      // The runtime's `deployModels` sends every deployable here — BPMN + DMN (`text/xml`),
+      // `.form` (`application/json`), and, under ADR 0062 deploy-by-convention, any other file
+      // swept from `resources/`. Only executable models can run under the WASM engine: BPMN/DMN
+      // are parsed by the engine. This adapter does *not* forward `.form` resources into the engine
+      // (only `isEngineModel` resources are deployed above), so a deployed `.form` is accepted and
+      // counted but is not resolvable here — deploying it populates no read model. The `getForm`
+      // read path delegates to the engine's real read model (`getFormByKey`), not a JS shadow store,
+      // but it can only return a form once the `.form` *write* path (Magikcraft/nano-bpm#815) lands
+      // *and* this adapter is updated to forward `.form` content; that does not happen automatically.
+      // Any *other* generic resource likewise has no read surface here. Every non-executable resource
+      // is inert to the BPMN parser here.
+      //
+      // The authored XML is deployed UNMODIFIED: a `<bpmn:callActivity>` reaches the engine as-is and
+      // executes natively — the engine instantiates the called process as a real child instance and
+      // the parent parks until it completes (`@nanobpm/engine-wasm` ≥ 0.6.0). Consequence for
+      // consumers: the called process must be deployed to this same engine, or the engine raises a
+      // recoverable `CalledElementError` incident on the call activity — production-faithful behaviour.
+      //
+      // BPMN deploys the process-wide shared parse (`parsedModelFor`, #743), so booting the same
+      // app N times parses each unchanged model once; DMN is not supported by the engine's shared
+      // parse entry point and still deploys from text, as does anything the shared parse rejects.
+      for (const r of resources) {
+        if (!isEngineModel(r)) continue;
+        if (isDmnXml(r.name, r.content)) {
+          this.#liveEngine.deploy(r.content);
+        } else {
+          let parsed: ParsedDefinitions | undefined;
+          try {
+            parsed = await parsedModelFor(r.content);
+          } catch {
+            // The shared parse is BPMN-only; the engine's text deploy is authoritative. It falls
+            // back to DMN for XML the BPMN parser rejects (e.g. a namespace-free DMN document
+            // under a generic name) and raises the real error for genuinely malformed BPMN.
+            parsed = undefined;
+          }
+          if (parsed) this.#liveEngine.deployParsed(parsed);
+          else this.#liveEngine.deploy(r.content);
+        }
+      }
+      // Match `SdkEngineClient.deployResources`: the deployment accepts every resource, so the
+      // `deployed` count is the total — a form (or any non-executable asset) still counts as
+      // deployed even though the WASM engine doesn't execute it.
+      return { deployed: resources.length };
+    });
   }
 
   async createInstance(input: {
@@ -485,38 +651,42 @@ export class WasmEngineClient implements EngineClient {
     processInstanceKey: string;
     variables?: Record<string, unknown>;
   }> {
-    const snap = this.#parseObj(
-      this.#liveEngine.createInstance(
-        input.processDefinitionId,
-        // Auto-thread the `_urban.lineage` envelope via the same shared step the live
-        // SdkEngineClient uses (No Drift Surfaces), so lineage is observable in-harness (issue #254).
-        JSON.stringify(applyAmbientLineage(input.variables)),
-      ),
-    );
-    const processInstanceKey = requireCreated(snap.created);
-    // The create snapshot does not name the definition version it resolved to; the read model's
-    // row for the new instance does, so derive the identity from it (the same row
-    // `searchProcessInstances` maps) rather than re-resolving "latest version" here. Read it
-    // *before* draining: the identity is fixed at creation, and a worker may `close()` the
-    // engine mid-drain, after which the read model is gone.
-    const [row] = await this.searchProcessInstances({ processInstanceKeys: [processInstanceKey] });
-    const identity: ProcessDefinitionIdentity = row ? pickProcessDefinitionIdentity(row) : {};
-    // Registered workers run autonomously against a live engine; mirror that by
-    // draining to quiescence so a job whose worker is registered is served now.
-    await this.drain();
-    if (input.awaitCompletion) {
-      return {
-        processInstanceKey,
-        ...identity,
-        variables: this.#instanceVariables(processInstanceKey),
-      };
-    }
-    return { processInstanceKey, ...identity };
+    return this.#op(async () => {
+      const snap = this.#parseObj(
+        this.#liveEngine.createInstance(
+          input.processDefinitionId,
+          // Auto-thread the `_urban.lineage` envelope via the same shared step the live
+          // SdkEngineClient uses (No Drift Surfaces), so lineage is observable in-harness (issue #254).
+          JSON.stringify(applyAmbientLineage(input.variables)),
+        ),
+      );
+      const processInstanceKey = requireCreated(snap.created);
+      // The create snapshot does not name the definition version it resolved to; the read model's
+      // row for the new instance does, so derive the identity from it (the same row
+      // `searchProcessInstances` maps) rather than re-resolving "latest version" here. Read it
+      // *before* draining: the identity is fixed at creation, and a worker may `close()` the
+      // engine mid-drain, after which the read model is gone.
+      const [row] = await this.searchProcessInstances({ processInstanceKeys: [processInstanceKey] });
+      const identity: ProcessDefinitionIdentity = row ? pickProcessDefinitionIdentity(row) : {};
+      // Registered workers run autonomously against a live engine; mirror that by
+      // draining to quiescence so a job whose worker is registered is served now.
+      await this.drain();
+      if (input.awaitCompletion) {
+        return {
+          processInstanceKey,
+          ...identity,
+          variables: this.#instanceVariables(processInstanceKey),
+        };
+      }
+      return { processInstanceKey, ...identity };
+    });
   }
 
   async cancelInstance(input: { processInstanceKey: string }): Promise<void> {
-    this.#liveEngine.cancelInstance(input.processInstanceKey);
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.cancelInstance(input.processInstanceKey);
+      await this.drain();
+    });
   }
 
   async publishMessage(input: {
@@ -524,135 +694,82 @@ export class WasmEngineClient implements EngineClient {
     correlationKey?: string;
     variables?: Record<string, unknown>;
   }): Promise<void> {
-    this.#liveEngine.correlateMessage(
-      input.name,
-      input.correlationKey ?? "",
-      JSON.stringify(applyAmbientLineage(input.variables)),
-    );
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.correlateMessage(
+        input.name,
+        input.correlationKey ?? "",
+        JSON.stringify(applyAmbientLineage(input.variables)),
+      );
+      await this.drain();
+    });
   }
 
-  async searchUserTasks(filter?: UserTaskFilter & {
-    state?: UserTaskState;
-  }): Promise<{
-    userTaskKey: string;
-    elementId?: string;
-    variables?: Record<string, unknown>;
-    formKey?: string;
-    externalFormReference?: string;
-    processInstanceKey?: string;
-    parentProcessInstanceKey?: string;
-    rootProcessInstanceKey?: string;
-  }[]> {
-    // Delegate to the engine's real REST read channel (`POST /user-tasks/search`) instead of
-    // scraping the primary-state snapshot. The read model honours the `filter.state` selector
-    // (e.g. `"CREATED"`) itself, so pass it through rather than re-implementing state matching.
-    // The request body is typed by the engine's DERIVED spec `UserTaskSearchQuery` DTO: engine-wasm
-    // >= 0.14 rejects any property not in the spec (a top-level `state` was a 400 — nano-ide#645).
-    // Parse the result through the engine's DERIVED `UserTaskSearchQueryResult` DTO
-    // (`@nanobpm/engine-wasm/readmodel-types`) — the single source of truth for the row shape —
-    // so `items` is a typed `UserTaskResult[]` rather than a hand-scraped `Record` bag.
-    const userTaskQuery: UserTaskSearchQuery = filter?.state ? { filter: { state: filter.state } } : {};
-    const rows = searchAll<UserTaskSearchQueryResult["items"][number]>(
+  async searchUserTasks(filter?: UserTaskSearchFilter): Promise<UserTaskSummary[]> {
+    return this.#userTasks(filter ? { filter } : undefined, true).items;
+  }
+
+  /** User tasks from the read-model engine's own `searchUserTasks` — the same spec-derived search
+   *  pipeline the gateway serves (every filter operator, sort and paging). The request is built and
+   *  each row mapped by the SAME urban functions `SdkEngineClient` uses (`userTaskSearchRequest` /
+   *  `mapUserTaskRow`), so the two adapters cannot drift (issue #636). The non-spec
+   *  `parentProcessInstanceKey`/`rootProcessInstanceKey` selectors (which the engine rejects as
+   *  unknown filter properties) are applied client-side — see {@link #searchWithClientSelectors}. */
+  async searchUserTasksPage(query?: UserTaskSearchQuery): Promise<SearchPage<UserTaskSummary>> {
+    return this.#userTasks(query, false);
+  }
+
+  #userTasks(query: UserTaskSearchQuery | undefined, allPages: boolean): SearchPage<UserTaskSummary> {
+    // Build the request from the WHOLE query first, so the client-side selectors go through the same
+    // shared validation as `SdkEngineClient` (a blank one is rejected, never widened — #725), then
+    // lift the non-spec selectors off the wire filter.
+    const request = userTaskSearchRequest(query);
+    const { parentProcessInstanceKey, rootProcessInstanceKey, ...filter } = request.filter;
+    const wantParent = presentKey(parentProcessInstanceKey);
+    const wantRoot = presentKey(rootProcessInstanceKey);
+    return this.#searchWithClientSelectors(
       (q) => this.#liveEngine.searchUserTasks(q),
-      userTaskQuery,
+      { ...request, filter },
+      (row) => mapUserTaskRow(row, () => {}),
+      wantParent === undefined && wantRoot === undefined
+        ? undefined
+        : (t) =>
+            (wantParent === undefined || t.parentProcessInstanceKey === wantParent) &&
+            (wantRoot === undefined || t.rootProcessInstanceKey === wantRoot),
+      allPages,
     );
-    // `body`/`items` come straight from an untyped `JSON.parse` boundary, so the DTO annotation
-    // is a shape *claim*, not a runtime guarantee. `searchRows` guards the body and drops
-    // non-object rows so a malformed/changed engine response can't throw downstream.
-    // Normalize the process-instance / parent / root selectors through the shared presence rule
-    // (`presentKey`) so a blank/whitespace-only selector is *dropped* (matches everything) rather
-    // than compared literally (which would silently filter out every row), and each row key is
-    // compared under the same rule. This mirrors `SdkEngineClient`, which has these honoured
-    // server-side after an identical `presentEngineKey` normalization (No Drift Surfaces).
-    const wantProcessInstanceKey = presentKey(filter?.processInstanceKey);
-    const wantRootProcessInstanceKey = presentKey(filter?.rootProcessInstanceKey);
-    const wantParentProcessInstanceKey = presentKey(filter?.parentProcessInstanceKey);
-    return rows
-      // The read model does not yet honour the non-lifecycle selectors
-      // (`processInstanceKey`/`assignee`/`candidateGroup` — the write/index side is
-      // Magikcraft/nano-bpm#815's follow-up), so apply them client-side here. This mirrors the
-      // *effective* behaviour of the gateway-backed `SdkEngineClient`, which gets them honoured
-      // server-side; the results are identical, only the filtering site differs.
-      .filter((t) =>
-        wantProcessInstanceKey === undefined ||
-        presentKey(t.processInstanceKey) === wantProcessInstanceKey
-      )
-      .filter((t) => filter?.assignee === undefined || t.assignee === filter.assignee)
-      .filter((t) =>
-        filter?.candidateGroup === undefined ||
-        (Array.isArray(t.candidateGroups) && t.candidateGroups.includes(filter.candidateGroup))
-      )
-      // Parent/root selectors mirror the live `SdkEngineClient`, which has them honoured
-      // server-side; apply them client-side here against the engine's row linkage. The user-task
-      // read model carries `rootProcessInstanceKey` (and the owning `processInstanceKey`) but not a
-      // `parentProcessInstanceKey` today, so a parent selector reads the row's parent through the
-      // same optional accessor — absent → matches nothing — exactly as the live gateway would
-      // against a read model that omits it (No Drift Surfaces).
-      .filter((t) =>
-        wantRootProcessInstanceKey === undefined ||
-        presentKey(t.rootProcessInstanceKey) === wantRootProcessInstanceKey
-      )
-      .filter((t) =>
-        wantParentProcessInstanceKey === undefined ||
-        presentKey(Reflect.get(t, "parentProcessInstanceKey")) === wantParentProcessInstanceKey
-      )
-      .flatMap((t) => {
-        // A keyless row cannot be acted on — drop it (parity with `SdkEngineClient`, which logs
-        // and skips such a row). `presentKey` also normalises a numeric key to a trimmed string.
-        const userTaskKey = presentKey(t.userTaskKey);
-        if (userTaskKey === undefined) return [];
-        // The read model already resolves a `<zeebe:formDefinition formId="X" />` linkage to the
-        // latest deployed form's key server-side, so `formKey`/`externalFormReference` arrive
-        // resolved on the row — no client-side id→key map (the deleted `#formKeyById` shadow).
-        // Presence is type-aware (mirrors the shared form contract's `pickFormLinkage`): a
-        // `formKey` counts only when a string/number, an `externalFormReference` only when a
-        // string, so a non-string value can never coerce into a garbage `"[object Object]"` id.
-        const formKey = presentKey(t.formKey);
-        const externalFormReference = presentString(t.externalFormReference);
-        // Parent/root linkage the engine surfaces on the user-task row, mapped through the same
-        // presence rule as the live adapter so a native-child task correlates back to its
-        // parent/root subject through the typed seam. `parentProcessInstanceKey` is read via the
-        // optional accessor (the read model omits it today) so it flows through automatically if
-        // the engine starts carrying it — until then it is honestly absent.
-        const processInstanceKey = presentKey(t.processInstanceKey);
-        const parentProcessInstanceKey = presentKey(Reflect.get(t, "parentProcessInstanceKey"));
-        const rootProcessInstanceKey = presentKey(t.rootProcessInstanceKey);
-        const variablesRaw = Reflect.get(t, "variables");
-        const variables = isRecord(variablesRaw) ? variablesRaw : undefined;
-        return [{
-          userTaskKey,
-          elementId: typeof t.elementId === "string" ? t.elementId : undefined,
-          // Surface the row's variables when the engine carries them, mirroring the live
-          // `SdkEngineClient` (which maps `variables` through the same `isRecord` guard) so
-          // tests that rely on user-task variables see identical shape from both adapters
-          // (No Drift Surfaces). The engine's `UserTaskResult` read model does not declare
-          // `variables` today, so — exactly like `parentProcessInstanceKey` above — it is read
-          // through the optional accessor and flows through automatically if the engine starts
-          // carrying it; until then it is honestly absent.
-          ...(variables ? { variables } : {}),
-          ...(formKey ? { formKey } : {}),
-          ...(externalFormReference ? { externalFormReference } : {}),
-          ...(processInstanceKey ? { processInstanceKey } : {}),
-          ...(parentProcessInstanceKey ? { parentProcessInstanceKey } : {}),
-          ...(rootProcessInstanceKey ? { rootProcessInstanceKey } : {}),
-        }];
-      });
+  }
+
+  /** Run one search against the read-model engine and map it onto a {@link SearchPage}. A `*Page`
+   *  call with no client-side predicate is a single engine call (the engine's own page). Every page
+   *  is read (`searchAll`) instead when `allPages` is set — the non-paged `search*` reads, which
+   *  must never stop at the engine's default page limit — or when a predicate stands for a
+   *  back-compat selector the spec (and so the engine) does not know, so a match beyond the first
+   *  engine page is never missed; the page info then describes that complete, filtered result. */
+  #searchWithClientSelectors<T>(
+    call: (query: string) => string,
+    request: ReturnType<typeof userTaskSearchRequest>,
+    mapRow: (row: Record<string, unknown>) => T | undefined,
+    keep: ((item: T) => boolean) | undefined,
+    allPages: boolean,
+  ): SearchPage<T> {
+    if (keep === undefined && !allPages) {
+      const body: unknown = JSON.parse(call(JSON.stringify(request)));
+      return mapSearchPage(body, mapRow);
+    }
+    // Scan the WHOLE result independently of the caller's page: the caller's `from`/`limit`/cursor
+    // address the *filtered* result, so applying them to the raw engine rows would count unrelated
+    // rows (and a limit would drop matches beyond it before filtering).
+    const { page: callerPage, ...unpaged } = request;
+    const items = mapSearchPage({ items: searchAll<unknown>(call, unpaged) }, mapRow).items.filter(
+      (item) => keep === undefined || keep(item),
+    );
+    return paginateFiltered(items, allPages ? undefined : callerPage);
   }
 
   /** The open (answerable) user tasks — `searchUserTasks` pinned to `state: "CREATED"`.
    *  Mirrors `SdkEngineClient.openUserTasks`: the single safe accessor for reconcile/
    *  affordance paths, derived from `searchUserTasks` so the two cannot drift. */
-  openUserTasks(filter?: UserTaskFilter): Promise<{
-    userTaskKey: string;
-    elementId?: string;
-    variables?: Record<string, unknown>;
-    formKey?: string;
-    externalFormReference?: string;
-    processInstanceKey?: string;
-    parentProcessInstanceKey?: string;
-    rootProcessInstanceKey?: string;
-  }[]> {
+  openUserTasks(filter?: UserTaskFilter): Promise<UserTaskSummary[]> {
     return this.searchUserTasks({ ...filter, state: "CREATED" });
   }
 
@@ -698,92 +815,42 @@ export class WasmEngineClient implements EngineClient {
     userTaskKey: string,
     variables?: Record<string, unknown>,
   ): Promise<void> {
-    this.#liveEngine.completeUserTask(userTaskKey, JSON.stringify(variables ?? {}));
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.completeUserTask(userTaskKey, JSON.stringify(variables ?? {}));
+      await this.drain();
+    });
   }
 
-  async searchProcessInstances(filter?: {
-    processInstanceKeys?: string[];
-    state?: ProcessInstanceState;
-    processDefinitionId?: string;
-    parentProcessInstanceKey?: string;
-    rootProcessInstanceKey?: string;
-  }): Promise<ProcessInstanceSnapshot[]> {
-    // Normalize the wanted keys through the shared presence rule (`presentKey`) so a padded key
-    // (`" 123 "`) matches the normalized row keys below, and treat an empty/all-blank list as
-    // *absent* (no key filter) rather than a set that matches nothing — mirroring
-    // `SdkEngineClient`, whose `$in` filter is only sent when it has ≥1 present key. No Drift Surfaces.
-    const wantedKeys = filter?.processInstanceKeys
-      ?.map((k) => presentKey(k))
-      .filter((k): k is string => k !== undefined);
-    const wanted = wantedKeys && wantedKeys.length > 0 ? new Set(wantedKeys) : undefined;
-    // Delegate to the engine's real REST read channel (`POST /process-instances/search`)
-    // instead of scraping the primary-state snapshot. The read model does not yet honour
-    // filter/sort/page fields server-side (it returns every instance — the write/index side is
-    // Magikcraft/nano-bpm#815's follow-up), so apply the key/state selectors client-side. This
-    // mirrors the *effective* behaviour of the gateway-backed `SdkEngineClient`, which gets them
-    // honoured server-side; only the filtering site differs. Parse through the engine's DERIVED
-    // `ProcessInstanceSearchQueryResult` DTO (`@nanobpm/engine-wasm/readmodel-types`) so each
-    // row is a typed `ProcessInstanceResult` rather than a hand-scraped `Record` bag.
-    const rows = searchAll<ProcessInstanceSearchQueryResult["items"][number]>(
+  async searchProcessInstances(filter?: ProcessInstanceFilter): Promise<ProcessInstanceSnapshot[]> {
+    return this.#processInstances(filter ? { filter } : undefined, true).items;
+  }
+
+  /** Process instances from the read-model engine's own `searchProcessInstances`, built and mapped
+   *  by the SAME urban functions as `SdkEngineClient` (`processInstanceSearchRequest` /
+   *  `mapProcessInstanceRow` — issue #636). The non-spec `rootProcessInstanceKey` selector is
+   *  applied client-side (see {@link searchUserTasksPage}). */
+  async searchProcessInstancesPage(
+    query?: ProcessInstanceSearchQuery,
+  ): Promise<SearchPage<ProcessInstanceSnapshot>> {
+    return this.#processInstances(query, false);
+  }
+
+  #processInstances(
+    query: ProcessInstanceSearchQuery | undefined,
+    allPages: boolean,
+  ): SearchPage<ProcessInstanceSnapshot> {
+    // Validate the whole query through the shared builder first (blank selectors rejected — #725),
+    // then lift the non-spec `rootProcessInstanceKey` off the wire filter.
+    const request = processInstanceSearchRequest(query);
+    const { rootProcessInstanceKey, ...filter } = request.filter;
+    const wantRoot = presentKey(rootProcessInstanceKey);
+    return this.#searchWithClientSelectors(
       (q) => this.#liveEngine.searchProcessInstances(q),
-      {} satisfies ProcessInstanceSearchQuery,
+      { ...request, filter },
+      (row) => mapProcessInstanceRow(row, () => {}),
+      wantRoot === undefined ? undefined : (p) => p.rootProcessInstanceKey === wantRoot,
+      allPages,
     );
-    const out: ProcessInstanceSnapshot[] = [];
-    // Normalize the parent/root selectors through the shared presence rule (`presentKey`) so a
-    // blank/whitespace-only selector is *dropped* (matches everything) rather than compared
-    // literally against normalized row keys — which would treat a padded/blank selector as present
-    // and silently filter out every row, diverging from `SdkEngineClient` (which normalizes each
-    // selector via `presentEngineKey` before sending it server-side). No Drift Surfaces.
-    const wantParentProcessInstanceKey = presentKey(filter?.parentProcessInstanceKey);
-    const wantRootProcessInstanceKey = presentKey(filter?.rootProcessInstanceKey);
-    // Same presence rule for the BPMN process-id selector: blank → absent (matches everything).
-    const wantProcessDefinitionId = presentString(filter?.processDefinitionId);
-    // Same untyped-JSON defence as `searchUserTasks`: `searchRows` guards the body and drops
-    // non-object rows so a malformed/changed engine response can't throw while reading
-    // `inst.processInstanceKey`.
-    for (const inst of rows) {
-      const key = presentKey(inst.processInstanceKey);
-      // Skip keyless items so a missing/null key can't leak in as "" (matches
-      // the live SDK adapter, which drops instances with no key).
-      if (key === undefined) continue;
-      if (wanted && !wanted.has(key)) continue;
-      const state = wasmStateToProcessInstanceState(inst.state);
-      if (state === undefined) continue;
-      if (filter?.state !== undefined && state !== filter.state) continue;
-      // Parent/root selectors mirror the live `SdkEngineClient` (honoured server-side there);
-      // apply them client-side against the engine's row linkage. The process-instance read model
-      // carries both keys, so a native child/descendant is selectable by its parent or root.
-      const parentProcessInstanceKey = presentKey(inst.parentProcessInstanceKey);
-      const rootProcessInstanceKey = presentKey(inst.rootProcessInstanceKey);
-      if (
-        wantParentProcessInstanceKey !== undefined &&
-        parentProcessInstanceKey !== wantParentProcessInstanceKey
-      ) {
-        continue;
-      }
-      if (
-        wantRootProcessInstanceKey !== undefined &&
-        rootProcessInstanceKey !== wantRootProcessInstanceKey
-      ) {
-        continue;
-      }
-      const identity = pickProcessDefinitionIdentity(inst);
-      if (
-        wantProcessDefinitionId !== undefined &&
-        identity.processDefinitionId !== wantProcessDefinitionId
-      ) {
-        continue;
-      }
-      out.push({
-        processInstanceKey: key,
-        state,
-        ...identity,
-        ...(parentProcessInstanceKey ? { parentProcessInstanceKey } : {}),
-        ...(rootProcessInstanceKey ? { rootProcessInstanceKey } : {}),
-      });
-    }
-    return out;
   }
 
   /**
@@ -801,6 +868,22 @@ export class WasmEngineClient implements EngineClient {
     filter?: ElementInstanceFilter,
   ): Promise<ElementInstanceSummary[]> {
     return deriveElementInstances(this.#snapshot(), filter);
+  }
+
+  /** The paged form of {@link searchElementInstances}: the generated query is built by urban's
+   *  shared `elementInstanceSearchRequest` (the SAME request `SdkEngineClient` sends — blank
+   *  selectors rejected, #725) and evaluated over the snapshot-derived rows (filter, sort, then
+   *  the caller's offset page — see {@link clientSidePage}). */
+  async searchElementInstancesPage(
+    query?: ElementInstanceSearchQuery,
+  ): Promise<SearchPage<ElementInstanceSummary>> {
+    return clientSidePage(
+      deriveElementInstanceRows(this.#snapshot()),
+      elementInstanceSearchRequest(query),
+      ELEMENT_INSTANCE_ROW_SCHEMA,
+      false,
+      projectElementInstance,
+    );
   }
 
   /**
@@ -827,6 +910,15 @@ export class WasmEngineClient implements EngineClient {
     return deriveWaitStates(this.#snapshot(), filter);
   }
 
+  /** The paged form of {@link searchElementInstanceWaitStates} (same deployed-floor guard, via
+   *  urban's shared `elementInstanceWaitStateSearchRequest`). */
+  async searchElementInstanceWaitStatesPage(
+    query?: ElementInstanceWaitStateSearchQuery,
+  ): Promise<SearchPage<ElementInstanceWaitState>> {
+    const request = elementInstanceWaitStateSearchRequest(query);
+    return clientSidePage(deriveWaitStates(this.#snapshot()), request, WAIT_STATE_ROW_SCHEMA, false, (w) => w);
+  }
+
   /** Fetch a single element instance by key — the snapshot-derived active set (see
    *  {@link searchElementInstances}) narrowed to the one whose key matches, or `null` when no
    *  such active element instance exists (mirrors `SdkEngineClient.getElementInstance`, which
@@ -849,36 +941,36 @@ export class WasmEngineClient implements EngineClient {
    *  incident carries `key`/`instanceKey`/`elementId`/`kind`/`reason` but no job key, so `jobKey`
    *  is left absent (matching `IncidentSummary`'s optional field); the element-instance key is
    *  resolved by joining `(instanceKey, elementId)` to the owning instance's `activeElements` —
-   *  the same index `searchElementInstanceWaitStates` uses, so the two cannot drift. The
-   *  `processInstanceKey`/`state` selectors are applied client-side, mirroring the effective
-   *  behaviour of the gateway-backed `SdkEngineClient`. */
+   *  the same index `searchElementInstanceWaitStates` uses, so the two cannot drift. The generated
+   *  filter (built by urban's shared `incidentSearchRequest`, the request `SdkEngineClient` sends)
+   *  is evaluated client-side over these rows (see {@link clientSidePage}). */
   async searchIncidents(filter?: IncidentFilter): Promise<IncidentSummary[]> {
-    // Only open (ACTIVE) incidents are retained in the snapshot; a request for any other
-    // lifecycle state cannot be satisfied here, so it yields nothing rather than a wrong row.
-    if (filter?.state !== undefined && filter.state !== "ACTIVE") return [];
+    return this.#incidents(filter ? { filter } : undefined, true).items;
+  }
+
+  /** The paged form of {@link searchIncidents}: urban's shared `incidentSearchRequest` evaluated
+   *  over the snapshot-derived incidents (see {@link clientSidePage}). */
+  async searchIncidentsPage(query?: IncidentSearchQuery): Promise<SearchPage<IncidentSummary>> {
+    return this.#incidents(query, false);
+  }
+
+  #incidents(query: IncidentSearchQuery | undefined, allPages: boolean): SearchPage<IncidentSummary> {
+    // Validate through the shared builder BEFORE reading the snapshot (a blank selector is rejected,
+    // never widened — #725), then evaluate the generated filter over every retained incident.
+    const request = incidentSearchRequest(query);
     const snapshot = this.#snapshot();
     const keyIndex = activeElementKeyIndex(snapshot);
-    // Normalize the request selector the same way the response mapper normalizes keys: a
-    // whitespace-only/padded `processInstanceKey` must not silently filter out every row (a blank
-    // selector is treated as absent, matching the presence rule used elsewhere in this file and the
-    // `SdkEngineClient` adapter — No Drift Surfaces).
-    const wantInstanceKey = presentKey(filter?.processInstanceKey);
     const out: IncidentSummary[] = [];
     for (const inc of records(snapshot.incidents)) {
       const incidentKey = presentKey(inc.key);
       const processInstanceKey = presentKey(inc.instanceKey);
       if (incidentKey === undefined || processInstanceKey === undefined) continue;
-      if (
-        wantInstanceKey !== undefined &&
-        processInstanceKey !== wantInstanceKey
-      ) {
-        continue;
-      }
       const elementId = presentString(inc.elementId);
       const elementInstanceKey = elementId !== undefined
         ? keyIndex.get(`${processInstanceKey}\u0000${elementId}`)
         : undefined;
-      const errorType = presentString(inc.kind);
+      const kind = presentString(inc.kind);
+      const errorType = kind !== undefined ? incidentErrorType(kind) : undefined;
       const errorMessage = presentString(inc.reason);
       out.push({
         incidentKey,
@@ -890,53 +982,91 @@ export class WasmEngineClient implements EngineClient {
         state: "ACTIVE",
       });
     }
-    return out;
+    return clientSidePage(out, request, INCIDENT_ROW_SCHEMA, allPages, (i) => i);
   }
 
-  /** Search process variables — the read counterpart to {@link setVariables}. Delegates to the
-   *  engine's real REST read channel (`POST /v2/variables/search`) and parses through the derived
-   *  `VariableSearchQueryResult` DTO. The read model does not yet honour filter/sort/page fields
-   *  server-side (it returns every variable), so the `processInstanceKey`/`scopeKey`/`name`
-   *  selectors are applied client-side — mirroring the *effective* behaviour of the gateway-backed
-   *  `SdkEngineClient`, which gets them honoured server-side; only the filtering site differs. Each
-   *  row carries its serialized JSON `value` and the engine's `isTruncated` flag. */
+  /** Search process variables — the read counterpart to {@link setVariables} — through the
+   *  read-model engine's own `searchVariables`, built and mapped by the SAME urban functions as
+   *  `SdkEngineClient` (`variableSearchRequest` / `mapVariableRow` — issue #636). */
   async searchVariables(filter?: VariableFilter): Promise<VariableSummary[]> {
-    const rows = searchAll<VariableSearchQueryResult["items"][number]>(
-      (q) => this.#liveEngine.searchVariables(q),
-      {} satisfies VariableSearchQuery,
-    );
-    const wantInstanceKey = presentKey(filter?.processInstanceKey);
-    const wantScopeKey = presentKey(filter?.scopeKey);
-    const wantName = present(filter?.name);
-    const out: VariableSummary[] = [];
-    // Same untyped-JSON defence as `searchProcessInstances`: `searchRows` guards the body and
-    // drops non-object rows so a malformed/changed engine response can't throw while mapping.
+    const split = splitUserTaskVariableFilter(filter);
+    if (split.taskKey === undefined) return this.#variables(split.filter ? { filter: split.filter } : undefined, true).items;
+    // `userTaskKey` (#704): the task's EFFECTIVE variables. The WASM engine has no
+    // effective-variables read channel, so resolve the task's scope chain (nearest first) and keep
+    // one row per name, the NEARER scope winning — parity with the gateway's
+    // `/user-tasks/{key}/effective-variables/search` that `SdkEngineClient` reads. `scopeKey`
+    // filters the RESOLVED rows, so a shadowed outer variable is not resurrected by asking for its
+    // scope. An unknown task (empty chain) matches nothing.
+    const { processInstanceKey, scopeKey, name } = split;
+    const chain = this.#userTaskScopeChain(split.taskKey);
+    if (chain.length === 0) return [];
+    const rows = this.#variables(
+      { filter: { ...(processInstanceKey ? { processInstanceKey } : {}), ...(name ? { name } : {}) } },
+      true,
+    ).items;
+    const depth = new Map(chain.map((k, i) => [k, i]));
+    const effective = new Map<string, { row: VariableSummary; depth: number }>();
     for (const row of rows) {
-      const variableKey = presentKey(row.variableKey);
-      const processInstanceKey = presentKey(row.processInstanceKey);
-      const name = presentString(row.name);
-      if (variableKey === undefined || processInstanceKey === undefined || name === undefined) {
-        continue;
-      }
-      // A process-level variable is scoped to the process instance itself; fall back to the
-      // process-instance key when the engine omits `scopeKey`, matching `SdkEngineClient`.
-      const scopeKey = presentKey(row.scopeKey) ?? processInstanceKey;
-      if (wantInstanceKey !== undefined && processInstanceKey !== wantInstanceKey) continue;
-      if (wantScopeKey !== undefined && scopeKey !== wantScopeKey) continue;
-      if (wantName !== undefined && name !== wantName) continue;
-      // The engine serializes `value` as a JSON string; keep a string as-is, otherwise JSON-encode
-      // so the field is always a string the caller can `JSON.parse` (parity with `SdkEngineClient`).
-      const value = typeof row.value === "string" ? row.value : JSON.stringify(row.value ?? null);
-      out.push({
-        variableKey,
-        name,
-        value,
-        scopeKey,
-        processInstanceKey,
-        isTruncated: row.isTruncated === true,
-      });
+      const d = depth.get(row.scopeKey);
+      if (d === undefined) continue;
+      const seen = effective.get(row.name);
+      if (seen === undefined || d < seen.depth) effective.set(row.name, { row, depth: d });
     }
-    return out;
+    return [...effective.values()]
+      .map((e) => e.row)
+      .filter((row) => scopeKey === undefined || row.scopeKey === scopeKey);
+  }
+
+  async searchVariablesPage(query?: VariableSearchQuery): Promise<SearchPage<VariableSummary>> {
+    return this.#variables(query, false);
+  }
+
+  #variables(query: VariableSearchQuery | undefined, allPages: boolean): SearchPage<VariableSummary> {
+    return this.#searchWithClientSelectors(
+      (q) => this.#liveEngine.searchVariables(q),
+      variableSearchRequest(query),
+      (row) => mapVariableRow(row, () => {}),
+      undefined,
+      allPages,
+    );
+  }
+
+  /** The scope chain of a user task, NEAREST first: the task's own element instance, each
+   *  enclosing flow scope (sub-process, multi-instance body/iteration), then the process
+   *  instance. The WASM engine has no effective-variables read channel, so the chain is derived
+   *  from its event log — `UserTaskCreated` names the task's element instance and each
+   *  `ElementActivating` its flow `scope` (`0` = the process instance itself). Empty for an
+   *  unknown task. */
+  #userTaskScopeChain(userTaskKey: string): string[] {
+    const events = this.#parseArray(this.#liveEngine.events());
+    const parent = new Map<string, string>();
+    let elementInstanceKey: string | undefined;
+    let processInstanceKey: string | undefined;
+    for (const ev of events) {
+      if (ev.type === "ElementActivating") {
+        const key = presentKey(ev.element_instance_key);
+        const instance = presentKey(ev.instance_key);
+        const scope = presentKey(ev.scope);
+        if (key !== undefined && instance !== undefined) {
+          parent.set(key, scope === undefined || scope === "0" ? instance : scope);
+        }
+      } else if (ev.type === "UserTaskCreated" && presentKey(ev.user_task_key) === userTaskKey) {
+        elementInstanceKey = presentKey(ev.element_instance_key);
+        processInstanceKey = presentKey(ev.instance_key);
+      }
+    }
+    if (elementInstanceKey === undefined || processInstanceKey === undefined) return [];
+    const chain = [elementInstanceKey];
+    let cursor = elementInstanceKey;
+    // Bounded walk (a cycle in a malformed log can never spin forever).
+    while (cursor !== processInstanceKey && chain.length <= parent.size + 1) {
+      const next = parent.get(cursor);
+      if (next === undefined) break;
+      chain.push(next);
+      cursor = next;
+    }
+    if (cursor !== processInstanceKey) chain.push(processInstanceKey);
+    return chain;
   }
 
   /** Search jobs — the "is it actually stuck" read (a `CREATED` job WITH a `worker` set is leased,
@@ -945,15 +1075,20 @@ export class WasmEngineClient implements EngineClient {
    *  snapshot job carries `key`/`jobType`/`instanceKey`/`elementId`/`retries`/`state`. The pull-based
    *  WASM engine locks a job to a worker only transiently inside {@link drain}, so a parked job has
    *  no `worker`/`deadline` — both are emitted only when the snapshot carries them (matching
-   *  `JobSummary`'s optional fields). The `processInstanceKey`/`state`/`type`/`elementId`/`worker`
-   *  selectors are applied client-side, mirroring the effective behaviour of the gateway-backed
-   *  `SdkEngineClient`. */
+   *  `JobSummary`'s optional fields). The generated filter (urban's shared `jobSearchRequest`) is
+   *  evaluated client-side over these rows (see {@link clientSidePage}). */
   async searchJobs(filter?: JobFilter): Promise<JobSummary[]> {
-    const wantInstanceKey = presentKey(filter?.processInstanceKey);
-    const wantState = present(filter?.state);
-    const wantType = present(filter?.type);
-    const wantElementId = present(filter?.elementId);
-    const wantWorker = present(filter?.worker);
+    return this.#jobs(filter ? { filter } : undefined, true).items;
+  }
+
+  /** The paged form of {@link searchJobs}: urban's shared `jobSearchRequest` evaluated over the
+   *  snapshot-derived jobs (see {@link clientSidePage}). */
+  async searchJobsPage(query?: JobSearchQuery): Promise<SearchPage<JobSummary>> {
+    return this.#jobs(query, false);
+  }
+
+  #jobs(query: JobSearchQuery | undefined, allPages: boolean): SearchPage<JobSummary> {
+    const request = jobSearchRequest(query);
     const out: JobSummary[] = [];
     for (const job of records(this.#snapshot().jobs)) {
       const jobKey = presentKey(job.key);
@@ -970,13 +1105,8 @@ export class WasmEngineClient implements EngineClient {
       const retries = typeof job.retries === "number" && Number.isFinite(job.retries)
         ? job.retries
         : undefined;
-      if (wantInstanceKey !== undefined && processInstanceKey !== wantInstanceKey) continue;
-      if (wantState !== undefined && state !== wantState) continue;
-      if (wantType !== undefined && type !== wantType) continue;
-      if (wantElementId !== undefined && elementId !== wantElementId) continue;
       // An unset `worker` cannot match a `worker` selector — a queued job is excluded from a
       // "leased by worker X" search, matching the live engine's server-side filter.
-      if (wantWorker !== undefined && worker !== wantWorker) continue;
       out.push({
         jobKey,
         type,
@@ -988,7 +1118,7 @@ export class WasmEngineClient implements EngineClient {
         ...(deadline ? { deadline } : {}),
       });
     }
-    return out;
+    return clientSidePage(out, request, JOB_ROW_SCHEMA, allPages, (j) => j);
   }
 
   /** Fetch the deployed BPMN XML of a process definition by key — the deployed routing model (with
@@ -1084,6 +1214,7 @@ export class WasmEngineClient implements EngineClient {
    *  `jobLeaseToken`). Use it for an agent job type that has NO registered worker, then settle the
    *  attempt with {@link completeLeasedJob} / {@link failLeasedJob}. */
   leaseJobs(jobType: string, maxJobs = 1): LeasedJob[] {
+    this.#admit();
     return this.#parseArray(
       this.#liveEngine.activateJobs(jobType, maxJobs, JOB_LOCK_MS, "urban-testkit", true),
     ).flatMap((raw) => {
@@ -1098,15 +1229,19 @@ export class WasmEngineClient implements EngineClient {
 
   /** Complete a {@link leaseJobs} attempt (committing its agent history), then drain. */
   async completeLeasedJob(job: LeasedJob, variables: Record<string, unknown> = {}): Promise<void> {
-    this.#liveEngine.completeJob(job.jobKey, JSON.stringify(variables), job.jobLeaseToken);
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.completeJob(job.jobKey, JSON.stringify(variables), job.jobLeaseToken);
+      await this.drain();
+    });
   }
 
   /** Fail a {@link leaseJobs} attempt with `retries` left (its agent history stays PENDING until a
    *  later attempt's completion discards it), then drain. */
   async failLeasedJob(job: LeasedJob, retries: number, message = "failed"): Promise<void> {
-    this.#liveEngine.failJob(job.jobKey, retries, message, job.jobLeaseToken);
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.failJob(job.jobKey, retries, message, job.jobLeaseToken);
+      await this.drain();
+    });
   }
 
   /** Testkit-only driver: create an agent instance on the read-model engine
@@ -1114,6 +1249,7 @@ export class WasmEngineClient implements EngineClient {
    *  CONFIGURATION). Returns the engine's parsed creation result (`agentInstanceKey`,
    *  `createdHistory`). Lets a test produce transcripts the agent reads above then observe. */
   createAgentInstance(request: Record<string, unknown>): Record<string, unknown> {
+    this.#admit();
     const out: unknown = JSON.parse(this.#liveEngine.createAgentInstance(JSON.stringify(request)));
     return isRecord(out) ? out : {};
   }
@@ -1125,6 +1261,7 @@ export class WasmEngineClient implements EngineClient {
     agentInstanceKey: string,
     request: Record<string, unknown>,
   ): Record<string, unknown> {
+    this.#admit();
     const out: unknown = JSON.parse(
       this.#liveEngine.updateAgentInstance(requireKey(agentInstanceKey, "agentInstanceKey"), JSON.stringify(request)),
     );
@@ -1136,8 +1273,10 @@ export class WasmEngineClient implements EngineClient {
    *  {@link updateJobRetries}). Drains afterward so a re-activated job is served, mirroring a live
    *  push engine (parity with `SdkEngineClient`, whose engine serves it server-side). */
   async resolveIncident(input: { incidentKey: string }): Promise<void> {
-    this.#liveEngine.resolveIncident(requireKey(input.incidentKey, "incidentKey"));
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.resolveIncident(requireKey(input.incidentKey, "incidentKey"));
+      await this.drain();
+    });
   }
 
   /** Set a failed job's remaining retries — the "retry a failed job" operation. Bumping retries
@@ -1145,16 +1284,18 @@ export class WasmEngineClient implements EngineClient {
    *  return it to the pool. Drains afterward for the same push-parity reason as the other
    *  mutating calls. */
   async updateJobRetries(input: { jobKey: string; retries: number }): Promise<void> {
-    const jobKey = requireKey(input.jobKey, "jobKey");
-    // `retries` reaches the engine as the job's remaining retry count, and `number` admits `NaN`,
-    // fractional, and negative values — none of which is a valid retry count. Reject them up front
-    // so a tool-driven call fails with a clear message instead of an opaque engine error, matching
-    // `SdkEngineClient.updateJobRetries`.
-    if (!Number.isInteger(input.retries) || input.retries < 0) {
-      throw new Error("retries must be a non-negative integer");
-    }
-    this.#liveEngine.updateRetries(jobKey, input.retries);
-    await this.drain();
+    return this.#op(async () => {
+      const jobKey = requireKey(input.jobKey, "jobKey");
+      // `retries` reaches the engine as the job's remaining retry count, and `number` admits `NaN`,
+      // fractional, and negative values — none of which is a valid retry count. Reject them up front
+      // so a tool-driven call fails with a clear message instead of an opaque engine error, matching
+      // `SdkEngineClient.updateJobRetries`.
+      if (!Number.isInteger(input.retries) || input.retries < 0) {
+        throw new Error("retries must be a non-negative integer");
+      }
+      this.#liveEngine.updateRetries(jobKey, input.retries);
+      await this.drain();
+    });
   }
 
   /** Set (merge) variables into a scope (`scopeKey` is a process-instance or element-instance
@@ -1166,45 +1307,161 @@ export class WasmEngineClient implements EngineClient {
     variables: Record<string, unknown>;
     local?: boolean;
   }): Promise<void> {
-    this.#liveEngine.setVariables(
-      requireKey(input.scopeKey, "scopeKey"),
-      JSON.stringify(input.variables),
-      input.local ?? false,
-    );
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.setVariables(
+        requireKey(input.scopeKey, "scopeKey"),
+        JSON.stringify(input.variables),
+        input.local ?? false,
+      );
+      await this.drain();
+    });
   }
 
   async registerWorker(
     jobType: string,
     handler: JobHandler,
-    options?: { workerName?: string; maxParallelJobs?: number; timeoutMs?: number; fetchVariables?: string[] },
+    options?: RegisterWorkerOptions,
   ): Promise<WorkerSubscription> {
-    // Gate registration on the same live-engine boundary every other public op uses (No Drift
-    // Surfaces): after close()/free() a fresh worker would be inserted into `#workers` (already
-    // cleared by `#doClose`) and — because `drain()` bails on `#closing` — the call would still
-    // resolve with a live-looking subscription that retains the handler on a freed engine. Touch
-    // `#liveEngine` for its freed-throw side effect so that misuse faults with the categorical
-    // "used after close()" error instead of leaking a subscription over a dead handle.
-    void this.#liveEngine;
-    this.#workers.set(jobType, {
-      handler,
-      workerName: options?.workerName ?? `urban-testkit:${jobType}`,
-      maxParallelJobs: options?.maxParallelJobs ?? DEFAULT_MAX_JOBS,
-      timeoutMs: options?.timeoutMs,
-      fetchVariables: options?.fetchVariables,
+    return this.#op(async () => {
+      // Gate registration on the same live-engine boundary every other public op uses (No Drift
+      // Surfaces): after close()/free() a fresh worker would be inserted into `#workers` (already
+      // cleared by `#doClose`) and — because `drain()` bails on `#closing` — the call would still
+      // resolve with a live-looking subscription that retains the handler on a freed engine. Touch
+      // `#liveEngine` for its freed-throw side effect so that misuse faults with the categorical
+      // "used after close()" error instead of leaking a subscription over a dead handle.
+      void this.#liveEngine;
+      this.#workers.set(jobType, {
+        handler,
+        workerName: options?.workerName ?? `urban-testkit:${jobType}`,
+        maxParallelJobs: options?.maxParallelJobs ?? DEFAULT_MAX_JOBS,
+        timeoutMs: options?.timeoutMs,
+        fetchVariables: options?.fetchVariables,
+        onCompleteFailure: options?.onCompleteFailure,
+      });
+      // A freshly-registered worker picks up any jobs already waiting for its type — unless a
+      // {@link deferDrains} scope is open, which owes one drain on exit instead (issue #720: a
+      // drain per registration activates every registered type, so mounting N workers would
+      // otherwise cost ~N²/2 `activateJobs` calls on an engine that has no jobs yet).
+      // Only registrations made inside a scope's OWN async context defer: an independent call outside
+      // every scope drains immediately, so an unrelated scope's rejection cannot strand its jobs.
+      // The marker is per-callback and invalidated when it settles: an async descendant (timer,
+      // `.then`) that outlives its scope inherits the context but must drain itself (no scope will).
+      if (this.#deferContext.getStore()?.open === true) this.#drainOwed = true;
+      else await this.drain();
+      const workers = this.#workers;
+      return {
+        jobType,
+        async unsubscribe() {
+          workers.delete(jobType);
+        },
+      };
     });
-    // A freshly-registered worker picks up any jobs already waiting for its type.
-    await this.drain();
-    const workers = this.#workers;
-    return {
-      jobType,
-      async unsubscribe() {
-        workers.delete(jobType);
-      },
-    };
   }
 
-  async close(): Promise<void> {
+  /** Marks the async context of an open {@link deferDrains} callback: only registrations made
+   *  there defer their drain. */
+  readonly #deferContext = new AsyncLocalStorage<{ open: boolean }>();
+  /** Open {@link deferDrains} scopes (nested scopes count). */
+  #drainDeferrals = 0;
+  /** A registration inside an open {@link deferDrains} scope skipped its drain; the next
+   *  successful scope exit drains it. */
+  #drainOwed = false;
+  /** The owed drain a successful scope exit is currently running: an overlapping scope that exits
+   *  successfully meanwhile awaits it too, so it never resolves over unfinished jobs or a failed drain. */
+  #scopeDrain: Promise<void> | undefined;
+  /** Per open {@link deferDrains} scope: the first owed-drain failure it has not yet observed. A
+   *  shared owed drain that rejects while other scopes are still open records its error for each of
+   *  them (and re-owes the drain), so none resolves successfully over a failed drain. */
+  #openScopes = new Map<symbol, { error?: unknown }>();
+
+  /**
+   * Run `run` with the per-registration drain deferred: every {@link registerWorker} call inside
+   * the scope skips its own drain, and each scope that owes one runs ONE {@link drain} when `run`
+   * resolves (a rejection propagates undrained), so jobs already waiting for a just-registered type are still
+   * served before this resolves. Mounting N workers this way costs one activation pass instead of
+   * ~N²/2 `activateJobs` calls (issue #720). Only the registration drain is deferred: every other
+   * operation (createInstance, publishMessage, …) still drains as usual. `bootTestApp` wraps the
+   * app's `start()` in this scope.
+   */
+  async deferDrains<T>(run: () => Promise<T>): Promise<T> {
+    this.#drainDeferrals++;
+    const scope = Symbol("deferDrains");
+    const state: { error?: unknown } = {};
+    this.#openScopes.set(scope, state);
+    try {
+      return await this.#runDeferred(run, state);
+    } finally {
+      this.#openScopes.delete(scope);
+    }
+  }
+
+  async #runDeferred<T>(run: () => Promise<T>, state: { error?: unknown }): Promise<T> {
+    let result: T;
+    const marker = { open: true };
+    try {
+      result = await this.#deferContext.run(marker, run);
+    } catch (err) {
+      marker.open = false;
+      this.#drainDeferrals--;
+      // Only the last open scope may forget the owed drain: with an overlapping scope still open,
+      // that scope's exit drains it, so no waiting job is stranded by this rejection.
+      if (this.#drainDeferrals === 0) this.#drainOwed = false;
+      throw err;
+    }
+    marker.open = false;
+    this.#drainDeferrals--;
+    // Drain on EVERY successful exit that owes one, not only the outermost: an independent
+    // overlapping scope sharing the counter must not let this one resolve with its registrations
+    // undrained. (A nested scope draining early only costs an extra pass, never correctness.)
+    if (this.#drainOwed) {
+      this.#drainOwed = false;
+      // Chain behind any owed drain still in flight (rather than overwriting it): a scope awaiting
+      // the earlier drain must also see this one's outcome, since in-flight errors are consumed once
+      // and the earlier drain may have served registrations this one owes.
+      const prior = this.#scopeDrain;
+      const pending =
+        prior === undefined
+          ? this.drain()
+          : prior.then(
+              () => this.drain(),
+              async (err: unknown) => {
+                await this.drain().catch(() => undefined);
+                throw err;
+              },
+            );
+      this.#scopeDrain = pending;
+      try {
+        await pending;
+      } catch (err) {
+        // Scopes still open registered under this drain's owed flag: they must not later resolve
+        // as if it had succeeded. Hand each its failure and re-owe the drain so its exit retries it.
+        for (const other of this.#openScopes.values()) {
+          if (other !== state && !("error" in other)) other.error = err;
+        }
+        if (this.#drainDeferrals > 0) this.#drainOwed = true;
+        throw err;
+      } finally {
+        if (this.#scopeDrain === pending) this.#scopeDrain = undefined;
+      }
+    } else if (this.#scopeDrain !== undefined) {
+      // Another scope cleared the owed flag and is still draining (possibly our registrations too):
+      // share its outcome rather than resolving early.
+      // Loop: a later scope may chain a newer drain onto it while we wait; settle on the latest.
+      let seen: Promise<void> | undefined;
+      while (this.#scopeDrain !== undefined && this.#scopeDrain !== seen) {
+        seen = this.#scopeDrain;
+        await seen;
+      }
+    }
+    if ("error" in state) throw state.error;
+    return result;
+  }
+
+  /** Options for {@link close}. `settleTimeoutMs` bounds (in real time) the wait for in-flight
+   *  handlers/operations before `free()`; on expiry close() rejects WITHOUT freeing (a leak is safer
+   *  than a use-after-free) so the caller can cancel/retry. Only the call that starts the memoized
+   *  teardown run applies its options. Defaults to {@link DEFAULT_CLOSE_SETTLE_TIMEOUT_MS}. */
+  async close(options?: { settleTimeoutMs?: number }): Promise<void> {
     // A worker handler can call close() (it reaches the engine via `AppApi`). Record its OWN tracked
     // promise as a close-awaiter so `#settleInflight()` excludes it from the wait: that promise cannot
     // settle until close() returns, so waiting on it would deadlock. Register here for EVERY handler
@@ -1240,15 +1497,20 @@ export class WasmEngineClient implements EngineClient {
         settle = resolve;
         fail = reject;
       });
-      this.#doClose().then(settle, (err: unknown) => {
-        if (!this.#freed) this.#closeRun = undefined;
+      this.#doClose(options?.settleTimeoutMs ?? DEFAULT_CLOSE_SETTLE_TIMEOUT_MS).then(settle, (err: unknown) => {
+        if (!this.#freed) {
+          this.#closeRun = undefined;
+          // A pre-free failure retires this run's exclusions: a handler that caught the failure and
+          // kept working is live again, so a retried close() must await it unless it re-enters close().
+          this.#closeAwaiters.clear();
+        }
         fail(err);
       });
     }
     return this.#closeRun;
   }
 
-  async #doClose(): Promise<void> {
+  async #doClose(settleTimeoutMs: number): Promise<void> {
     // Enter the shutdown state up front (idempotent). `#closing` gates a concurrently-suspended
     // `drain()` from activating jobs on an engine that is about to be freed, and aborting `#shutdown`
     // cancels handlers parked on the app clock's `wait()` — a virtual timer no `advanceTime` will
@@ -1276,7 +1538,7 @@ export class WasmEngineClient implements EngineClient {
     // released engine, reproducing the very issue #446 use-after-free the drain exists to prevent.
     // Leaving the engine allocated is a leak, but a leak is strictly safer than a use-after-free,
     // and it keeps the engine available for the caller to cancel/retry while the failure surfaces.
-    await this.#settleInflight();
+    await this.#settleInflight(settleTimeoutMs);
     // Reached only once `#inflight` is empty — safe to release the engine.
     this.#workers.clear();
     this.#workerMocks.clear();
@@ -1326,8 +1588,10 @@ export class WasmEngineClient implements EngineClient {
   /** Advance the virtual clock by `ms`, firing due timers, then drain workers so
    *  any jobs the timers created are served. */
   async advanceTime(ms: number): Promise<void> {
-    this.#liveEngine.advanceTime(ms);
-    await this.drain();
+    return this.#op(async () => {
+      this.#liveEngine.advanceTime(ms);
+      await this.drain();
+    });
   }
 
   /** The current virtual clock (ms). */
@@ -1510,7 +1774,35 @@ export class WasmEngineClient implements EngineClient {
    *  forever — {@link close} treats that throw as "not settled" and pointedly does NOT free. A
    *  handler that self-initiates close() (or a peer that re-enters it) is excluded from the wait (see
    *  the body) so it does not dead-await itself. */
-  async #settleInflight(): Promise<void> {
+  async #settleInflight(timeoutMs: number): Promise<void> {
+    // Real-time bound (issue #449): a never-settling handler is one pending promise, invisible to the
+    // iteration cap below, so race the whole settlement against a wall-clock deadline.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<"expired">((resolve) => {
+      timer = setTimeout(() => resolve("expired"), timeoutMs);
+    });
+    let abandoned = false;
+    const settling = this.#settlePeers(() => abandoned);
+    // After an expiry the abandoned pass may still reject later; never let that escape unhandled.
+    settling.catch(() => {});
+    try {
+      const outcome = await Promise.race([settling, expired]);
+      if (outcome === "expired") {
+        abandoned = true;
+        throw new WorkerSettlementError(timeoutMs, this.#unsettledPeers().length, {
+          message:
+            `close() timed out after ${timeoutMs}ms waiting for in-flight handlers/operations to settle ` +
+            "(a worker handler stalled on real-time work?); the engine was NOT freed",
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+      // Unblock a settle pass still parked on its wake so it does not leak past the timeout.
+      this.#closeAwaiterWake?.();
+    }
+  }
+
+  async #settlePeers(abandoned: () => boolean): Promise<"settled"> {
     // A worker handler can itself call close() (workers reach the engine via `AppApi`), so its OWN
     // tracked promise sits in `#inflight` while it awaits close(). That promise can only settle AFTER
     // close() returns, so waiting on it here would deadlock — close() awaiting the handler that is
@@ -1521,7 +1813,8 @@ export class WasmEngineClient implements EngineClient {
     // whenever it adds an awaiter — and re-filter the moment a peer parks on close(). For an external
     // close() the set is empty and nothing is excluded — the original whole-set wait, unchanged.
     for (let i = 0; i < MAX_DRAIN_ITERATIONS; i++) {
-      const peers = [...this.#inflight].filter((p) => !this.#closeAwaiters.has(p));
+      if (abandoned()) return "settled";
+      const peers = this.#unsettledPeers();
       if (peers.length === 0) break;
       const woken = new Promise<void>((resolve) => {
         this.#closeAwaiterWake = resolve;
@@ -1529,12 +1822,25 @@ export class WasmEngineClient implements EngineClient {
       await Promise.race([Promise.allSettled(peers), woken]);
       this.#closeAwaiterWake = undefined;
     }
-    if ([...this.#inflight].some((p) => !this.#closeAwaiters.has(p))) {
-      throw new Error(
-        `close() did not settle in-flight handlers after ${MAX_DRAIN_ITERATIONS} iterations ` +
+    if (this.#unsettledPeers().length > 0) {
+      throw new WorkerSettlementError(0, this.#unsettledPeers().length, {
+        message:
+          `close() did not settle in-flight handlers after ${MAX_DRAIN_ITERATIONS} iterations ` +
           "(a worker handler perpetually re-creating in-flight work?)",
-      );
+      });
     }
+    return "settled";
+  }
+
+  /** Everything {@link #settleInflight} must await before `free()`: every in-flight handler minus
+   *  close-awaiters (their own promise can only settle after close() returns), plus EVERY in-flight
+   *  public op (issue #449). An op is never excluded, even one a close-awaiter issued: an op accepted
+   *  before shutdown does not await close(), so it settles on its own — but its continuation may
+   *  still touch the engine (e.g. `createInstance({ awaitCompletion })` reading the instance's
+   *  variables), so `free()` must wait for it. */
+  #unsettledPeers(): Promise<void>[] {
+    const handlers = [...this.#inflight].filter((p) => !this.#closeAwaiters.has(p));
+    return [...handlers, ...this.#ops];
   }
 
   /** Surface (once) the first engine-completion error any tracked handler captured, clearing it so
@@ -1650,7 +1956,36 @@ export class WasmEngineClient implements EngineClient {
       // is guarded categorically by the `#liveEngine` accessor, which throws after `free()`; this
       // narrow `#freed` return only silences the job's own final `completeJob`.)
       if (this.#freed) return;
-      this.#engine.completeJob(jobKey, JSON.stringify(out ?? {}));
+      // Serialize OUTSIDE the completion-failure seam: an unserializable result (BigInt, cycle) is
+      // a handler-result error and must reach `#failFromError` (spend a retry / raise an incident),
+      // not be mistaken for an engine completion failure that leaves the job locked.
+      const payload = JSON.stringify(out ?? {});
+      try {
+        this.#engine.completeJob(jobKey, payload);
+      } catch (completeErr) {
+        // Completion-failure seam (issue #769): surface the failure to the worker's hook exactly
+        // like the live SDK adapter (job, HTTP status — none here — and cause), isolating a
+        // throwing hook so it can never change the outcome. Then RETURN, leaving the job locked
+        // for redelivery as the SDK adapter does: the handler succeeded, so routing the completion
+        // error into `#failFromError` would wrongly spend a retry (or park it as an incident).
+        // Redelivery: the WASM engine re-activates the still-locked job once its lock horizon
+        // (`timeoutMs`, default JOB_LOCK_MS) elapses on the virtual clock: `advanceTime` to or beyond
+        // the lock deadline makes it ELIGIBLE for redelivery. Dispatch itself still waits for this
+        // hook to settle, since `drain()` skips job keys that are in flight (pinned by the
+        // conformance suite once the hook has settled, issue #774).
+        const hook = worker.onCompleteFailure;
+        if (hook) {
+          try {
+            // Run the hook under the same handler context as the handler itself: a hook that
+            // awaits close() must be recognised as this job's own close-awaiter and excluded from
+            // `#settleInflight()`, or shutdown would wait on the very job awaiting it (deadlock).
+            await this.#handlerContext.run(store, () => hook({ job, status: undefined, cause: completeErr }));
+          } catch {
+            // A hook error is swallowed by contract (see RegisterWorkerOptions.onCompleteFailure).
+          }
+        }
+        return;
+      }
     } catch (err) {
       // Same guard on the failure path: a handler that entered close() and then threw has no live
       // engine to fail the job against. (Only a handler parked INSIDE close() can run past `free()`:
@@ -1704,7 +2039,9 @@ export class WasmEngineClient implements EngineClient {
     }
     this.#engine.failJob(
       jobKey,
-      Math.max(0, retries - 1),
+      // A non-retryable error (e.g. a missing required variable, issue #154) re-fails identically
+      // on redelivery — park it as an incident now, exactly as the live SDK adapter does.
+      isNonRetryable(err) ? 0 : Math.max(0, retries - 1),
       err instanceof Error ? err.message : String(err),
     );
   }
@@ -1798,26 +2135,144 @@ export function deriveElementInstances(
   snapshot: Record<string, unknown>,
   filter?: ElementInstanceFilter,
 ): ElementInstanceSummary[] {
-  const out: ElementInstanceSummary[] = [];
-  // Only ACTIVE element instances are retained (with keys) in the snapshot; a request for any
-  // other lifecycle state cannot be satisfied here, so it yields nothing rather than a wrong row.
-  if (filter?.state !== undefined && filter.state !== "ACTIVE") return out;
+  // Validate + normalize the filter through urban's shared request builder (No Drift Surfaces).
+  const wire = elementInstanceSearchRequest(filter ? { filter } : undefined).filter;
+  assertSearchRequestSupported({ filter: wire }, ELEMENT_INSTANCE_ROW_SCHEMA);
+  return deriveElementInstanceRows(snapshot)
+    .filter((row) => matchesSearchFilter(row, wire, ELEMENT_INSTANCE_ROW_SCHEMA))
+    .map(projectElementInstance);
+}
+
+/** An internal element-instance search row: the public summary plus the generated selector fields
+ *  the snapshot can answer but the summary does not carry (`hasIncident`, `incidentKey`,
+ *  `processDefinitionId`). Filtering and sorting run over these rows; the summary is projected
+ *  afterwards ({@link projectElementInstance}). */
+interface ElementInstanceRow extends ElementInstanceSummary {
+  readonly hasIncident: boolean;
+  readonly incidentKey?: string;
+  readonly processDefinitionId?: string;
+}
+
+/** The fields an {@link ElementInstanceRow} answers; any other generated selector or sort field
+ *  fails loudly ({@link UnsupportedSearchSelectorError}) rather than silently matching nothing. */
+export const ELEMENT_INSTANCE_ROW_SCHEMA: SearchRowSchema = {
+  operation: "searchElementInstances",
+  fields: new Set([
+    "elementInstanceKey", "processInstanceKey", "elementId", "state", "hasIncident", "incidentKey", "processDefinitionId",
+  ]),
+};
+
+/** Element instances with ALL their derivable selector fields (see {@link ElementInstanceRow}).
+ *  Only ACTIVE element instances are retained (with keys) in the snapshot, so a request for any
+ *  other lifecycle state matches nothing rather than a wrong row. */
+export function deriveElementInstanceRows(snapshot: Record<string, unknown>): ElementInstanceRow[] {
+  // An incident is raised on (instance, elementId); index the first one per active element.
+  const incidentByElement = new Map<string, string>();
+  for (const inc of records(snapshot.incidents)) {
+    const instanceKey = presentKey(inc.instanceKey);
+    const elementId = presentString(inc.elementId);
+    const incidentKey = presentKey(inc.key);
+    if (instanceKey === undefined || elementId === undefined || incidentKey === undefined) continue;
+    const id = `${instanceKey}\u0000${elementId}`;
+    if (!incidentByElement.has(id)) incidentByElement.set(id, incidentKey);
+  }
+  const out: ElementInstanceRow[] = [];
   for (const inst of records(snapshot.instances)) {
     const processInstanceKey = presentKey(inst.key);
     if (processInstanceKey === undefined) continue;
-    if (filter?.processInstanceKey !== undefined && processInstanceKey !== filter.processInstanceKey) {
-      continue;
-    }
+    const processDefinitionId = presentString(inst.processId);
     for (const el of records(inst.activeElements)) {
       const elementInstanceKey = presentKey(el.key);
       const elementId = presentString(el.elementId);
       if (elementInstanceKey === undefined || elementId === undefined) continue;
-      if (filter?.elementId !== undefined && elementId !== filter.elementId) continue;
-      out.push({ elementInstanceKey, processInstanceKey, elementId, state: "ACTIVE" });
+      const incidentKey = incidentByElement.get(`${processInstanceKey}\u0000${elementId}`);
+      out.push({
+        elementInstanceKey,
+        processInstanceKey,
+        elementId,
+        state: "ACTIVE",
+        hasIncident: incidentKey !== undefined,
+        ...(incidentKey ? { incidentKey } : {}),
+        ...(processDefinitionId ? { processDefinitionId } : {}),
+      });
     }
   }
   return out;
 }
+
+/** Project an internal {@link ElementInstanceRow} onto the public summary. */
+export function projectElementInstance(row: ElementInstanceRow): ElementInstanceSummary {
+  return {
+    elementInstanceKey: row.elementInstanceKey,
+    processInstanceKey: row.processInstanceKey,
+    elementId: row.elementId,
+    state: row.state,
+  };
+}
+
+/** Evaluate a shared-builder wire request (`{ filter, sort?, page? }`) over snapshot-derived rows:
+ *  the generated filter (every operator, `$or`) via {@link matchesSearchFilter}, the `sort` via
+ *  {@link sortSearchRows}, then the caller's offset page via {@link paginateFiltered} (every row
+ *  when `allPages` — the non-paged `search*` reads). The one client-side search path the
+ *  snapshot-derived job/incident/element-instance/wait-state reads share, so none can drift. */
+export function clientSidePage<T extends object, R>(
+  rows: readonly T[],
+  request: { filter: Record<string, unknown>; sort?: unknown[]; page?: Record<string, unknown> },
+  schema: SearchRowSchema,
+  allPages: boolean,
+  project: (row: T) => R,
+): SearchPage<R> {
+  assertSearchRequestSupported(request, schema);
+  const matched = sortSearchRows(rows.filter((r) => matchesSearchFilter(r, request.filter, schema)), request.sort, schema);
+  const page = paginateFiltered(matched, allPages ? undefined : request.page);
+  return { items: page.items.map(project), page: page.page };
+}
+
+/** The fields a derived wait-state row answers (see {@link ELEMENT_INSTANCE_ROW_SCHEMA}). The
+ *  snapshot has no parent/root linkage or BPMN element type, so `rootProcessInstanceKey` and
+ *  `elementType` selectors fail loudly instead of matching nothing. */
+export const WAIT_STATE_ROW_SCHEMA: SearchRowSchema = {
+  operation: "searchElementInstanceWaitStates",
+  fields: new Set([
+    "elementInstanceKey", "processInstanceKey", "elementId", "waitStateType",
+    "jobType", "jobKey", "messageName", "correlationKey", "userTaskKey",
+  ]),
+};
+
+/** The fields a derived incident row answers (no `creationTime`/`jobKey`/definition data in the
+ *  snapshot — those selectors fail loudly). */
+export const INCIDENT_ROW_SCHEMA: SearchRowSchema = {
+  operation: "searchIncidents",
+  fields: new Set(["incidentKey", "processInstanceKey", "elementId", "elementInstanceKey", "errorType", "errorMessage", "state"]),
+};
+
+/** The engine's snapshot incident `kind` → the generated REST `errorType` taxonomy — a mirror of
+ *  the read model's `incident_error_type_enum` (nano-search `incident.rs`), so a generated
+ *  `errorType` filter/sort over the snapshot answers what the gateway would. An unmapped kind is
+ *  `UNKNOWN` (the taxonomy's honest catch-all), never the raw camelCase spelling. */
+const INCIDENT_ERROR_TYPES: Readonly<Record<string, IncidentErrorTypeEnum>> = {
+  jobNoRetries: "JOB_NO_RETRIES",
+  noMatchingSequenceFlow: "CONDITION_ERROR",
+  expressionEvaluation: "EXTRACT_VALUE_ERROR",
+  unhandledError: "UNHANDLED_ERROR_EVENT",
+  decisionEvaluation: "DECISION_EVALUATION_ERROR",
+  calledElementError: "CALLED_ELEMENT_ERROR",
+  ioMapping: "IO_MAPPING_ERROR",
+  extractValueError: "EXTRACT_VALUE_ERROR",
+  variablesLost: "UNKNOWN",
+  stepBudgetExceeded: "UNKNOWN",
+};
+
+export function incidentErrorType(kind: string): IncidentErrorTypeEnum {
+  return Object.hasOwn(INCIDENT_ERROR_TYPES, kind) ? INCIDENT_ERROR_TYPES[kind] ?? "UNKNOWN" : "UNKNOWN";
+}
+
+/** The fields a derived job row answers (no `kind`/timestamps/definition data in the snapshot —
+ *  those selectors fail loudly). `worker`/`deadline` are answerable: their absence is real. */
+export const JOB_ROW_SCHEMA: SearchRowSchema = {
+  operation: "searchJobs",
+  fields: new Set(["jobKey", "type", "state", "processInstanceKey", "worker", "retries", "elementId", "deadline"]),
+};
 
 /** Derive element-instance wait states from the snapshot's park collections (see
  *  {@link WasmEngineClient.searchElementInstanceWaitStates}). Synthesizes only the deployed
@@ -1835,17 +2290,14 @@ export function deriveWaitStates(
   // Reject an out-of-floor `waitStateType` up front, mirroring the gateway-backed
   // `SdkEngineClient` (which fails the same filter with HTTP 422). Enforced through the shared
   // guard so the floor has one canonical definition (No Drift Surfaces).
-  assertDeployedWaitStateType(filter?.waitStateType);
+  // The shared builder asserts the floor and validates/normalizes the generated filter.
+  const wire = elementInstanceWaitStateSearchRequest(filter ? { filter } : undefined).filter;
+  assertSearchRequestSupported({ filter: wire }, WAIT_STATE_ROW_SCHEMA);
   const keyIndex = activeElementKeyIndex(snapshot);
   const activeById = activeElementIdByKey(snapshot);
   const out: ElementInstanceWaitState[] = [];
   const accept = (w: ElementInstanceWaitState): void => {
-    if (filter?.processInstanceKey !== undefined && w.processInstanceKey !== filter.processInstanceKey) {
-      return;
-    }
-    if (filter?.elementId !== undefined && w.elementId !== filter.elementId) return;
-    if (filter?.waitStateType !== undefined && w.waitStateType !== filter.waitStateType) return;
-    out.push(w);
+    if (matchesSearchFilter(w, wire, WAIT_STATE_ROW_SCHEMA)) out.push(w);
   };
 
   // JOB parks — a service task awaiting a worker. A JOB without a jobType is malformed; skip it.
@@ -2053,4 +2505,14 @@ export function parseForm(
     ...(typeof body.version === "number" ? { version: body.version } : {}),
     schema,
   };
+}
+
+/**
+ * `isNonRetryableError` is resolved through the namespace (not a named import) so the testkit still
+ * loads against an `@nanobpm/urban` inside its peer range that predates the helper (issue #154).
+ * Such an Urban never throws a non-retryable error, so treating every error as retryable is exact.
+ */
+function isNonRetryable(err: unknown): boolean {
+  const guard: unknown = Reflect.get(urbanRuntime, "isNonRetryableError");
+  return typeof guard === "function" && guard(err) === true;
 }

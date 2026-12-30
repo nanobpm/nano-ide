@@ -6,7 +6,6 @@ import {
   deriveElementInstances,
   deriveWaitStates,
   parseForm,
-  pickProcessDefinitionIdentity,
   presentKey,
   presentString,
   requireKey,
@@ -20,35 +19,6 @@ import { BpmnError, readLineage } from "@nanobpm/urban/runtime";
 runEngineClientContract("wasm", () => createWasmEngineClient());
 
 // Adapter-specific behaviour beyond the shared contract.
-
-test("pickProcessDefinitionIdentity normalizes present fields and omits blank/malformed ones", () => {
-  assert.deepEqual(
-    pickProcessDefinitionIdentity({
-      processDefinitionKey: 7,
-      processDefinitionId: " order ",
-      processDefinitionVersion: 2,
-    }),
-    { processDefinitionKey: "7", processDefinitionId: "order", processDefinitionVersion: 2 },
-  );
-  // A non-string id, a blank key, and a non-integer/stringly version are absent — never coerced.
-  assert.deepEqual(
-    pickProcessDefinitionIdentity({
-      processDefinitionKey: "  ",
-      processDefinitionId: 5,
-      processDefinitionVersion: "2",
-    }),
-    {},
-  );
-  assert.deepEqual(pickProcessDefinitionIdentity({ processDefinitionVersion: 1.5 }), {});
-  assert.deepEqual(pickProcessDefinitionIdentity({ processDefinitionVersion: 0 }), {});
-  // A non-finite number key is absent — never coerced to "NaN"/"Infinity" (fail-closed), matching
-  // the canonical urban normalizer so the two adapters cannot drift on this edge.
-  assert.deepEqual(pickProcessDefinitionIdentity({ processDefinitionKey: Number.NaN }), {});
-  assert.deepEqual(
-    pickProcessDefinitionIdentity({ processDefinitionKey: Number.POSITIVE_INFINITY }),
-    {},
-  );
-});
 
 test("wasm: Terminating projects as TERMINATED (REST parity)", () => {
   assert.equal(wasmStateToProcessInstanceState("Terminating"), "TERMINATED");
@@ -189,7 +159,7 @@ test("wasm: mutating seam ops reject blank keys and invalid retry counts before 
 // a padded key (`" <key> "`) still matches the owning instance and a whitespace-only selector is
 // treated as absent (returns all) rather than silently filtering everything out — matching
 // `SdkEngineClient`'s request-selector normalization.
-test("wasm: searchIncidents normalizes the processInstanceKey selector (padded matches, blank is absent)", async () => {
+test("wasm: searchIncidents normalizes the processInstanceKey selector (padded matches, blank is rejected — #725)", async () => {
   const model = `<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
   xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
@@ -225,12 +195,9 @@ test("wasm: searchIncidents normalizes the processInstanceKey selector (padded m
       1,
       "a padded selector is trimmed and still matches the owning instance",
     );
-    // A whitespace-only selector is treated as absent (not an impossible filter) → returns all.
-    assert.equal(
-      (await engine.searchIncidents({ processInstanceKey: "   " })).length,
-      1,
-      "a blank selector is absent, not a filter that matches nothing",
-    );
+    // A whitespace-only selector is rejected (fail closed, #725), exactly as `SdkEngineClient`
+    // rejects it — never widened into "every incident".
+    await assert.rejects(engine.searchIncidents({ processInstanceKey: "   " }), /processInstanceKey/);
     // A genuinely different key still filters everything out.
     assert.equal(
       (await engine.searchIncidents({ processInstanceKey: "does-not-exist" })).length,
@@ -1880,4 +1847,226 @@ test("searchAll keeps paging past a page of only malformed rows (nano-ide#651)",
   }, {});
   assert.deepEqual(rows, [{ id: "a" }]);
   assert.deepEqual(calls, ["first", "c1", "c2"]);
+});
+
+// --- Issue #449: close() is a lifecycle lock over the whole public operation, not just drain(). ---
+
+/** A one-service-task process (with DI) whose task has job type `type`. */
+function oneTaskProcess(type: string): { name: string; content: string; contentType: string } {
+  return {
+    name: `${type}.bpmn`,
+    content: `<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+             xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+             xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+             xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+             targetNamespace="http://nanobpm/testkit">
+  <process id="${type}" isExecutable="true">
+    <startEvent id="s"/><sequenceFlow id="f" sourceRef="s" targetRef="t"/>
+    <serviceTask id="t"><extensionElements><zeebe:taskDefinition type="${type}"/></extensionElements></serviceTask>
+    <sequenceFlow id="f2" sourceRef="t" targetRef="e"/><endEvent id="e"/>
+  </process>
+  <bpmndi:BPMNDiagram id="diagram">
+    <bpmndi:BPMNPlane id="plane" bpmnElement="${type}">
+      <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="150" y="100" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_di" bpmnElement="t"><dc:Bounds x="240" y="78" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="400" y="100" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f_di" bpmnElement="f"><di:waypoint x="186" y="118"/><di:waypoint x="240" y="118"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="340" y="118"/><di:waypoint x="400" y="118"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</definitions>`,
+    contentType: "application/bpmn+xml",
+  };
+}
+
+test("wasm: close() awaits a suspended createInstance({ awaitCompletion }) before free() (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  const realSetTimeout = globalThis.setTimeout;
+  try {
+    // The handler self-closes while createInstance is suspended in its drain. Without the operation
+    // gate, close() frees the engine as soon as its handler peers settle, and createInstance's
+    // continuation then reads the instance variables from a released engine.
+    await engine.registerWorker("close-mid-op", async () => {
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+      void engine.close();
+      return {};
+    });
+    await engine.deployResources([oneTaskProcess("close-mid-op")]);
+    const out = await engine.createInstance({
+      processDefinitionId: "close-mid-op",
+      variables: { marker: 449 },
+      awaitCompletion: true,
+    });
+    // Reaching here at all is the point: before the gate the continuation threw "engine used after
+    // close()" (the freed handle). The op completes on the still-live engine and returns its result.
+    assert.ok(out.processInstanceKey, "the suspended op must complete on the still-live engine");
+    assert.equal(typeof out.variables, "object");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("wasm: a public op started once close() has begun is rejected up front (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  await engine.deployResources([oneTaskProcess("late-op")]);
+  const closing = engine.close();
+  await assert.rejects(
+    engine.createInstance({ processDefinitionId: "late-op" }),
+    /used after close\(\)/,
+    "a new op during shutdown must fault, not race the free()",
+  );
+  await closing;
+});
+
+test("wasm: close() is bounded in real time for a handler that never settles, and does not free (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  let releaseGate = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let signalStarted = () => {};
+  const started = new Promise<void>((resolve) => {
+    signalStarted = resolve;
+  });
+  try {
+    // A stalled real-time dependency: ignores the shutdown signal and never settles on its own.
+    await engine.registerWorker("stalled", async () => {
+      signalStarted();
+      await gate;
+      return {};
+    });
+    await engine.deployResources([oneTaskProcess("stalled")]);
+    await engine.createInstance({ processDefinitionId: "stalled" });
+    await started;
+    await assert.rejects(engine.close({ settleTimeoutMs: 20 }), /timed out after 20ms/);
+    // Not freed: the engine is still readable, so the stalled handler can later complete safely.
+    assert.equal(typeof engine.now, "number");
+  } finally {
+    releaseGate();
+    await engine.close();
+  }
+});
+
+test("wasm: a self-closer that catches a close() timeout and keeps working is awaited by a retried close() (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  let releasePeer = () => {};
+  const peerGate = new Promise<void>((resolve) => {
+    releasePeer = resolve;
+  });
+  let releaseTail = () => {};
+  const tailGate = new Promise<void>((resolve) => {
+    releaseTail = resolve;
+  });
+  let caught: unknown;
+  let peerStarted = false;
+  try {
+    await engine.registerWorker("peer", async () => {
+      peerStarted = true;
+      await peerGate; // ignores cancellation, outlives the settle deadline
+      return {};
+    });
+    await engine.registerWorker("self", async () => {
+      try {
+        await engine.close({ settleTimeoutMs: 20 });
+      } catch (e) {
+        caught = e;
+      }
+      await tailGate; // keeps working after catching the timeout
+      return {};
+    });
+    await engine.deployResources([oneTaskProcess("peer"), oneTaskProcess("self")]);
+    await engine.createInstance({ processDefinitionId: "peer" });
+    while (!peerStarted) await new Promise((resolve) => setTimeout(resolve, 5));
+    await engine.createInstance({ processDefinitionId: "self" });
+    while (caught === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.match(String(caught), /timed out after 20ms/);
+    releasePeer();
+    // Pre-fix the retry skipped the still-live former self-closer and freed the engine under it.
+    await assert.rejects(engine.close({ settleTimeoutMs: 20 }), /timed out after 20ms/);
+    assert.equal(typeof engine.now, "number", "the engine must not be freed under the live handler");
+  } finally {
+    releasePeer();
+    releaseTail();
+    await engine.close();
+  }
+});
+
+test("wasm: a self-closing handler's own suspended createInstance({ awaitCompletion }) settles before free() (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  const realSetTimeout = globalThis.setTimeout;
+  let nested: Promise<unknown> | undefined;
+  let nestedOutcome: unknown;
+  try {
+    await engine.deployResources([oneTaskProcess("nested-target")]);
+    await engine.registerWorker("nested-target", async () => {
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 20));
+      return {};
+    });
+    await engine.registerWorker("nested-closer", async () => {
+      // Start an op accepted BEFORE shutdown, let it suspend in its drain, then close() before
+      // awaiting it: close() must still wait for that op instead of freeing under its continuation.
+      nested = engine
+        .createInstance({ processDefinitionId: "nested-target", awaitCompletion: true })
+        .then(
+          (out) => (nestedOutcome = out),
+          (err: unknown) => (nestedOutcome = err),
+        );
+      await engine.close();
+      await nested;
+      return {};
+    });
+    await engine.deployResources([oneTaskProcess("nested-closer")]);
+    await engine.createInstance({ processDefinitionId: "nested-closer" });
+    await engine.close();
+    await nested;
+    assert.ok(
+      !(nestedOutcome instanceof Error) || !/used after close/.test(nestedOutcome.message),
+      `the nested op must not touch a freed engine (got ${String(nestedOutcome)})`,
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+test("wasm: a handler that self-closes synchronously during registerWorker cannot free the engine before registration settles (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  const order: string[] = [];
+  let closing: Promise<void> | undefined;
+  try {
+    await engine.deployResources([oneTaskProcess("reg-reentry")]);
+    // The job is already waiting, so registering its worker dispatches the handler from inside
+    // registerWorker's own drain; the handler re-enters close() before its first await.
+    await engine.createInstance({ processDefinitionId: "reg-reentry" });
+    const registering = engine
+      .registerWorker("reg-reentry", () => {
+        closing ??= engine.close().then(() => {
+          order.push("closed");
+        });
+        return {};
+      })
+      .then(
+        () => order.push("registered"),
+        () => order.push("registration-rejected"),
+      );
+    await registering;
+    await closing;
+    assert.deepEqual(
+      order.slice(0, 1).map((o) => (o === "closed" ? o : "registration-settled")),
+      ["registration-settled"],
+      `close() must await the in-flight registration before free() (order: ${order.join(", ")})`,
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+test("wasm: synchronous testkit mutators are rejected once close() has begun (issue #449)", async () => {
+  const engine = await createWasmEngineClient();
+  const closing = engine.close();
+  assert.throws(() => engine.leaseJobs("any"), /used after close\(\)/);
+  assert.throws(() => engine.createAgentInstance({}), /used after close\(\)/);
+  assert.throws(() => engine.updateAgentInstance("1", {}), /used after close\(\)/);
+  await closing;
 });

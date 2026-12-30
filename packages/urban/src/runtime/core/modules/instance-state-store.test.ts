@@ -6,7 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNodeHost } from "../../adapters/node.ts";
-import type { SqliteDb } from "../host.ts";
+import { PROCESS_INSTANCE_STATES, type SqliteDb } from "../host.ts";
 import { makeGateway } from "./gateway.ts";
 import {
   INSTANCE_STATE_PROJECTION,
@@ -96,6 +96,16 @@ test("recordState upserts one canonical state per instance and is idempotent", a
       waitingOnHuman: false,
     });
     assert.equal(store.recordState("", "ACTIVE"), false, "blank instance key is ignored");
+  });
+});
+
+test("every ProcessInstanceState round-trips through the store's validator (issue #723)", async () => {
+  await withStore((store) => {
+    for (const state of PROCESS_INSTANCE_STATES) {
+      const key = `pi-${state}`;
+      assert.equal(store.recordState(key, state), true);
+      assert.equal(store.getState(key)?.state, state);
+    }
   });
 });
 

@@ -12,7 +12,7 @@ import { execFile } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { hardenedGitArgs, redactUrlUserinfo, type GitRunner } from "../binding/index.ts";
+import { checkoutArgs, hardenedGitArgs, redactUrlUserinfo, type GitRunner } from "../binding/index.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -169,12 +169,13 @@ export class GitWriteSubstrate implements WriteSubstrate {
 
   async createBranch(name: string, from: string): Promise<void> {
     // `checkout -B` creates or resets the branch to `from` and checks it out.
-    // `--end-of-options` stops an option-style ref from being parsed as a flag.
-    await this.#git(["checkout", "-B", name, "--end-of-options", from], this.rootPath);
+    // `checkoutArgs` refuses an option-style ref so it is never parsed as a flag
+    // (portable to git < 2.44, whose checkout rejects `--end-of-options`).
+    await this.#git(checkoutArgs(["-B", name], from), this.rootPath);
   }
 
   async checkout(ref: string): Promise<void> {
-    await this.#git(["checkout", "--end-of-options", ref], this.rootPath);
+    await this.#git(checkoutArgs([], ref), this.rootPath);
   }
 
   async restoreClean(ref: string, pathspec: string): Promise<void> {
@@ -185,7 +186,7 @@ export class GitWriteSubstrate implements WriteSubstrate {
     // record layout root) so it never touches untracked files elsewhere. `--` ends
     // option parsing before the pathspec so a path that looks like a flag is never
     // misread as one.
-    await this.#git(["checkout", "--force", "--end-of-options", ref], this.rootPath);
+    await this.#git(checkoutArgs(["--force"], ref), this.rootPath);
     await this.#git(["clean", "-fd", "--", pathspec], this.rootPath);
   }
 

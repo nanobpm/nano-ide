@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.4](https://github.com/nanobpm/nano-ide/compare/create-urban-app-0.15.3...create-urban-app-0.15.4) (2026-12-19)
+
+
+### Performance Improvements
+
+* **test:** bound test concurrency, fix build-order failures and document targeted runs ([#731](https://github.com/nanobpm/nano-ide/issues/731)) ([ff497e2](https://github.com/nanobpm/nano-ide/commit/ff497e2573252723c4b0b58c5eac57c8e114d7cd))
+
 ## [0.15.3](https://github.com/nanobpm/nano-ide/compare/create-urban-app-0.15.2...create-urban-app-0.15.3) (2026-11-03)
 
 

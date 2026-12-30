@@ -22,6 +22,7 @@ import {
   paginate,
 } from "@nanobpm/urban/runtime";
 import { createWasmEngineClient } from "./wasm-engine.ts";
+import { UnsupportedSearchSelectorError } from "./search-filter.ts";
 import { TestEngine } from "@nanobpm/engine-wasm/readmodel";
 
 test("WasmEngineClient implements the full EngineClient method surface", async () => {
@@ -451,49 +452,21 @@ test("EngineClient seam: parent/root linkage correlates a native-child user task
     assert.equal(root.parentProcessInstanceKey, undefined, "the root instance has no parent");
     assert.equal(root.rootProcessInstanceKey, rootKey, "the root instance's root is itself");
 
-    // Defect-class guard (No Drift Surfaces): a blank/whitespace-only parent/root selector must be
-    // normalized away (treated as *absent* → matches everything) rather than compared literally
-    // against normalized row keys — which would treat the padded selector as a present key that
-    // matches nothing and silently filter out every row. This mirrors `SdkEngineClient`, which
-    // drops such a selector via `presentEngineKey` before sending it server-side.
-    const blankParentInstances = await engine.searchProcessInstances({
-      parentProcessInstanceKey: "   ",
-    });
-    assert.equal(
-      blankParentInstances.length,
-      underRoot.length,
-      "a whitespace-only parentProcessInstanceKey selector is dropped, not matched-against literally",
-    );
-    const blankRootInstances = await engine.searchProcessInstances({ rootProcessInstanceKey: "  " });
-    assert.equal(
-      blankRootInstances.length,
-      underRoot.length,
-      "a whitespace-only rootProcessInstanceKey selector is dropped, not matched-against literally",
-    );
-    const allTasks = await engine.searchUserTasks({});
-    const blankRootTasks = await engine.searchUserTasks({ rootProcessInstanceKey: "   " });
-    assert.equal(
-      blankRootTasks.length,
-      allTasks.length,
-      "a whitespace-only user-task root selector is dropped, not matched-against literally",
-    );
-    const blankParentTasks = await engine.searchUserTasks({ parentProcessInstanceKey: " " });
-    assert.equal(
-      blankParentTasks.length,
-      allTasks.length,
-      "a whitespace-only user-task parent selector is dropped, not matched-against literally",
-    );
-    const blankPiKeyTasks = await engine.searchUserTasks({ processInstanceKey: "  " });
-    assert.equal(
-      blankPiKeyTasks.length,
-      allTasks.length,
-      "a whitespace-only user-task processInstanceKey selector is dropped, not matched-against literally",
-    );
+    // Defect-class guard (#725, fail closed): a blank/whitespace-only legacy key selector must be
+    // REJECTED with a 400 SearchFilterValidationError — never dropped into "no filter" (which would
+    // silently widen the search to every row) nor matched literally. Both adapters build the same
+    // request through the shared `normalizeSearchFilter`, so this pins the seam.
+    const rejectsBlank = { name: "SearchFilterValidationError", status: 400 };
+    await assert.rejects(engine.searchProcessInstances({ parentProcessInstanceKey: "   " }), rejectsBlank);
+    await assert.rejects(engine.searchProcessInstances({ rootProcessInstanceKey: "  " }), rejectsBlank);
+    await assert.rejects(engine.searchUserTasks({ rootProcessInstanceKey: "   " }), rejectsBlank);
+    await assert.rejects(engine.searchUserTasks({ parentProcessInstanceKey: " " }), rejectsBlank);
+    await assert.rejects(engine.searchUserTasks({ processInstanceKey: "  " }), rejectsBlank);
 
     // Defect-class guard (No Drift Surfaces): `searchProcessInstances({ processInstanceKeys })` must
     // normalize each wanted key through the shared presence rule before matching — a padded key
-    // (`" <key> "`) still resolves its instance, and an empty/all-blank list is treated as *absent*
-    // (no key filter → matches everything) rather than a set that matches nothing. This mirrors
+    // (`" <key> "`) still resolves its instance, an empty list is treated as *absent* (no key filter),
+    // and a blank entry is rejected (#725). This mirrors
     // `SdkEngineClient`, whose `$in` filter carries only present keys and is omitted when none remain.
     const allInstances = await engine.searchProcessInstances({});
     const [paddedRoot] = await engine.searchProcessInstances({
@@ -509,11 +482,10 @@ test("EngineClient seam: parent/root linkage correlates a native-child user task
       allInstances.length,
       "an empty processInstanceKeys list is treated as absent (matches everything), not matching nothing",
     );
-    const blankKeyList = await engine.searchProcessInstances({ processInstanceKeys: ["   ", ""] });
-    assert.equal(
-      blankKeyList.length,
-      allInstances.length,
-      "an all-blank processInstanceKeys list is treated as absent (matches everything), not matching nothing",
+    await assert.rejects(
+      engine.searchProcessInstances({ processInstanceKeys: ["   ", ""] }),
+      rejectsBlank,
+      "a blank processInstanceKeys entry is rejected (#725), never widened to match everything",
     );
   } finally {
     await engine.close();
@@ -696,6 +668,531 @@ test("EngineClient seam: a failed attempt's transcript is readable with commitSt
     );
     assert.equal(byDefinition.page.totalItems, 1);
   } finally {
+    await engine.close();
+  }
+});
+
+// #704: a user task inside a (parallel multi-instance) sub-process sees the variables seeded on ITS
+// OWN sub-process instance — `searchVariables({ userTaskKey })` is the task's scope chain (process
+// scope, then each enclosing flow scope, nearer winning), never a sibling instance's scope.
+const SCOPED_TASK_BPMN = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="Definitions_scoped" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="scoped_task" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review_each" />
+    <bpmn:subProcess id="review_each">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping><zeebe:input source="=item" target="label" /></zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f4</bpmn:outgoing>
+      <bpmn:multiInstanceLoopCharacteristics>
+        <bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=items" inputElement="item" /></bpmn:extensionElements>
+      </bpmn:multiInstanceLoopCharacteristics>
+      <bpmn:startEvent id="sub_start"><bpmn:outgoing>f2</bpmn:outgoing></bpmn:startEvent>
+      <bpmn:sequenceFlow id="f2" sourceRef="sub_start" targetRef="review" />
+      <bpmn:userTask id="review">
+        <bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements>
+        <bpmn:incoming>f2</bpmn:incoming>
+        <bpmn:outgoing>f3</bpmn:outgoing>
+      </bpmn:userTask>
+      <bpmn:sequenceFlow id="f3" sourceRef="review" targetRef="sub_end" />
+      <bpmn:endEvent id="sub_end"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
+    </bpmn:subProcess>
+    <bpmn:sequenceFlow id="f4" sourceRef="review_each" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f4</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_scoped">
+    <bpmndi:BPMNPlane id="Plane_scoped" bpmnElement="scoped_task">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="152" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="review_each_di" bpmnElement="review_each" isExpanded="true"><dc:Bounds x="240" y="100" width="420" height="200" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_start_di" bpmnElement="sub_start"><dc:Bounds x="280" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="review_di" bpmnElement="review"><dc:Bounds x="380" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="sub_end_di" bpmnElement="sub_end"><dc:Bounds x="562" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="722" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="188" y="200" /><di:waypoint x="240" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="316" y="200" /><di:waypoint x="380" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f3_di" bpmnElement="f3"><di:waypoint x="480" y="200" /><di:waypoint x="562" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f4_di" bpmnElement="f4"><di:waypoint x="660" y="200" /><di:waypoint x="722" y="200" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>`;
+
+test("EngineClient seam: searchVariables({ userTaskKey }) reads the task's own scope chain (#704)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "scoped_task.bpmn", content: SCOPED_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    // `label` is ALSO a process variable: each task's nearer sub-process scope must win the clash.
+    const { processInstanceKey } = await engine.createInstance({
+      processDefinitionId: "scoped_task",
+      variables: { items: ["A", "B"], label: "process", top: 1 },
+    });
+    const tasks = await engine.searchUserTasks({ processInstanceKey });
+    assert.equal(tasks.length, 2, "one review task per parallel sub-process instance");
+
+    const seen: string[] = [];
+    for (const task of tasks) {
+      const vars = await engine.searchVariables({ processInstanceKey, userTaskKey: task.userTaskKey });
+      const byName = new Map(vars.map((v) => [v.name, v.value]));
+      assert.equal(vars.length, byName.size, "one effective row per name");
+      assert.equal(byName.get("top"), "1", "process-scope variables are visible");
+      const label = byName.get("label");
+      assert.ok(label === '"A"' || label === '"B"', `the sub-process scope wins the name clash, got ${label}`);
+      seen.push(String(label));
+      // scopeKey filters the RESOLVED rows: asking for the process scope must not resurrect
+      // the shadowed process-level `label`.
+      assert.deepEqual(
+        await engine.searchVariables({ processInstanceKey, userTaskKey: task.userTaskKey, scopeKey: processInstanceKey, name: "label" }),
+        [],
+        "a shadowed outer variable is not returned by a scopeKey selector",
+      );
+      const top = await engine.searchVariables({ userTaskKey: task.userTaskKey, scopeKey: processInstanceKey });
+      assert.ok(top.every((v) => v.scopeKey === processInstanceKey), "only process-scope rows");
+      assert.ok(top.some((v) => v.name === "top") && !top.some((v) => v.name === "label"));
+    }
+    assert.deepEqual(seen.sort(), ['"A"', '"B"'], "each parallel instance sees its own value — no sibling leak");
+
+    // Without a task the read stays flat; an unknown task matches nothing.
+    assert.deepEqual(await engine.searchVariables({ processInstanceKey, userTaskKey: "does-not-exist" }), []);
+  } finally {
+    await engine.close();
+  }
+});
+
+/** A single user task (`review`) between a start and end event, with DI. Each instance parks on
+ *  the task, so instances, tasks and variables are all observable through the read model. */
+const USER_TASK_BPMN = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+  id="defs_paged" targetNamespace="http://nanobpm.io/conformance">
+  <bpmn:process id="paged_review" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review"/>
+    <bpmn:userTask id="review">
+      <bpmn:extensionElements><zeebe:userTask/></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="end"/>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="diagram_paged">
+    <bpmndi:BPMNPlane id="plane_paged" bpmnElement="paged_review">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="0" y="0" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="review_di" bpmnElement="review"><dc:Bounds x="100" y="-22" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="300" y="0" width="36" height="36"/></bpmndi:BPMNShape>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>`;
+
+test("EngineClient seam: process-instance/user-task/variable searches take generated filters, sort and paging (#636)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "paged_review.bpmn", content: USER_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    const keys: string[] = [];
+    for (const n of [1, 2, 3]) {
+      const { processInstanceKey } = await engine.createInstance({
+        processDefinitionId: "paged_review",
+        variables: { n, label: `item-${n}` },
+      });
+      keys.push(processInstanceKey);
+    }
+
+    const query = {
+      filter: { processDefinitionId: "paged_review", state: { $in: ["ACTIVE" as const] } },
+      sort: [{ field: "processInstanceKey" as const, order: "DESC" as const }],
+    };
+    const first = await engine.searchProcessInstancesPage({ ...query, page: { limit: 2 } });
+    assert.equal(first.items.length, 2, "page.limit is honoured");
+    assert.equal(first.page.totalItems, 3);
+    const every: string[] = [];
+    for await (const p of paginate((page) => engine.searchProcessInstancesPage({ ...query, page }), { limit: 2 })) {
+      every.push(p.processInstanceKey);
+    }
+    assert.deepEqual(every, [...keys].reverse(), "paginate + DESC sort reads every instance in order");
+    assert.deepEqual(
+      (await engine.searchProcessInstances({ processInstanceKeys: [keys[0] ?? ""] })).map((p) => p.processInstanceKey),
+      [keys[0]],
+      "the legacy processInstanceKeys selector still works",
+    );
+
+    const tasks = await engine.searchUserTasksPage({
+      filter: { processInstanceKey: { $in: [keys[0] ?? "", keys[2] ?? ""] }, state: "CREATED" },
+    });
+    assert.deepEqual(
+      tasks.items.map((t) => t.processInstanceKey).sort(),
+      [keys[0], keys[2]].sort(),
+      "an advanced-operator user-task filter reaches the read-model engine",
+    );
+    assert.equal(tasks.page.totalItems, 2);
+
+    const vars = await engine.searchVariablesPage({ filter: { name: "label", value: '"item-2"' } });
+    assert.deepEqual(
+      vars.items.map((v) => [v.processInstanceKey, v.name, v.value]),
+      [[keys[1], "label", '"item-2"']],
+      "a generated VariableFilter `value` selector reaches the read-model engine",
+    );
+
+    // Logical-OR (`$or`, issue #732): alternative groups of nested field filters must reach the
+    // read-model engine for each search*Page op that the spec gives an `$or` member.
+    const orInstances = await engine.searchProcessInstancesPage({
+      filter: {
+        processDefinitionId: "paged_review",
+        $or: [{ processInstanceKey: keys[0] ?? "" }, { processInstanceKey: keys[2] ?? "" }],
+      },
+    });
+    assert.deepEqual(
+      orInstances.items.map((p) => p.processInstanceKey).sort(),
+      [keys[0], keys[2]].sort(),
+      "a process-instance `$or` filter reaches the read-model engine",
+    );
+    const orTasks = await engine.searchUserTasksPage({
+      filter: {
+        state: "CREATED",
+        $or: [{ processInstanceKey: keys[1] ?? "" }, { processInstanceKey: { $in: [keys[2] ?? ""] } }],
+      },
+    });
+    assert.deepEqual(
+      orTasks.items.map((t) => t.processInstanceKey).sort(),
+      [keys[1], keys[2]].sort(),
+      "a user-task `$or` filter (with nested advanced operators) reaches the read-model engine",
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+test("EngineClient seam: a client-side parent/root selector pages the FILTERED result", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "gp_lineage.bpmn", content: GRANDPARENT_BPMN, contentType: "text/xml" },
+      { name: "child_lineage.bpmn", content: CHILD_BPMN, contentType: "text/xml" },
+      { name: "grandchild_lineage.bpmn", content: GRANDCHILD_BPMN, contentType: "text/xml" },
+    ]);
+    // An unrelated hierarchy created FIRST: its rows precede the target's in the raw engine order,
+    // so applying `from` before filtering would skip into (or past) the wrong rows.
+    await engine.createInstance({ processDefinitionId: "gp_lineage" });
+    const { processInstanceKey: rootKey } = await engine.createInstance({
+      processDefinitionId: "gp_lineage",
+    });
+
+    // A client-side selector on a `*Page` read must page the FILTERED result: an unrelated
+    // instance created first must not be counted by `from`, and `limit` must bound the page.
+    const firstPage = await engine.searchProcessInstancesPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { limit: 1 },
+    });
+    assert.equal(firstPage.items.length, 1, "limit bounds a client-filtered page");
+    assert.equal(firstPage.page.totalItems, 3, "totalItems counts the filtered result");
+    const rest = await engine.searchProcessInstancesPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { from: 1, limit: 10 },
+    });
+    assert.equal(rest.items.length, 2, "from offsets into the filtered result, not raw rows");
+    assert.ok(rest.items.every((i) => i.rootProcessInstanceKey === rootKey));
+    assert.deepEqual(
+      new Set([...firstPage.items, ...rest.items].map((i) => i.processInstanceKey)),
+      new Set([rootKey, ...(await engine.searchProcessInstances({ rootProcessInstanceKey: rootKey })).map((i) => i.processInstanceKey)]),
+      "the pages partition the filtered result",
+    );
+    const tasksPage = await engine.searchUserTasksPage({
+      filter: { rootProcessInstanceKey: rootKey },
+      page: { from: 1 },
+    });
+    assert.equal(tasksPage.items.length, 0, "user-task from offsets the filtered result");
+    await assert.rejects(
+      engine.searchProcessInstancesPage({
+        filter: { rootProcessInstanceKey: rootKey },
+        page: { after: "cursor" },
+      }),
+      /cursor paging/,
+      "cursor paging over a client-side selector fails loudly instead of returning a wrong page",
+    );
+
+  } finally {
+    await engine.close();
+  }
+});
+
+/** A single service task (`work`) between a start and end event, with DI. With no worker each
+ *  instance parks on a CREATED job (a JOB wait state, an ACTIVE element instance). */
+const PAGED_WORK_BPMN = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+  id="defs_paged_jobs" targetNamespace="http://nanobpm.io/conformance">
+  <bpmn:process id="paged_work" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="work"/>
+    <bpmn:serviceTask id="work">
+      <bpmn:extensionElements><zeebe:taskDefinition type="paged_work"/></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="end"/>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="diagram_paged_jobs">
+    <bpmndi:BPMNPlane id="plane_paged_jobs" bpmnElement="paged_work">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="0" y="0" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="100" y="-22" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="300" y="0" width="36" height="36"/></bpmndi:BPMNShape>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>`;
+
+test("EngineClient seam: job/incident/element-instance/wait-state searches take generated filters, sort and paging (#636)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "paged_work.bpmn", content: PAGED_WORK_BPMN, contentType: "text/xml" },
+    ]);
+    const keys: string[] = [];
+    for (let n = 0; n < 3; n++) {
+      keys.push((await engine.createInstance({ processDefinitionId: "paged_work" })).processInstanceKey);
+    }
+    const desc = [...keys].sort((a, b) => Number(b) - Number(a));
+
+    // Jobs: advanced operators, DESC sort, a limited page, then paginate() over every page.
+    const jobQuery = {
+      filter: { type: "paged_work", state: { $in: ["CREATED" as const] }, worker: { $exists: false } },
+      sort: [{ field: "processInstanceKey" as const, order: "DESC" as const }],
+    };
+    const firstJobs = await engine.searchJobsPage({ ...jobQuery, page: { limit: 2 } });
+    assert.equal(firstJobs.items.length, 2, "page.limit is honoured");
+    assert.equal(firstJobs.page.totalItems, 3);
+    const jobs: string[] = [];
+    for await (const j of paginate((page) => engine.searchJobsPage({ ...jobQuery, page }), { limit: 2 })) {
+      jobs.push(j.processInstanceKey);
+    }
+    assert.deepEqual(jobs, desc, "paginate + DESC sort reads every job in order");
+    assert.equal((await engine.searchJobs({ type: "paged_work" })).length, 3, "the legacy bare selector still works");
+    assert.equal((await engine.searchJobsPage({ filter: { type: { $like: "other*" } } })).items.length, 0);
+
+    // Element instances: `$or` groups and `$like`.
+    const elements = await engine.searchElementInstancesPage({
+      filter: {
+        elementId: { $like: "w*" },
+        $or: [{ processInstanceKey: keys[0] ?? "" }, { processInstanceKey: keys[1] ?? "" }],
+      },
+    });
+    assert.deepEqual(elements.items.map((e) => e.processInstanceKey).sort(), [keys[0], keys[1]].sort());
+    const allElements: string[] = [];
+    for await (const e of paginate(
+      (page) => engine.searchElementInstancesPage({ filter: { elementId: "work" }, page }),
+      { limit: 1 },
+    )) {
+      allElements.push(e.processInstanceKey);
+    }
+    assert.equal(allElements.length, 3, "paginate walks a one-item page size to the end");
+
+    // Wait states: an advanced in-floor selector is honoured; out-of-floor is still rejected.
+    const waits = await engine.searchElementInstanceWaitStatesPage({
+      filter: { waitStateType: { $in: ["JOB", "MESSAGE"] }, processInstanceKey: keys[2] ?? "" },
+    });
+    assert.deepEqual(waits.items.map((w) => w.waitStateType), ["JOB"]);
+    await assert.rejects(
+      engine.searchElementInstanceWaitStatesPage({ filter: { waitStateType: { $in: ["TIMER"] } } }),
+      /unsupported waitStateType/,
+    );
+
+    // Incidents: a failing worker raises one per instance; the generated filter selects them.
+    await engine.registerWorker("paged_work", () => {
+      throw new Error("always fails → incident");
+    });
+    await engine.drain();
+    const incidents = await engine.searchIncidentsPage({
+      filter: { state: "ACTIVE", processInstanceKey: { $neq: keys[0] ?? "" } },
+      sort: [{ field: "processInstanceKey", order: "ASC" }],
+      page: { limit: 1 },
+    });
+    assert.equal(incidents.page.totalItems, 2);
+    assert.deepEqual(incidents.items.map((i) => i.processInstanceKey), [[keys[1], keys[2]].sort((a, b) => Number(a) - Number(b))[0]]);
+    assert.equal((await engine.searchIncidentsPage({ filter: { state: "RESOLVED" } })).items.length, 0);
+    // The generated `errorType` taxonomy: a job out of retries is `JOB_NO_RETRIES` on both adapters.
+    assert.equal((await engine.searchIncidentsPage({ filter: { errorType: "JOB_NO_RETRIES" } })).page.totalItems, 3);
+    assert.equal((await engine.searchIncidentsPage({ filter: { errorType: "CONDITION_ERROR" } })).items.length, 0);
+
+    // Generated selectors the public summary omits are evaluated over the internal search row:
+    // `hasIncident` splits the failing elements from the healthy one (paged AND legacy reads),
+    // and the summary is projected afterwards (no internal field leaks).
+    const failing = await engine.searchElementInstancesPage({ filter: { elementId: "work", hasIncident: true } });
+    assert.equal(failing.items.length, 3);
+    assert.deepEqual(Object.keys(failing.items[0] ?? {}).sort(), ["elementId", "elementInstanceKey", "processInstanceKey", "state"]);
+    assert.equal((await engine.searchElementInstancesPage({ filter: { hasIncident: false } })).items.length, 0);
+    assert.equal((await engine.searchElementInstances({ elementId: "work", hasIncident: true })).length, 3);
+    // A selector the snapshot cannot answer fails loudly rather than silently matching nothing.
+    await assert.rejects(
+      engine.searchIncidentsPage({ filter: { creationTime: { $gte: "2026-01-01T00:00:00Z" } } }),
+      UnsupportedSearchSelectorError,
+    );
+    await assert.rejects(engine.searchJobsPage({ filter: { kind: "BPMN_ELEMENT" } }), UnsupportedSearchSelectorError);
+    await assert.rejects(
+      engine.searchElementInstanceWaitStatesPage({ filter: { rootProcessInstanceKey: keys[0] ?? "" } }),
+      UnsupportedSearchSelectorError,
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+for (const [label, hookThrows] of [
+  ["invokes the hook with the job and cause", false],
+  ["isolates a throwing hook", true],
+] as const) {
+  test(`EngineClient seam (WASM): onCompleteFailure ${label} when completion fails (issue #769)`, async () => {
+    const engine = await createWasmEngineClient();
+    const original = TestEngine.prototype.completeJob;
+    const failure = new Error("complete rejected");
+    TestEngine.prototype.completeJob = function () {
+      throw failure;
+    };
+    const originalFail = TestEngine.prototype.failJob;
+    let failJobCalls = 0;
+    TestEngine.prototype.failJob = function (...args: Parameters<typeof originalFail>) {
+      failJobCalls++;
+      return originalFail.apply(this, args);
+    };
+    try {
+      await engine.deployResources([
+        { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+      ]);
+      const seen: { jobKey: string; status: number | undefined; cause: unknown }[] = [];
+      await engine.registerWorker("work", () => ({ done: true }), {
+        onCompleteFailure: ({ job, status, cause }) => {
+          seen.push({ jobKey: job.jobKey, status, cause });
+          if (hookThrows) throw new Error("hook boom");
+        },
+      });
+      await engine.createInstance({ processDefinitionId: "incident_repair" });
+      assert.ok(seen.length > 0, "the hook saw the completion failure");
+      assert.ok(seen[0].jobKey.length > 0);
+      assert.equal(seen[0].status, undefined);
+      assert.equal(seen[0].cause, failure);
+      assert.equal(failJobCalls, 0, "a completion failure leaves the job locked; it never spends a retry");
+    } finally {
+      TestEngine.prototype.completeJob = original;
+      TestEngine.prototype.failJob = originalFail;
+      await engine.close();
+    }
+  });
+}
+
+test("EngineClient seam (WASM): an unserializable handler result fails the job, not the completion-failure hook (issue #769)", async () => {
+  const engine = await createWasmEngineClient();
+  const originalFail = TestEngine.prototype.failJob;
+  let failJobCalls = 0;
+  TestEngine.prototype.failJob = function (...args: Parameters<typeof originalFail>) {
+    failJobCalls++;
+    return originalFail.apply(this, args);
+  };
+  try {
+    await engine.deployResources([
+      { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    let hookCalls = 0;
+    await engine.registerWorker("work", () => ({ big: 1n }), {
+      onCompleteFailure: () => {
+        hookCalls++;
+      },
+    });
+    await engine.createInstance({ processDefinitionId: "incident_repair" });
+    assert.equal(hookCalls, 0, "a serialization failure is a handler-result error, not a completion failure");
+    assert.ok(failJobCalls > 0, "an unserializable result fails the job (spends a retry / raises an incident)");
+  } finally {
+    TestEngine.prototype.failJob = originalFail;
+    await engine.close();
+  }
+});
+
+test("EngineClient seam (WASM): an onCompleteFailure hook that awaits close() does not deadlock shutdown (issue #769)", async () => {
+  const engine = await createWasmEngineClient();
+  const original = TestEngine.prototype.completeJob;
+  TestEngine.prototype.completeJob = function () {
+    throw new Error("complete rejected");
+  };
+  let closed: Promise<void> | undefined;
+  try {
+    await engine.deployResources([
+      { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    await engine.registerWorker("work", () => ({ done: true }), {
+      onCompleteFailure: async () => {
+        closed ??= engine.close();
+        await closed;
+      },
+    });
+    await engine.createInstance({ processDefinitionId: "incident_repair" });
+    assert.ok(closed, "the hook initiated close()");
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      closed.then(() => "closed"),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), 5_000);
+      }),
+    ]);
+    clearTimeout(timer);
+    assert.equal(outcome, "closed", "close() from the hook completes without waiting on its own job");
+  } finally {
+    TestEngine.prototype.completeJob = original;
+    if (closed === undefined) await engine.close();
+  }
+});
+
+test("EngineClient seam (WASM): a job left locked by a completion failure is redelivered once its lock expires (issue #774)", async () => {
+  const engine = await createWasmEngineClient();
+  const original = TestEngine.prototype.completeJob;
+  let completeCalls = 0;
+  TestEngine.prototype.completeJob = function (...args: Parameters<typeof original>) {
+    completeCalls++;
+    if (completeCalls === 1) throw new Error("complete rejected");
+    return original.apply(this, args);
+  };
+  const originalFail = TestEngine.prototype.failJob;
+  let failJobCalls = 0;
+  TestEngine.prototype.failJob = function (...args: Parameters<typeof originalFail>) {
+    failJobCalls++;
+    return originalFail.apply(this, args);
+  };
+  const lockMs = 30_000;
+  try {
+    await engine.deployResources([
+      { name: "incident_repair.bpmn", content: SERVICE_TASK_BPMN, contentType: "text/xml" },
+    ]);
+    const handled: string[] = [];
+    let hookCalls = 0;
+    await engine.registerWorker(
+      "work",
+      (job) => {
+        handled.push(job.jobKey);
+        return { done: true };
+      },
+      { timeoutMs: lockMs, onCompleteFailure: () => void hookCalls++ },
+    );
+    const { processInstanceKey } = await engine.createInstance({ processDefinitionId: "incident_repair" });
+    const state = async () =>
+      (await engine.searchProcessInstances({ processInstanceKeys: [processInstanceKey] }))[0]?.state;
+    assert.equal(hookCalls, 1, "the first completion failed and reached the hook");
+    assert.equal(handled.length, 1);
+    assert.equal(await state(), "ACTIVE", "the job is left locked, the instance still waits on it");
+
+    await engine.advanceTime(lockMs - 1);
+    assert.equal(handled.length, 1, "no redelivery while the lock is still held");
+
+    await engine.advanceTime(1);
+    assert.equal(handled.length, 2, "the expired lock re-activates the job and the worker serves it again");
+    assert.equal(handled[1], handled[0], "the same job is redelivered");
+    assert.equal(await state(), "COMPLETED", "the redelivered job completes the instance");
+    assert.equal(failJobCalls, 0, "redelivery never spent a retry");
+  } finally {
+    TestEngine.prototype.completeJob = original;
+    TestEngine.prototype.failJob = originalFail;
     await engine.close();
   }
 });

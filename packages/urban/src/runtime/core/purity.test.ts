@@ -9,12 +9,16 @@ import { dirname, join } from "node:path";
 
 const coreDir = dirname(fileURLToPath(import.meta.url));
 
+// Test-only files (unit tests and real-engine e2e suites) run on Node by design and are never
+// part of the shipped core, so they are exempt from the purity rule.
+const TEST_ONLY_SUFFIXES = [".test.ts", ".engine-e2e.ts"] as const;
+
 async function tsFiles(dir: string): Promise<string[]> {
   const out: string[] = [];
   for (const e of await readdir(dir, { withFileTypes: true })) {
     const p = join(dir, e.name);
     if (e.isDirectory()) out.push(...(await tsFiles(p)));
-    else if (e.name.endsWith(".ts") && !e.name.endsWith(".test.ts")) out.push(p);
+    else if (e.name.endsWith(".ts") && !TEST_ONLY_SUFFIXES.some((s) => e.name.endsWith(s))) out.push(p);
   }
   return out;
 }

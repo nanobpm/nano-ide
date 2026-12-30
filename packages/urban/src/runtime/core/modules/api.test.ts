@@ -6,7 +6,9 @@ import type { AppApi, RuntimeContext } from "../context.ts";
 import type { AppManifest } from "../manifest.ts";
 import type { EngineClient, HostContext, HttpRequest } from "../host.ts";
 import { makeRouter } from "../router.ts";
+import { SearchFilterValidationError } from "../search-filter-error.ts";
 import { DataLayer } from "./datasource.ts";
+import { VIEWER_TIMEZONE_HEADER, hostTimeZone } from "../timezone.ts";
 import { mountApi, resolveOperationHandler, apiDocsPath, deriveSwaggerUrls, NotImplemented, type ApiHandle, type OperationHandler } from "./api.ts";
 
 function req(
@@ -42,6 +44,13 @@ const engine: EngineClient = {
   searchAgentInstances: async () => [],
   searchAgentInstanceHistory: async () => [],
   searchAgentInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+  searchUserTasksPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+  searchProcessInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+  searchVariablesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+  searchElementInstancesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+  searchElementInstanceWaitStatesPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+  searchIncidentsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
+  searchJobsPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
   searchAgentInstanceHistoryPage: async () => ({ items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }),
   getAgentInstance: async () => null,
   resolveIncident: async () => {},
@@ -209,6 +218,18 @@ test("routes an operation to its delegate with validated params + body", async (
   assert.deepEqual(JSON.parse(res.body!), { id: "i1", amount: 5 });
   assert.deepEqual(seen, [{ params: {}, body: { id: "i1", amount: 5 } }]);
   assert.deepEqual(imported, ["/app/operations/createInvoice"]);
+});
+
+test("#705: a delegate receives the validated viewer timezone, falling back to the host zone", async () => {
+  const seen: string[] = [];
+  const { router } = build(
+    { spec: "openapi.json" },
+    { "/app/operations/getInvoice": { default: (i: { viewerTimeZone: string }) => { seen.push(i.viewerTimeZone); return { body: { ok: true } }; } } },
+  );
+  await router(req("GET", "/app/api/invoices/1", { headers: { [VIEWER_TIMEZONE_HEADER]: "Pacific/Kiritimati" } }));
+  await router(req("GET", "/app/api/invoices/1", { headers: { [VIEWER_TIMEZONE_HEADER]: "UTC'; DROP TABLE t; --" } }));
+  await router(req("GET", "/app/api/invoices/1"));
+  assert.deepEqual(seen, ["Pacific/Kiritimati", hostTimeZone(), hostTimeZone()]);
 });
 
 test("captures path params and passes them to the delegate", async () => {
@@ -1098,6 +1119,64 @@ test("a NotImplemented throw from a delegate maps to HTTP 501", async () => {
   const bodyJson = JSON.parse(res.body!);
   assert.equal(bodyJson.operationId, "getInvoice");
   assert.match(bodyJson.error, /not implemented/);
+});
+
+test("a blank search selector escaping a delegate maps to HTTP 400, not 500 (#725)", async () => {
+  const handler: OperationHandler = () => {
+    throw new SearchFilterValidationError("searchUserTasks", "processInstanceKey");
+  };
+  const { router } = build(
+    { spec: "openapi.json" },
+    { "/app/nano-generated/controller": { operations: { getInvoice: handler } } },
+    spec,
+    () => undefined,
+    ["/app/nano-generated/controller.ts"],
+  );
+  const res = await router(req("GET", "/app/api/invoices/7"));
+  assert.equal(res.status, 400);
+  const bodyJson = JSON.parse(res.body!);
+  assert.equal(bodyJson.code, "INVALID_SEARCH_FILTER");
+  assert.equal(bodyJson.field, "processInstanceKey");
+  assert.match(bodyJson.error, /must not be blank/);
+});
+
+test("a blank-selector error from ANOTHER loaded Urban copy still maps to HTTP 400 (#725)", async () => {
+  // A duplicate copy of Urban has its own class, so `instanceof` fails; the guard must be structural.
+  class ForeignSearchFilterValidationError extends TypeError {
+    readonly status = 400;
+    readonly code = "INVALID_SEARCH_FILTER";
+    readonly field = "elementInstanceKey";
+  }
+  const handler: OperationHandler = () => {
+    throw new ForeignSearchFilterValidationError("searchUserTasks: search filter `elementInstanceKey` must not be blank");
+  };
+  const { router } = build(
+    { spec: "openapi.json" },
+    { "/app/nano-generated/controller": { operations: { getInvoice: handler } } },
+    spec,
+    () => undefined,
+    ["/app/nano-generated/controller.ts"],
+  );
+  const res = await router(req("GET", "/app/api/invoices/7"));
+  assert.equal(res.status, 400);
+  const bodyJson = JSON.parse(res.body!);
+  assert.equal(bodyJson.code, "INVALID_SEARCH_FILTER");
+  assert.equal(bodyJson.field, "elementInstanceKey");
+});
+
+test("an unrelated error merely carrying code INVALID_SEARCH_FILTER without a string field stays 500", async () => {
+  const handler: OperationHandler = () => {
+    throw Object.assign(new Error("boom"), { code: "INVALID_SEARCH_FILTER" });
+  };
+  const { router } = build(
+    { spec: "openapi.json" },
+    { "/app/nano-generated/controller": { operations: { getInvoice: handler } } },
+    spec,
+    () => undefined,
+    ["/app/nano-generated/controller.ts"],
+  );
+  const res = await router(req("GET", "/app/api/invoices/7"));
+  assert.equal(res.status, 500);
 });
 
 test("no controller present → back-compat per-op import path still works", async () => {

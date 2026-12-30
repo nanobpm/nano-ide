@@ -227,8 +227,11 @@ export function runEngineClientContract(
       const svcActive = await engine.searchProcessInstances({ processDefinitionId: "svc", state: "ACTIVE" });
       assert.deepEqual(svcActive.map((i) => i.processInstanceKey), [svc.processInstanceKey]);
       assert.deepEqual(await engine.searchProcessInstances({ processDefinitionId: "nope" }), []);
-      const blank = await engine.searchProcessInstances({ processDefinitionId: "  " });
-      assert.equal(blank.length, 2);
+      // A blank legacy selector fails closed (#725): rejected, never widened to match everything.
+      await assert.rejects(engine.searchProcessInstances({ processDefinitionId: "  " }), {
+        name: "SearchFilterValidationError",
+        status: 400,
+      });
     });
   });
 

@@ -78,29 +78,46 @@ export async function completeUserTaskResponse(
  * Each `VariableSummary.value` is the variable's serialized JSON (a string); it
  * is `JSON.parse`d here so the client receives real values (numbers, objects),
  * not double-encoded strings. A value that fails to parse is passed through as
- * the raw string rather than failing the whole read. Only PROCESS-level variables
- * (`scopeKey === processInstanceKey`) are included — task-local variables of other
- * element instances never leak into the context — and truncated previews
- * (`isTruncated`) are omitted so they can never be prefilled and resubmitted over
- * the full value. A missing/blank
- * `processInstanceKey` 400s — without it there is no well-defined scope to read.
+ * the raw string rather than failing the whole read.
+ *
+ * **Scope.** When the request names the task (`userTaskKey`), the context is the
+ * variables visible FROM that task — its own scope chain: the process scope, then
+ * each enclosing flow scope (sub-process, multi-instance body/iteration) down to
+ * the task, the nearer scope winning on a name clash (the Zeebe/FEEL visibility
+ * the task itself sees, read via `VariableFilter.userTaskKey`, #704). A task inside
+ * a sub-process therefore sees the variables seeded on THAT sub-process instance,
+ * and two parallel instances each see their own. Without a `userTaskKey` only
+ * PROCESS-level variables (`scopeKey === processInstanceKey`) are included. Either
+ * way, variables of sibling element instances never leak into the context, rows of
+ * another process instance are dropped, and truncated previews (`isTruncated`) are
+ * omitted so they can never be prefilled and resubmitted over the full value. A
+ * missing/blank `processInstanceKey` 400s — without it there is no well-defined
+ * scope to read.
  */
 export async function taskVariablesResponse(
   engine: Pick<EngineClient, "searchVariables">,
   processInstanceKey: string | undefined,
+  userTaskKey?: string,
 ): Promise<HttpResponse> {
   const key = processInstanceKey?.trim();
   if (!key) return json({ error: "processInstanceKey required" }, 400);
-  const rows = await engine.searchVariables({ processInstanceKey: key });
+  const taskKey = userTaskKey?.trim();
+  const rows = await engine.searchVariables(
+    taskKey ? { processInstanceKey: key, userTaskKey: taskKey } : { processInstanceKey: key },
+  );
   // A null-prototype bag: a variable named `__proto__` (or `constructor`) is stored
   // as an own data property instead of invoking an inherited setter, so every
   // variable name round-trips through `json()` as data.
   const variables: Record<string, unknown> = Object.create(null);
   for (const row of rows) {
-    // Process-level scope only: a row whose scopeKey is an element instance is a
-    // task-LOCAL variable of some (possibly sibling) task. Flattening those by name
-    // would let another task's value win, so they are excluded outright.
-    if (row.scopeKey !== key) continue;
+    // Never another process instance's variable, whatever the engine returned.
+    if (row.processInstanceKey !== key) continue;
+    // Without a task, process-level scope only: a row whose scopeKey is an element
+    // instance is a LOCAL variable of some (possibly sibling) element. Flattening
+    // those by name would let another task's value win, so they are excluded. With
+    // a task, the engine already narrowed the rows to that task's own scope chain
+    // (one effective row per name, the nearer scope winning).
+    if (!taskKey && row.scopeKey !== key) continue;
     // A truncated row's `value` is a preview, not the variable. Prefilling it would
     // let an untouched form submit clipped text over the original — omit it.
     if (row.isTruncated) continue;

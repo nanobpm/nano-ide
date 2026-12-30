@@ -116,9 +116,10 @@ function openForm(t){
   // sources, and keyed-input prefill all resolve against them, so the reviewer
   // sees what they are reviewing. A variables fetch that fails degrades to an
   // empty context (the form still renders, untemplated/unprefilled) rather than
-  // blocking the form.
+  // blocking the form. The userTaskKey scopes the context to THIS task's own scope
+  // chain (#704), so a task inside a sub-process sees that sub-process's variables.
   const varsP=t.processInstanceKey
-    ?api('/api/variables?processInstanceKey='+encodeURIComponent(t.processInstanceKey)).catch(()=>({}))
+    ?api('/api/variables?processInstanceKey='+encodeURIComponent(t.processInstanceKey)+(t.userTaskKey?'&userTaskKey='+encodeURIComponent(t.userTaskKey):'')).catch(()=>({}))
     :Promise.resolve({});
   Promise.all([api('/api/form?'+q),varsP]).then(([f,context])=>{
     formEl.replaceChildren();
@@ -217,7 +218,11 @@ export function mountSurfaces(ctx: RuntimeContext, app: AppApi): SurfacesHandle 
       path: `${base}/api/variables`,
       source: "surface:taskInbox",
       handler: async (req) =>
-        taskVariablesResponse(app.engine, req.query.get("processInstanceKey") ?? undefined),
+        taskVariablesResponse(
+          app.engine,
+          req.query.get("processInstanceKey") ?? undefined,
+          req.query.get("userTaskKey") ?? undefined,
+        ),
     });
     routes.push({
       method: "POST",

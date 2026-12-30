@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -28,7 +28,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 }
 
 /** Create a temp git repo with an initial commit on `main` as the substrate. */
-async function makeSubstrate(): Promise<string> {
+async function initSubstrate(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "s3-substrate-"));
   TEMP_ROOTS.push(dir);
   await git(dir, "init");
@@ -47,6 +47,18 @@ async function makeSubstrate(): Promise<string> {
   );
   // Normalise the default branch name to `main` regardless of git's default.
   await git(dir, "branch", "-M", "main");
+  return dir;
+}
+
+// The seed repo is built once per file (at module load, so its cost is not
+// billed to the first test); each test gets a byte-for-byte private copy.
+const seedSubstrate = await initSubstrate();
+
+/** A private copy of the seed substrate: one commit on `main`, clean tree. */
+async function makeSubstrate(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "s3-substrate-"));
+  TEMP_ROOTS.push(dir);
+  await cp(seedSubstrate, dir, { recursive: true });
   return dir;
 }
 

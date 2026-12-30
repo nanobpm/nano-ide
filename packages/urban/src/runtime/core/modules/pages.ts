@@ -643,7 +643,11 @@ export function createPagesRoutes(opts: PagesOptions, deps: PagesDeps): Route[] 
     path: "/app/actions/variables",
     source: "surface:pages",
     handler: async (req) =>
-      taskVariablesResponse(engine, req.query.get("processInstanceKey") ?? undefined),
+      taskVariablesResponse(
+        engine,
+        req.query.get("processInstanceKey") ?? undefined,
+        req.query.get("userTaskKey") ?? undefined,
+      ),
   });
 
   // ── nested (multi-appView) sidecars (#442) ──────────────────────────────
@@ -928,7 +932,7 @@ function gridCardRules(scope: string): string {
 
 const MOBILE_MAX_WIDTH = "640px";
 
-const RENDERER_CSS = `
+export const RENDERER_CSS = `
 :root {
   color-scheme: dark;
   --nano-app:#0b0b10; --nano-panel:#10101a; --nano-raised:#16161f; --nano-inset:#08080c; --nano-hover:#1e1e2a;

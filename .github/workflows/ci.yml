@@ -48,7 +48,10 @@ jobs:
       - run: npm run validate
       - run: npm run build
       - run: npm run typecheck
-      - run: npm test --if-present
+      # A GitHub-hosted runner is a dedicated VM, not a shared agent host, so use
+      # every core rather than the runner's shared-host default of half of them
+      # (scripts/run-tests.mjs; nano-ide#730).
+      - run: TEST_CONCURRENCY=$(nproc) npm test --if-present
 
       # The served browser page runtime lives as real, type-checked/linted source
       # (packages/urban/src/runtime/browser/runtime.browser.js) and is emitted into
@@ -79,6 +82,33 @@ jobs:
       - name: MCP projection conforms over real consumer specs
         run: npm run check:mcp-conformance -w packages/urban
 
+  # The oca-js engine client (issue #726) against a REAL Nano BPM engine: native Falcon
+  # deploy → start → a worker completes the job → clean shutdown, over auto/falcon/rest
+  # transports, and the Falcon upgrade's auth (BEARER, BASIC, OAUTH) through an auth-gating
+  # proxy; and reentrant/overlapping app shutdown (a self-stop racing an external stop) with a
+  # handler in flight over the real transport (issue #735). The engine binary is the prebuilt one c8ctl-plugin-nano ships for linux-x64,
+  # pinned here. Run locally: NANO_ENGINE_BIN=<binary> npm run test:engine-e2e -w packages/urban
+  engine-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NANO_ENGINE_PKG: "@nanobpm/c8ctl-plugin-nano-linux-x64@1.117.1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Fetch the Nano BPM engine binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/nano-engine"
+          npm pack "$NANO_ENGINE_PKG" --pack-destination "$RUNNER_TEMP/nano-engine"
+          tar -xzf "$RUNNER_TEMP"/nano-engine/*.tgz -C "$RUNNER_TEMP/nano-engine"
+          chmod +x "$RUNNER_TEMP/nano-engine/package/nanobpm-gateway-rest-server"
+          echo "NANO_ENGINE_BIN=$RUNNER_TEMP/nano-engine/package/nanobpm-gateway-rest-server" >> "$GITHUB_ENV"
+      - run: npm run test:engine-e2e -w packages/urban
+
   # db/migrations/*.sql are forward-only and applied in lexical filename order, so
   # the numeric prefix is load-bearing (see scripts/lib/migration-order.mjs). Two
   # branches that fork off the same state can each pick "the next free prefix N"
@@ -96,6 +126,21 @@ jobs:
           node-version: 22
           cache: npm
       - run: node scripts/check-migrations.mjs
+
+  # release-please's node-workspace plugin bumps intra-repo dependencies/devDependencies
+  # but NOT peerDependencies (issue #586), so a sibling peer floor would silently drift
+  # behind the sibling's version (and, for a 0.x caret, stop admitting it). The floor is
+  # derived from the sibling's `version`; release-please.yml rewrites it on the release
+  # PR, and this job fails any branch where it lags. Fix locally: `npm run sync:peer-floors`.
+  peer-floors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node scripts/sync-peer-floors.mjs
 
   # The Nano agentic protocol's wire contract is authored once as a shared
   # conformance corpus (S0, #126) that BOTH this repo's codec and the cross-repo
@@ -116,6 +161,23 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:conformance
+
+  # Real-browser validation of the Urban page runtime (nano-ide#701). The fake-DOM unit
+  # tests cannot model iframe viewport coupling, asynchronous ResizeObserver /
+  # MutationObserver feedback, or late resource-driven size changes; this suite runs
+  # the content-sized appView in headless Chromium against real embeds.
+  urban-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx -w packages/urban playwright-core install --with-deps chromium-headless-shell
+      - run: npm run test:browser -w packages/urban
 
   # The Urban stack ships as source .ts and must run on Deno as well as Node
   # (ADR 0052/0053: hosts are interchangeable). This job proves the dual-runtime

@@ -9,13 +9,8 @@
 // a created instance and its later snapshot describe the same definition identically wherever this
 // normalizer runs, because they run the *same* code.
 //
-// Ownership today: only the SDK adapter runs this implementation. `WasmEngineClient` still defines
-// and calls its own behaviourally identical copy (`urban-testkit/src/wasm-engine.ts`) — a deliberate,
-// temporary fork: this module is introduced by the same change, so it exists in no published urban
-// release, and a value import would force the testkit's peer floor up to an urban version that does
-// not yet exist (AGENTS.md: depend on an unreleased sibling only after it is published). Follow-up
-// #585 switches the WASM adapter to this canonical import once the urban release carrying it is
-// published; until then the testkit's own identity cases pin its copy to this normalizer's behaviour.
+// Ownership: both adapters import and run this one implementation — the WASM test adapter consumes
+// it from `@nanobpm/urban/runtime` (its peer floor is an urban release that ships it).
 
 import type { ProcessDefinitionIdentity } from "./host.ts";
 

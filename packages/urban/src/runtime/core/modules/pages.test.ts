@@ -58,6 +58,13 @@ function fakeEngine(): { engine: EngineClient; calls: FakeEngineCalls } {
     async searchAgentInstances() { return []; },
     async searchAgentInstanceHistory() { return []; },
     async searchAgentInstancesPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
+    async searchUserTasksPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
+    async searchProcessInstancesPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
+    async searchVariablesPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
+    async searchElementInstancesPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
+    async searchElementInstanceWaitStatesPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
+    async searchIncidentsPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
+    async searchJobsPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
     async searchAgentInstanceHistoryPage() { return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } }; },
     async getAgentInstance() { return null; },
     async resolveIncident() {},
@@ -2064,6 +2071,27 @@ test("GET /app/actions/variables returns the row's task variables as the render 
   assert.deepEqual(JSON.parse(res.body ?? "{}"), { title: "Draft v2", img1: "https://cdn.example.com/t1.png" });
   const missing = await formRouter(withVars)(req("GET", "/app/actions/variables"));
   assert.equal(missing.status, 400, "a missing processInstanceKey 400s");
+});
+
+test("GET /app/actions/variables scopes the context to the row's user task when it names one (#704)", async () => {
+  const { engine } = fakeEngine();
+  let seenFilter: unknown;
+  const withVars: EngineClient = {
+    ...engine,
+    async searchVariables(filter) {
+      seenFilter = filter;
+      return [
+        { variableKey: "v1", name: "top", value: JSON.stringify("process"), scopeKey: "pi-9", processInstanceKey: "pi-9", isTruncated: false },
+        { variableKey: "v2", name: "label", value: JSON.stringify("sub-A"), scopeKey: "ei-sub-a", processInstanceKey: "pi-9", isTruncated: false },
+      ];
+    },
+  };
+  const res = await formRouter(withVars)(
+    req("GET", "/app/actions/variables", { query: "processInstanceKey=pi-9&userTaskKey=ut-1" }),
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(seenFilter, { processInstanceKey: "pi-9", userTaskKey: "ut-1" });
+  assert.deepEqual(JSON.parse(res.body ?? "{}"), { top: "process", label: "sub-A" });
 });
 
 test("POST /app/actions/complete completes the row's user task with the submitted variables", async () => {

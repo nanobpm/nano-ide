@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { collectManifestIssues, validateManifest, ManifestValidationError } from "./validate.ts";
-import { BIND_MODES } from "./manifest.ts";
+import { AGENTIC_MODES, BIND_MODES } from "./manifest.ts";
 
 const valid = {
   schemaVersion: 1,
@@ -71,6 +71,33 @@ test("an unknown key inside `network` is rejected (network additionalProperties:
   assert.ok(issues.some((i) => i.path === "network.binn"));
   // A valid `bind` alongside the typo must not itself be flagged.
   assert.ok(!issues.some((i) => i.path === "network.bind"));
+});
+
+test("an `agentic` block with a valid mode is accepted for every AGENTIC_MODES value (issue #768)", () => {
+  assert.deepEqual([...AGENTIC_MODES], ["secure", "local"]);
+  for (const mode of AGENTIC_MODES) {
+    assert.deepEqual(collectManifestIssues({ ...valid, agentic: { mode } }), []);
+  }
+  assert.deepEqual(collectManifestIssues({ ...valid, agentic: {} }), []);
+  assert.equal(validateManifest({ ...valid, agentic: { mode: "secure" } }).id, "nano-workforce");
+});
+
+test("an `agentic.mode` outside secure|local is reported (issue #768)", () => {
+  const issues = collectManifestIssues({ ...valid, agentic: { mode: "open" } });
+  assert.ok(issues.some((i) => i.path === "agentic.mode"));
+});
+
+test("a non-object `agentic` is reported (issue #768)", () => {
+  for (const agentic of ["secure", null, ["secure"]]) {
+    const issues = collectManifestIssues({ ...valid, agentic });
+    assert.ok(issues.some((i) => i.path === "agentic"), JSON.stringify(agentic));
+  }
+});
+
+test("an unknown key inside `agentic` is rejected (agentic additionalProperties:false, issue #768)", () => {
+  const issues = collectManifestIssues({ ...valid, agentic: { mode: "secure", mood: "local" } });
+  assert.ok(issues.some((i) => i.path === "agentic.mood"));
+  assert.ok(!issues.some((i) => i.path === "agentic.mode"));
 });
 
 test("bad schemaVersion and bad slug id are reported", () => {

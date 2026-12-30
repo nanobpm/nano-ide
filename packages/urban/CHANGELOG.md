@@ -1,5 +1,193 @@
 # Changelog
 
+## [1.2.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.1.0...@nanobpm/urban-1.2.0) (2026-12-27)
+
+
+### Features
+
+* **urban:** variadic last positional in the x-cli projection (ADR 0068) ([#801](https://github.com/nanobpm/nano-ide/issues/801)) ([b88c453](https://github.com/nanobpm/nano-ide/commit/b88c453d1b38a733a7c87d7e4939d7b4547e9ad1))
+
+## [1.1.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.0.0...@nanobpm/urban-1.1.0) (2026-12-23)
+
+
+### Features
+
+* **urban:** generated search types and search*Page for jobs, incidents, element instances, wait states ([#796](https://github.com/nanobpm/nano-ide/issues/796)) ([e2c25f3](https://github.com/nanobpm/nano-ide/commit/e2c25f3c1584d60bde1b937ae01ee2cb1dc9bd01))
+
+## [1.0.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.2...@nanobpm/urban-1.0.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **urban:** OIDC bearer tokens are only accepted when URBAN_OIDC_AUDIENCE (or security.providers[].audience) is set to the app's API audience, which must not contain the OIDC client id. Register that audience at the issuer (Dex: a client such as `<app>-api` whose trustedPeers lists the machine clients, requested with the scope `audience:server:client_id:<app>-api`) and set URBAN_OIDC_AUDIENCE to it. Without it, every bearer request is a 401.
+
+### Bug Fixes
+
+* **urban:** require a separate API audience for OIDC bearer tokens ([#790](https://github.com/nanobpm/nano-ide/issues/790)) ([9ad6a13](https://github.com/nanobpm/nano-ide/commit/9ad6a13d409fb98efa08839d93f61ebb1b5e5369))
+
+## [0.113.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.1...@nanobpm/urban-0.113.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **urban:** break embedded OIDC login out of frames and set a framing policy on HTML ([#785](https://github.com/nanobpm/nano-ide/issues/785)) ([d282091](https://github.com/nanobpm/nano-ide/commit/d282091a8ef620a128f801c481f4990f7f881bfd))
+
+## [0.113.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.113.0...@nanobpm/urban-0.113.1) (2026-12-22)
+
+
+### Performance Improvements
+
+* **urban-testkit:** reuse parsed BPMN models across bootTestApp boots ([#779](https://github.com/nanobpm/nano-ide/issues/779)) ([8595c69](https://github.com/nanobpm/nano-ide/commit/8595c69006c8b7301eb9afd6beacbead0eb93376))
+
+## [0.113.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.112.2...@nanobpm/urban-0.113.0) (2026-12-22)
+
+
+### Features
+
+* **urban:** surface SUSPENDED instances as not waiting on a human ([#782](https://github.com/nanobpm/nano-ide/issues/782)) ([f4f00db](https://github.com/nanobpm/nano-ide/commit/f4f00db7a0015fa0a52765067bb5a9590b098d1b))
+
+## [0.112.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.112.1...@nanobpm/urban-0.112.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **urban:** reject blank legacy search selectors with a 400 instead of widening ([#780](https://github.com/nanobpm/nano-ide/issues/780)) ([3de0e24](https://github.com/nanobpm/nano-ide/commit/3de0e24e77544809fd8a6c427c2078fa7185384a))
+
+## [0.112.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.112.0...@nanobpm/urban-0.112.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **urban:** harden OIDC session identity and JWT segment decoding ([#778](https://github.com/nanobpm/nano-ide/issues/778)) ([3755d2f](https://github.com/nanobpm/nano-ide/commit/3755d2ff4058586d50c65eac9faa1c5702637bcc)), closes [#676](https://github.com/nanobpm/nano-ide/issues/676)
+
+## [0.112.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.111.0...@nanobpm/urban-0.112.0) (2026-12-21)
+
+
+### Features
+
+* **urban:** expose a completion-failure hook (HTTP status + cause) in registerWorker ([#770](https://github.com/nanobpm/nano-ide/issues/770)) ([fae9131](https://github.com/nanobpm/nano-ide/commit/fae9131a0def06886410db3613414ff85ba778e5))
+
+## [0.111.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban@0.110.0...@nanobpm/urban-0.111.0) (2026-12-21)
+
+
+### Features
+
+* **urban:** accept the agentic { mode: secure | local } manifest block ([#772](https://github.com/nanobpm/nano-ide/issues/772)) ([679da87](https://github.com/nanobpm/nano-ide/commit/679da8742d242f95af8d34041a14d35484442d00)), closes [#768](https://github.com/nanobpm/nano-ide/issues/768)
+
+## [0.110.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.109.0...@nanobpm/urban-0.110.0) (2026-12-20)
+
+
+### Features
+
+* **urban:** accept x-cli.table.columns in parseCliExtension ([#762](https://github.com/nanobpm/nano-ide/issues/762)) ([894a307](https://github.com/nanobpm/nano-ide/commit/894a3074371af5265feb881d64c66705fb6decff)), closes [#703](https://github.com/nanobpm/nano-ide/issues/703)
+
+## [0.109.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.108.0...@nanobpm/urban-0.109.0) (2026-12-20)
+
+
+### Features
+
+* **urban-testkit:** assert SUSPENDED instances via engine-testkit isSuspended ([#758](https://github.com/nanobpm/nano-ide/issues/758)) ([8123e26](https://github.com/nanobpm/nano-ide/commit/8123e26d332f32d647ceb627c33c36a6c7650388))
+
+## [0.108.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.6...@nanobpm/urban-0.108.0) (2026-12-19)
+
+
+### Features
+
+* **urban:** expose transport response size on paged agent-instance searches ([#754](https://github.com/nanobpm/nano-ide/issues/754)) ([917e9f2](https://github.com/nanobpm/nano-ide/commit/917e9f27be1e7da696d2abe859e7dd460e4fa5be))
+
+## [0.107.6](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.5...@nanobpm/urban-0.107.6) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** confine SQLite datasource paths and deny ATTACH/DETACH/load_extension ([#718](https://github.com/nanobpm/nano-ide/issues/718)) ([4beceb7](https://github.com/nanobpm/nano-ide/commit/4beceb761e82b351ac760791819fd17389ed153b))
+
+## [0.107.5](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.4...@nanobpm/urban-0.107.5) (2026-12-19)
+
+
+### Performance Improvements
+
+* **urban-testkit:** cut bootTestApp per-boot overhead ([#746](https://github.com/nanobpm/nano-ide/issues/746)) ([a8239b8](https://github.com/nanobpm/nano-ide/commit/a8239b829d79a076343965453da258568de3fefd))
+
+## [0.107.4](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.3...@nanobpm/urban-0.107.4) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** map SUSPENDED process instances instead of dropping them ([#745](https://github.com/nanobpm/nano-ide/issues/745)) ([2e76a8e](https://github.com/nanobpm/nano-ide/commit/2e76a8ede33e3574e2c1e7c030d41c8c9246ea6a))
+
+## [0.107.3](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.2...@nanobpm/urban-0.107.3) (2026-12-19)
+
+
+### Performance Improvements
+
+* **urban:** memoise validated zone and formatter per zone in localDay ([#742](https://github.com/nanobpm/nano-ide/issues/742)) ([c99f406](https://github.com/nanobpm/nano-ide/commit/c99f406eb93cd0ecc51ddb5fc4bb9549d437ffa2))
+
+## [0.107.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.1...@nanobpm/urban-0.107.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **urban:** lifecycle-lock app teardown so in-flight work never hits a closed data layer or freed engine ([#715](https://github.com/nanobpm/nano-ide/issues/715)) ([499b2ad](https://github.com/nanobpm/nano-ide/commit/499b2ad2ca7cbd0b52a974640e3d66b16a26bda5))
+
+## [0.107.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.107.0...@nanobpm/urban-0.107.1) (2026-12-19)
+
+
+### Performance Improvements
+
+* **test:** bound test concurrency, fix build-order failures and document targeted runs ([#731](https://github.com/nanobpm/nano-ide/issues/731)) ([ff497e2](https://github.com/nanobpm/nano-ide/commit/ff497e2573252723c4b0b58c5eac57c8e114d7cd))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/agentic bumped from ^0.16.1 to ^0.16.2
+    * @nanobpm/workflow bumped from ^0.20.0 to ^0.20.1
+    * create-urban-app bumped from ^0.15.3 to ^0.15.4
+
+## [0.107.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.106.0...@nanobpm/urban-0.107.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** carry the viewer's IANA timezone to page datasources ([#724](https://github.com/nanobpm/nano-ide/issues/724)) ([2c3d1c5](https://github.com/nanobpm/nano-ide/commit/2c3d1c5e04db24bb008b0dd0adad1b0f60a858bc))
+
+## [0.106.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.105.0...@nanobpm/urban-0.106.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** process-instance/user-task/variable searches take generated filters + paging ([#721](https://github.com/nanobpm/nano-ide/issues/721)) ([4d42d0d](https://github.com/nanobpm/nano-ide/commit/4d42d0d248b983d4678ab07010f06d4b9e33c33e))
+
+## [0.105.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.104.0...@nanobpm/urban-0.105.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** build user-task form context from the task's scope chain ([#716](https://github.com/nanobpm/nano-ide/issues/716)) ([97b1bfd](https://github.com/nanobpm/nano-ide/commit/97b1bfd5a1583618e2d86f2d3cecd125d14cf812))
+
+## [0.104.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.103.0...@nanobpm/urban-0.104.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** api: { enabled: true } with conventional spec + spec coherence lints in urban check ([#710](https://github.com/nanobpm/nano-ide/issues/710)) ([0a3fc1d](https://github.com/nanobpm/nano-ide/commit/0a3fc1df1e98d8c6fa252ad969df4bbc56ae72a5))
+
+
+### Bug Fixes
+
+* **urban:** bound stale-JWKS fallback and accept common group-claim shapes ([#709](https://github.com/nanobpm/nano-ide/issues/709)) ([fee3890](https://github.com/nanobpm/nano-ide/commit/fee3890dbd15bb90a7ad615761cb9d1975973275))
+
+## [0.103.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.102.2...@nanobpm/urban-0.103.0) (2026-12-18)
+
+
+### Features
+
+* **urban:** let workers fail a job with back-off without spending a retry ([#697](https://github.com/nanobpm/nano-ide/issues/697)) ([6fe8a11](https://github.com/nanobpm/nano-ide/commit/6fe8a114989e0049f3179d6b5def172d5d59cc8f))
+* **urban:** page width layout option and content-sized appView height ([#700](https://github.com/nanobpm/nano-ide/issues/700)) ([65ee8d2](https://github.com/nanobpm/nano-ide/commit/65ee8d257573ad8bc4e58bdc7775bc40c837782e))
+* **urban:** typed non-retryable incident for missing required variables ([#706](https://github.com/nanobpm/nano-ide/issues/706)) ([83a6784](https://github.com/nanobpm/nano-ide/commit/83a6784fc1180186d58af633c7e5c867f3ad2ed3))
+
 ## [0.102.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-0.102.1...@nanobpm/urban-0.102.2) (2026-12-14)
 
 

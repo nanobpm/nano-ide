@@ -5,6 +5,7 @@ import type { AppManifest } from "../manifest.ts";
 import {
   ANONYMOUS_CALLER,
   AUTH_ENV,
+  bearerPolicy,
   CSRF_HEADER,
   OidcClient,
   SESSION_COOKIE,
@@ -12,6 +13,8 @@ import {
   callerHasRole,
   readOidcConfig,
   relativeToRoot,
+  isFramedNavigation,
+  frameBreakoutPage,
   safeReturnTo,
   safeCookiePath,
   CSRF_FETCH_JS,
@@ -19,11 +22,16 @@ import {
   verifySignedValue,
   type OidcConfig,
   withFetchDeadline,
+  groupsFromClaim,
+  claimAt,
+  projectClaim,
 } from "./auth.ts";
 import { AUTH_SHELL_JS } from "./pages.ts";
 import { makeRsaKey, signJwt, startMockIssuer, type MockIssuer, type SigningKey } from "../../oidc-mock-issuer.test-utils.ts";
 
 const CLIENT = "urban-app";
+/** The app's API audience (issue #776): bearer tokens carry it, ID tokens carry CLIENT. */
+const API = "urban-api";
 
 function req(method: string, path: string, headers: Record<string, string> = {}, query = ""): HttpRequest {
   return { method, path, query: new URLSearchParams(query), headers: new Headers(headers), text: async () => "" };
@@ -33,7 +41,7 @@ function config(issuer: string, over: Partial<OidcConfig> = {}): OidcConfig {
   return {
     issuer,
     clientId: CLIENT,
-    audience: [CLIENT],
+    audience: [API],
     scopes: ["openid"],
     claims: { username: "preferred_username", groups: "groups", login: "github_login" },
     groupRoles: { "acme:ops": ["operator"] },
@@ -56,14 +64,14 @@ async function withIssuer(fn: (iss: MockIssuer) => Promise<void>): Promise<void>
 
 function claims(iss: MockIssuer, over: Record<string, unknown> = {}): Record<string, unknown> {
   const now = Math.floor(Date.now() / 1000);
-  return { iss: iss.url, aud: CLIENT, sub: "u1", exp: now + 300, preferred_username: "ada", ...over };
+  return { iss: iss.url, aud: API, sub: "u1", exp: now + 300, preferred_username: "ada", ...over };
 }
 
 // ——— JWT validation
 
 test("JWT: a valid token verifies and returns its claims", async () => {
   await withIssuer(async (iss) => {
-    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    const c = new OidcClient({ issuer: iss.url, audience: [API] });
     const out = await c.verify(await signJwt(iss.signer, claims(iss)));
     assert.equal(out.preferred_username, "ada");
   });
@@ -71,7 +79,7 @@ test("JWT: a valid token verifies and returns its claims", async () => {
 
 test("JWT: bad signature / issuer / audience / expiry / alg are rejected", async () => {
   await withIssuer(async (iss) => {
-    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    const c = new OidcClient({ issuer: iss.url, audience: [API] });
     const stranger = await makeRsaKey("k1"); // same kid, different key → signature fails
     const cases: [string, Promise<string>, RegExp][] = [
       ["bad signature", signJwt(stranger, claims(iss)), /signature/],
@@ -93,7 +101,7 @@ test("JWT: bad signature / issuer / audience / expiry / alg are rejected", async
 test("JWT: JWKS is cached, and an unknown kid after rotation triggers one refetch", async () => {
   await withIssuer(async (iss) => {
     let now = Date.now();
-    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT], now: () => now, jwksRefreshCooldownMs: 1000 });
+    const c = new OidcClient({ issuer: iss.url, audience: [API], now: () => now, jwksRefreshCooldownMs: 1000 });
     await c.verify(await signJwt(iss.signer, claims(iss)));
     await c.verify(await signJwt(iss.signer, claims(iss)));
     assert.equal(iss.jwksFetches, 1, "the key set is cached");
@@ -142,6 +150,17 @@ test("caller: bearer user token → user caller with groups mapped to roles", as
   });
 });
 
+test("caller: groups named like Object.prototype members (constructor, __proto__, toString) map to no roles, never throw", async () => {
+  await withIssuer(async (iss) => {
+    const auth = createAuth(config(iss.url));
+    const groups = ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf", "acme:ops"];
+    const token = await signJwt(iss.signer, claims(iss, { groups }));
+    const r = await auth.resolve(req("GET", "/x", { authorization: "Bearer " + token }));
+    assert.equal(r.caller.kind, "user");
+    assert.deepEqual(r.caller.roles, ["operator"]);
+  });
+});
+
 test("caller: a client-credentials token (no username claim) → client caller", async () => {
   await withIssuer(async (iss) => {
     const auth = createAuth(config(iss.url));
@@ -156,7 +175,7 @@ test("caller: a client-credentials token (no username claim) → client caller",
 test("caller: a valid session cookie → user caller; a forged one → anonymous", async () => {
   const auth = createAuth(config("https://issuer.invalid"));
   const exp = Math.floor(Date.now() / 1000) + 60;
-  const good = await signValue("test-session-secret", { claims: { preferred_username: "bob", groups: ["acme:ops"] }, csrf: "c1", exp });
+  const good = await signValue("test-session-secret", { claims: { iss: "https://issuer.invalid", preferred_username: "bob", groups: ["acme:ops"] }, csrf: "c1", exp });
   const r = await auth.resolve(req("GET", "/x", { cookie: `other=1; ${SESSION_COOKIE}=${good}` }));
   assert.equal(r.via, "session");
   assert.equal(r.caller.username, "bob");
@@ -220,7 +239,7 @@ test("gate: cookie-authenticated state changes need the CSRF header; bearer ones
   await withIssuer(async (iss) => {
     const auth = createAuth(config(iss.url));
     const exp = Math.floor(Date.now() / 1000) + 60;
-    const s = await signValue("test-session-secret", { claims: { preferred_username: "bob" }, csrf: "tok", exp });
+    const s = await signValue("test-session-secret", { claims: { iss: iss.url, preferred_username: "bob" }, csrf: "tok", exp });
     const cookie = `${SESSION_COOKIE}=${s}`;
     assert.equal((await auth.authorize(req("GET", "/x", { cookie }))).ok, true, "safe method needs no token");
     const missing = await auth.authorize(req("POST", "/x", { cookie }));
@@ -269,7 +288,7 @@ test("config: manifest provider + env overlay, secret env template resolved", ()
   assert.equal(c.issuer, "https://dex");
   assert.equal(c.clientId, "env-client", "env overrides the manifest");
   assert.equal(c.clientSecret, "s3");
-  assert.deepEqual(c.audience, ["env-client"]);
+  assert.deepEqual(c.audience, [], "no audience default: never the client id (#776)");
   assert.equal(c.requireLogin, true);
   assert.equal(c.sessionSecretEphemeral, false);
 });
@@ -310,9 +329,9 @@ test("JWT: a FAILED JWKS fetch also starts the cooldown (no issuer hammering)", 
     jwksCalls++;
     return new Response("down", { status: 503 });
   };
-  const c = new OidcClient({ issuer, audience: [CLIENT], fetch: fetchFn, now: () => now, jwksRefreshCooldownMs: 1000 });
+  const c = new OidcClient({ issuer, audience: [API], fetch: fetchFn, now: () => now, jwksRefreshCooldownMs: 1000 });
   const key = await makeRsaKey("k1");
-  const token = await signJwt(key, { iss: issuer, aud: CLIENT, exp: Math.floor(now / 1000) + 60 });
+  const token = await signJwt(key, { iss: issuer, aud: API, exp: Math.floor(now / 1000) + 60 });
   await assert.rejects(c.verify(token), /JWKS fetch failed/);
   for (let i = 0; i < 5; i++) await assert.rejects(c.verify(token), /JWKS unavailable/);
   assert.equal(jwksCalls, 1, "failures inside the cooldown do not refetch");
@@ -378,7 +397,7 @@ test("JWT: exp/nbf honour exactly the configured clock skew, no more", async () 
   await withIssuer(async (iss) => {
     const nowMs = 2_000_000_000_000;
     const nowSec = nowMs / 1000;
-    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT], now: () => nowMs, clockSkewSec: 60 });
+    const c = new OidcClient({ issuer: iss.url, audience: [API], now: () => nowMs, clockSkewSec: 60 });
     const ok = async (over: Record<string, unknown>) => c.verify(await signJwt(iss.signer, claims(iss, over)));
     await ok({ exp: nowSec - 60 }); // expired, but inside the skew
     await assert.rejects(ok({ exp: nowSec - 61 }), /expired/);
@@ -396,7 +415,7 @@ test("JWT: exp/nbf honour exactly the configured clock skew, no more", async () 
 test("JWT: an unexpected alg, a missing kid, or a kid absent after one refetch is rejected", async () => {
   await withIssuer(async (iss) => {
     let now = Date.now();
-    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT], now: () => now, jwksRefreshCooldownMs: 1000 });
+    const c = new OidcClient({ issuer: iss.url, audience: [API], now: () => now, jwksRefreshCooldownMs: 1000 });
     // The key is published as RS256: a token claiming another RSA alg must not verify with it.
     await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss), { alg: "PS256" })), /alg does not match/);
     for (const alg of ["none", "HS256", "HS512", "", "rs256", "RSA-OAEP"]) {
@@ -417,7 +436,7 @@ test("JWT: an unexpected alg, a missing kid, or a kid absent after one refetch i
 
 test("JWT: a token signed by a key the issuer never published (same kid) fails the signature check", async () => {
   await withIssuer(async (iss) => {
-    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    const c = new OidcClient({ issuer: iss.url, audience: [API] });
     const good = await signJwt(iss.signer, claims(iss));
     const [h, p] = good.split(".");
     const tamperedPayload = Buffer.from(JSON.stringify(claims(iss, { preferred_username: "root" }))).toString("base64url");
@@ -438,8 +457,8 @@ test("issuer failures (5xx, malformed JSON, timeout) never verify a token", asyn
     ["discovery wrong issuer", scriptedIssuer(() => Response.json({ keys: [key.jwk] }), () => Response.json({ issuer: "https://evil.example", authorization_endpoint: "a", token_endpoint: "t", jwks_uri: "https://issuer.example/jwks" }))],
   ];
   for (const [name, s] of cases) {
-    const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn });
-    const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+    const c = new OidcClient({ issuer: s.issuer, audience: [API], fetch: s.fetchFn });
+    const token = await signJwt(key, { iss: s.issuer, aud: API, exp: Math.floor(Date.now() / 1000) + 60 });
     await assert.rejects(c.verify(token), Error, name);
   }
 });
@@ -447,8 +466,8 @@ test("issuer failures (5xx, malformed JSON, timeout) never verify a token", asyn
 test("issuer timeout: a hung discovery/JWKS fetch is aborted at the deadline, never hangs the request", async () => {
   const key = await makeRsaKey("k1");
   const issuer = "https://issuer.example";
-  const c = new OidcClient({ issuer, audience: [CLIENT], fetch: hangingFetch, fetchTimeoutMs: 50 });
-  const token = await signJwt(key, { iss: issuer, aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+  const c = new OidcClient({ issuer, audience: [API], fetch: hangingFetch, fetchTimeoutMs: 50 });
+  const token = await signJwt(key, { iss: issuer, aud: API, exp: Math.floor(Date.now() / 1000) + 60 });
   const started = Date.now();
   await assert.rejects(c.verify(token));
   assert.ok(Date.now() - started < 5000, "aborted at the deadline");
@@ -469,8 +488,8 @@ test("issuer timeout: headers-then-stalled-body is aborted at the deadline (disc
   const key = await makeRsaKey("k1");
   const issuer = "https://issuer.example";
   const started = Date.now();
-  const c = new OidcClient({ issuer, audience: [CLIENT], fetch: stalledBodyFetch, fetchTimeoutMs: 50 });
-  const token = await signJwt(key, { iss: issuer, aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+  const c = new OidcClient({ issuer, audience: [API], fetch: stalledBodyFetch, fetchTimeoutMs: 50 });
+  const token = await signJwt(key, { iss: issuer, aud: API, exp: Math.floor(Date.now() / 1000) + 60 });
   await assert.rejects(c.verify(token));
   // A second attempt must not be wedged on a stuck cached promise.
   await assert.rejects(c.verify(token));
@@ -511,7 +530,7 @@ test("caller: an unreachable/broken issuer makes a bearer request 401 — never 
   ] as const) {
     let now = 1_000_000;
     const auth = createAuth(config(s.issuer, { requireLogin: false }), { fetch: s.fetchFn, now: () => now, jwksRefreshCooldownMs: 1000 });
-    const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(now / 1000) + 60, preferred_username: "ada" });
+    const token = await signJwt(key, { iss: s.issuer, aud: API, exp: Math.floor(now / 1000) + 60, preferred_username: "ada" });
     const total = () => s.calls.jwks + s.calls.discovery;
     let afterFirst = 0;
     for (let i = 0; i < 5; i++) {
@@ -533,7 +552,7 @@ test("caller: a hung issuer makes a bearer request 401 at the fetch deadline", a
   const key = await makeRsaKey("k1");
   const issuer = "https://issuer.example";
   const auth = createAuth(config(issuer, { requireLogin: false }), { fetch: hangingFetch, fetchTimeoutMs: 50 });
-  const token = await signJwt(key, { iss: issuer, aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+  const token = await signJwt(key, { iss: issuer, aud: API, exp: Math.floor(Date.now() / 1000) + 60 });
   const d = await auth.authorize(req("GET", "/x", { authorization: `Bearer ${token}` }));
   assert.equal(d.ok ? 200 : d.response.status, 401);
 });
@@ -638,13 +657,13 @@ test("config: a configured redirectUri must be an absolute http(s) URL without c
 // ——— round-2 review: transport security, stale JWKS on failed refresh, 401 challenge, sub
 
 test("issuer transport: a non-https issuer, discovered endpoint, or redirect hop is refused (loopback http allowed)", async () => {
-  assert.throws(() => new OidcClient({ issuer: "http://issuer.example", audience: [CLIENT] }), /https/);
-  assert.throws(() => new OidcClient({ issuer: "issuer.example", audience: [CLIENT] }), /absolute/);
+  assert.throws(() => new OidcClient({ issuer: "http://issuer.example", audience: [API] }), /https/);
+  assert.throws(() => new OidcClient({ issuer: "issuer.example", audience: [API] }), /absolute/);
   for (const ok of ["https://i.example", "http://localhost:8080", "http://127.0.0.1:1", "http://[::1]:9"]) {
-    new OidcClient({ issuer: ok, audience: [CLIENT] });
+    new OidcClient({ issuer: ok, audience: [API] });
   }
   const key = await makeRsaKey("k1");
-  const token = await signJwt(key, { iss: "https://issuer.example", aud: CLIENT, exp: Math.floor(Date.now() / 1000) + 60 });
+  const token = await signJwt(key, { iss: "https://issuer.example", aud: API, exp: Math.floor(Date.now() / 1000) + 60 });
   for (const field of ["authorization_endpoint", "token_endpoint", "jwks_uri", "end_session_endpoint"]) {
     const doc: Record<string, string> = {
       issuer: "https://issuer.example",
@@ -654,7 +673,7 @@ test("issuer transport: a non-https issuer, discovered endpoint, or redirect hop
       [field]: "http://issuer.example/x",
     };
     const s = scriptedIssuer(() => Response.json({ keys: [key.jwk] }), () => Response.json(doc));
-    const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn });
+    const c = new OidcClient({ issuer: s.issuer, audience: [API], fetch: s.fetchFn });
     await assert.rejects(c.discover(), /https/, field);
   }
 });
@@ -704,7 +723,7 @@ for (const status of [301, 302, 303, 307, 308]) {
     const key = await makeRsaKey("k1");
     for (const path of ["/jwks", "/.well-known/openid-configuration"]) {
       const s = redirectingIssuer(path, status, key);
-      const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn });
+      const c = new OidcClient({ issuer: s.issuer, audience: [API], fetch: s.fetchFn });
       const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, sub: "u", exp: Math.floor(Date.now() / 1000) + 60 });
       await assert.rejects(c.verify(token), Error, path);
       assert.ok(!s.seen.some((r) => !r.url.startsWith(s.issuer)), `${path}: the redirect target received no request`);
@@ -727,8 +746,8 @@ test("JWKS: a failed refresh after cache expiry keeps verifying with the last go
   let down = false;
   const s = scriptedIssuer(() => (down ? new Response("down", { status: 503 }) : Response.json({ keys: [key.jwk] })));
   let now = Date.now();
-  const c = new OidcClient({ issuer: s.issuer, audience: [CLIENT], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksRefreshCooldownMs: 100 });
-  const token = await signJwt(key, { iss: s.issuer, aud: CLIENT, exp: Math.floor(now / 1000) + 600 });
+  const c = new OidcClient({ issuer: s.issuer, audience: [API], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksRefreshCooldownMs: 100 });
+  const token = await signJwt(key, { iss: s.issuer, aud: API, exp: Math.floor(now / 1000) + 600 });
   await c.verify(token);
   down = true;
   now += 5000; // cache expired AND cooldown elapsed: the refresh is attempted and fails
@@ -744,7 +763,7 @@ test("every 401 carries a Bearer WWW-Authenticate challenge; other statuses do n
 
 test("JWT: nonce, aud forms, iss forms and malformed segments each fail closed", async () => {
   await withIssuer(async (iss) => {
-    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    const c = new OidcClient({ issuer: iss.url, audience: [API] });
     const v = async (over: Record<string, unknown>, opts?: { nonce?: string; audience?: string[] }) =>
       c.verify(await signJwt(iss.signer, claims(iss, over)), opts);
     // nonce: required to match exactly when the caller supplies one.
@@ -752,10 +771,10 @@ test("JWT: nonce, aud forms, iss forms and malformed segments each fail closed",
     await assert.rejects(v({ nonce: "n2" }, { nonce: "n1" }), /nonce/);
     await assert.rejects(v({}, { nonce: "n1" }), /nonce/, "absent nonce");
     // aud: an array is accepted when any member is ours; non-string members never match.
-    await v({ aud: ["other", CLIENT] });
+    await v({ aud: ["other", API] });
     await assert.rejects(v({ aud: ["other", 7] }), /audience/);
     await assert.rejects(v({ aud: undefined }), /audience/, "absent aud");
-    await assert.rejects(v({ aud: { 0: CLIENT } }), /audience/, "object aud");
+    await assert.rejects(v({ aud: { 0: API } }), /audience/, "object aud");
     await assert.rejects(v({}, { audience: ["someone-else"] }), /audience/, "per-call audience override");
     // iss: a trailing slash is tolerated; a non-string or absent iss is not.
     await v({ iss: `${iss.url}/` });
@@ -773,7 +792,325 @@ test("JWT: nonce, aud forms, iss forms and malformed segments each fail closed",
 test("JWT: a published key that WebCrypto cannot import is rejected, never trusted", async () => {
   await withIssuer(async (iss) => {
     iss.keys = [{ ...iss.signer, jwk: { ...iss.signer.jwk, n: undefined } }];
-    const c = new OidcClient({ issuer: iss.url, audience: [CLIENT] });
+    const c = new OidcClient({ issuer: iss.url, audience: [API] });
     await assert.rejects(c.verify(await signJwt(iss.signer, claims(iss))), /could not be imported/);
   });
+});
+
+// ——— stale-JWKS bound (issue #675)
+
+test("JWKS: an outage serves the last good set only up to jwksMaxStaleMs past expiry, then fails closed", async () => {
+  const key = await makeRsaKey("k1");
+  let down = false;
+  const s = scriptedIssuer(() => (down ? new Response("down", { status: 503 }) : Response.json({ keys: [key.jwk] })));
+  const start = Date.now();
+  let now = start;
+  const c = new OidcClient({ issuer: s.issuer, audience: [API], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksMaxStaleMs: 5000, jwksRefreshCooldownMs: 100 });
+  const token = await signJwt(key, { iss: s.issuer, aud: API, exp: Math.floor(start / 1000) + 600 });
+  await c.verify(token);
+  down = true;
+  now = start + 3000; // expired, within the stale bound, refresh attempted and failed
+  await c.verify(token);
+  now = start + 3050; // inside the refetch cooldown: still served from the bounded stale cache
+  await c.verify(token);
+  now = start + 1000 + 5000 + 1; // past maxAge + maxStale: refresh fails AND the cache is too stale
+  await assert.rejects(c.verify(token), /JWKS fetch failed/);
+  now += 10; // inside the cooldown, too stale: unavailable, never the stale key
+  await assert.rejects(c.verify(token), /JWKS unavailable/);
+  down = false;
+  now += 200; // issuer back: recovers
+  await c.verify(token);
+});
+
+test("JWKS: during an outage an unknown kid still fails closed (stale cache is never a wildcard)", async () => {
+  const key = await makeRsaKey("k1");
+  const other = await makeRsaKey("k2");
+  let down = false;
+  const s = scriptedIssuer(() => (down ? new Response("down", { status: 503 }) : Response.json({ keys: [key.jwk] })));
+  let now = Date.now();
+  const c = new OidcClient({ issuer: s.issuer, audience: [API], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksRefreshCooldownMs: 100 });
+  await c.verify(await signJwt(key, { iss: s.issuer, aud: API, exp: Math.floor(now / 1000) + 600 }));
+  down = true;
+  now += 2000;
+  await assert.rejects(c.verify(await signJwt(other, { iss: s.issuer, aud: API, exp: Math.floor(now / 1000) + 600 })), /no matching signing key/);
+});
+
+test("JWKS: the default stale bound is finite", async () => {
+  const { DEFAULT_JWKS_MAX_STALE_MS } = await import("./auth.ts");
+  assert.ok(Number.isFinite(DEFAULT_JWKS_MAX_STALE_MS) && DEFAULT_JWKS_MAX_STALE_MS > 0);
+});
+
+// ——— group-claim shapes (issue #675)
+
+test("groupsFromClaim: every common claim shape normalises to group names", () => {
+  const cases: [string, unknown, string[]][] = [
+    ["array of strings", ["acme:ops", "acme:dev"], ["acme:ops", "acme:dev"]],
+    ["single string", "acme:ops", ["acme:ops"]],
+    ["space/comma separated string", "acme:ops, acme:dev  x", ["acme:ops", "acme:dev", "x"]],
+    ["array element with a space stays one group", ["Acme Ops"], ["Acme Ops"]],
+    ["array of {name} objects", [{ name: "acme:ops" }, { id: "g2" }], ["acme:ops", "g2"]],
+    ["junk members ignored", ["acme:ops", 7, null, {}, "", "  ", ["nested"]], ["acme:ops"]],
+    ["duplicates removed", ["a", "a", " a "], ["a"]],
+    ["empty array", [], []],
+    ["empty string", "", []],
+    ["number", 42, []],
+    ["object", { "acme:ops": true }, []],
+    ["absent", undefined, []],
+    ["null", null, []],
+  ];
+  for (const [name, input, want] of cases) assert.deepEqual(groupsFromClaim(input), want, name);
+});
+
+test("claimAt: exact (namespaced) key wins, dotted names walk nested objects, missing → undefined", () => {
+  const c = { "https://example.com/groups": ["ns"], realm_access: { roles: ["nested"] }, "a.b": 1, a: { b: 2 }, flat: "x" };
+  assert.deepEqual(claimAt(c, "https://example.com/groups"), ["ns"]);
+  assert.deepEqual(claimAt(c, "realm_access.roles"), ["nested"]);
+  assert.equal(claimAt(c, "a.b"), 1, "exact key preferred over the nested path");
+  assert.equal(claimAt(c, "flat.deeper"), undefined);
+  assert.equal(claimAt(c, "missing.x"), undefined);
+  assert.equal(claimAt(c, "__proto__.x"), undefined);
+});
+
+for (const [shape, groupsClaim, tokenClaims, wantGroups, wantRoles] of [
+  ["array", "groups", { groups: ["acme:ops", "acme:other"] }, ["acme:ops", "acme:other"], ["operator"]],
+  ["string", "groups", { groups: "acme:ops" }, ["acme:ops"], ["operator"]],
+  ["nested", "realm_access.groups", { realm_access: { groups: ["acme:ops"] } }, ["acme:ops"], ["operator"]],
+  ["namespaced", "https://example.com/groups", { "https://example.com/groups": ["acme:ops"] }, ["acme:ops"], ["operator"]],
+  ["objects", "groups", { groups: [{ name: "acme:ops" }] }, ["acme:ops"], ["operator"]],
+  ["unmapped", "groups", { groups: ["acme:unknown"] }, ["acme:unknown"], []],
+  ["absent", "groups", {}, [], []],
+  ["malformed", "groups", { groups: 17 }, [], []],
+] as const) {
+  test(`caller: a ${shape} groups claim authenticates the user and maps roles (bearer + session)`, async () => {
+    await withIssuer(async (iss) => {
+      const cfg = config(iss.url, { claims: { username: "preferred_username", groups: groupsClaim, login: "github_login" } });
+      const auth = createAuth(cfg);
+      const token = await signJwt(iss.signer, claims(iss, tokenClaims));
+      const r = await auth.resolve(req("GET", "/x", { authorization: `Bearer ${token}` }));
+      assert.equal(r.error, undefined, "a valid login is never rejected over its groups claim");
+      assert.equal(r.caller.kind, "user");
+      assert.deepEqual(r.caller.groups, wantGroups);
+      assert.deepEqual(r.caller.roles, wantRoles);
+
+      // Session path: login → IdP approval → callback (projectClaim → signed cookie) → resolve.
+      iss.userClaims = { preferred_username: "ada", ...tokenClaims };
+      const routes = auth.routes();
+      const login = routes.find((x) => x.path.endsWith("/login"));
+      const callback = routes.find((x) => x.path.endsWith("/callback"));
+      assert.ok(login && callback);
+      const lr = await login.handler(req("GET", "/app/auth/login", { host: "127.0.0.1" }));
+      const authorizeUrl = lr?.headers?.location ?? "";
+      const state = new URL(authorizeUrl).searchParams.get("state") ?? "";
+      const tx = (lr?.cookies ?? []).find((c) => c.startsWith("urban_oidc_tx="))?.split(";")[0] ?? "";
+      assert.ok(state && tx);
+      const code = iss.approve(authorizeUrl);
+      const cb = await callback.handler(req("GET", "/app/auth/callback", { host: "127.0.0.1", cookie: tx }, new URLSearchParams({ code, state }).toString()));
+      assert.equal(cb?.status, 302, `${shape}: callback completes the login`);
+      const session = (cb?.cookies ?? []).find((c) => c.startsWith(`${SESSION_COOKIE}=`))?.split(";")[0] ?? "";
+      assert.ok(session, `${shape}: callback sets the session cookie`);
+      const sr = await auth.resolve(req("GET", "/x", { cookie: session }));
+      assert.equal(sr.error, undefined);
+      assert.equal(sr.caller.kind, "user");
+      assert.deepEqual(sr.caller.groups, wantGroups, `${shape}: session groups`);
+      assert.deepEqual(sr.caller.roles, wantRoles, `${shape}: session roles`);
+    });
+  });
+}
+
+test("JWKS: a refresh that fails AFTER the stale deadline never serves the stale key (deadline rechecked)", async () => {
+  const key = await makeRsaKey("k1");
+  let down = false;
+  const start = Date.now();
+  let now = start;
+  const s = scriptedIssuer(() => {
+    if (!down) return Response.json({ keys: [key.jwk] });
+    now = start + 1000 + 5000 + 1; // the deadline passes while the failing fetch is in flight
+    return new Response("down", { status: 503 });
+  });
+  const c = new OidcClient({ issuer: s.issuer, audience: [API], fetch: s.fetchFn, now: () => now, jwksMaxAgeMs: 1000, jwksMaxStaleMs: 5000, jwksRefreshCooldownMs: 100 });
+  const token = await signJwt(key, { iss: s.issuer, aud: API, exp: Math.floor(start / 1000) + 600 });
+  await c.verify(token);
+  down = true;
+  now = start + 5999; // stale but servable when the request starts
+  await assert.rejects(c.verify(token), /JWKS fetch failed/);
+});
+
+test("projectClaim: keeps only the configured nested leaf, merges shared ancestors, exact key wins", () => {
+  const claims = {
+    sub: "u",
+    profile: { groups: ["g"], login: "l", avatar: "x".repeat(4096) },
+    "https://example.com/groups": ["ns"],
+    a: { b: 2 },
+    "a.b": 1,
+  };
+  const kept: Record<string, unknown> = {};
+  for (const n of ["sub", "profile.groups", "profile.login", "https://example.com/groups", "a.b", "missing.leaf"]) projectClaim(kept, claims, n);
+  assert.deepEqual(kept.profile, { groups: ["g"], login: "l" });
+  assert.equal(claimAt(kept, "profile.groups") !== undefined, true);
+  assert.deepEqual(kept["https://example.com/groups"], ["ns"]);
+  assert.equal(claimAt(kept, "a.b"), 1); // exact key precedence preserved
+  assert.equal(Object.hasOwn(kept, "a"), false);
+  assert.equal(Object.hasOwn(kept, "missing"), false);
+  assert.equal(claims.profile.avatar.length, 4096); // the source claims are never mutated
+});
+
+// ——— follow-up security pass (issue #676)
+
+test("JWT (#676): a segment of impossible base64url length is an AuthError (401), never an internal error", async () => {
+  await withIssuer(async (iss) => {
+    const c = new OidcClient({ issuer: iss.url, audience: [API] });
+    const [h, p] = (await signJwt(iss.signer, claims(iss))).split(".");
+    // length % 4 === 1 is never valid base64url; atob would throw a DOMException instead.
+    for (const token of [`A.${p}.x`, `${h}.A.x`, `${h}.${p}.A`, `AAAAA.${p}.x`]) {
+      await assert.rejects(c.verify(token), (e: unknown) => e instanceof Error && e.name === "AuthError", token);
+    }
+    const logs: string[] = [];
+    const auth = createAuth(config(iss.url), { log: (_l, msg) => logs.push(msg) });
+    const r = await auth.resolve(req("GET", "/x", { authorization: "Bearer " + `${h}.${p}.A` }));
+    assert.match(r.error ?? "", /base64url/);
+    assert.deepEqual(logs, [], "a malformed token is not logged as an issuer failure");
+  });
+});
+
+test("session (#676): a session without a username claim never presents its subject as an OAuth client id", async () => {
+  const auth = createAuth(config("https://issuer.invalid", { sessionSecret: "s3" }));
+  const exp = Math.floor(Date.now() / 1000) + 60;
+  const s = await signValue("s3", { claims: { iss: "https://issuer.invalid", sub: "human-1" }, csrf: "c1", exp });
+  const r = await auth.resolve(req("GET", "/x", { cookie: `${SESSION_COOKIE}=${s}` }));
+  assert.equal(r.via, "session");
+  assert.equal(r.caller.kind, "user");
+  assert.equal(r.caller.subject, "human-1");
+  assert.equal(r.caller.clientId, undefined);
+});
+
+test("session (#676): a session minted for another issuer (same secret) is not accepted", async () => {
+  const auth = createAuth(config("https://issuer-b.invalid", { sessionSecret: "s3" }));
+  const exp = Math.floor(Date.now() / 1000) + 60;
+  const other = await signValue("s3", { claims: { iss: "https://issuer-a.invalid", sub: "u", preferred_username: "root" }, csrf: "c1", exp });
+  const r = await auth.resolve(req("GET", "/x", { cookie: `${SESSION_COOKIE}=${other}` }));
+  assert.equal(r.caller, ANONYMOUS_CALLER);
+  const mine = await signValue("s3", { claims: { iss: "https://issuer-b.invalid/", sub: "u", preferred_username: "bob" }, csrf: "c1", exp });
+  assert.equal((await auth.resolve(req("GET", "/x", { cookie: `${SESSION_COOKIE}=${mine}` }))).caller.username, "bob");
+});
+
+// ————————————————————————————————————————— embedded (iframe) login (nano-ide#777)
+
+test("gate: a framed HTML navigation gets a top-level break-out page, never the issuer redirect", async () => {
+  const auth = createAuth(config("https://issuer.invalid"));
+  for (const dest of ["iframe", "frame"]) {
+    const d = await auth.authorize(req("GET", "/app/pages/home", { accept: "text/html", "sec-fetch-dest": dest }));
+    assert.equal(d.ok, false);
+    if (d.ok) continue;
+    assert.equal(d.response.status, 200, dest);
+    assert.equal(d.response.headers?.location, undefined, "no redirect inside the frame");
+    assert.match(d.response.headers?.["content-type"] ?? "", /^text\/html/);
+    const body = d.response.body ?? "";
+    assert.match(body, /window\.top\.location\.href/);
+    assert.ok(body.includes('href="../../app/auth/login?returnTo=%2Fapp%2Fpages%2Fhome" target="_top"'), body);
+    assert.ok(body.includes('target="_blank"'));
+  }
+  // A top-level navigation still gets the plain redirect.
+  const top = await auth.authorize(req("GET", "/app/pages/home", { accept: "text/html", "sec-fetch-dest": "document" }));
+  assert.equal(top.ok ? 200 : top.response.status, 302);
+});
+
+test("login: a framed /app/auth/login breaks out to itself instead of redirecting to the issuer", async () => {
+  let fetched = false;
+  const auth = createAuth(config("https://issuer.invalid"), {
+    fetch: async () => {
+      fetched = true;
+      return new Response("{}", { status: 500 });
+    },
+  });
+  const login = auth.routes().find((r) => r.path === "/app/auth/login");
+  assert.ok(login);
+  const res = await login.handler(req("GET", "/app/auth/login", { "sec-fetch-dest": "iframe" }, "returnTo=%2Fx%3Ca"));
+  assert.equal(res?.status, 200);
+  assert.equal(res?.cookies, undefined, "no login transaction is started inside the frame");
+  assert.equal(fetched, false);
+  const body = res?.body ?? "";
+  assert.ok(body.includes('href="../../app/auth/login?returnTo=%2Fx%3Ca" target="_top"'), body);
+  assert.ok(!/<a[^>]*<a/.test(body) && !body.includes("<\/script><"), "no markup injection");
+});
+
+test("break-out page escapes its target in HTML and script contexts", () => {
+  const res = frameBreakoutPage(`x"><script>alert(1)</script>`);
+  const body = res.body ?? "";
+  assert.ok(!body.includes("<script>alert"), body);
+  assert.ok(body.includes("&#34;&#62;&#60;script&#62;"));
+  assert.ok(body.includes("\\u003cscript>alert"));
+});
+
+test("isFramedNavigation reads Sec-Fetch-Dest", () => {
+  assert.equal(isFramedNavigation(req("GET", "/", { "sec-fetch-dest": "IFrame" })), true);
+  assert.equal(isFramedNavigation(req("GET", "/", { "sec-fetch-dest": "document" })), false);
+  assert.equal(isFramedNavigation(req("GET", "/")), false);
+});
+
+test("callback: a missing login cookie fails with an explicit message (cross-site frame case)", async () => {
+  const auth = createAuth(config("https://issuer.invalid"));
+  const cb = auth.routes().find((r) => r.path === "/app/auth/callback");
+  assert.ok(cb);
+  const framed = await cb.handler(req("GET", "/app/auth/callback", { "sec-fetch-dest": "iframe" }, "code=c&state=s"));
+  assert.equal(framed?.status, 400);
+  assert.match(framed?.body ?? "", /login transaction cookie missing: the login completed inside a frame embedded on another site/);
+  assert.match(framed?.body ?? "", /open the app in its own window/);
+  const top = await cb.handler(req("GET", "/app/auth/callback", {}, "code=c&state=s"));
+  assert.equal(top?.status, 400);
+  assert.match(top?.body ?? "", /login transaction cookie missing: the browser did not send the login cookie/);
+  // A present-but-wrong transaction is still the state-mismatch error.
+  const bad = await cb.handler(req("GET", "/app/auth/callback", { cookie: "urban_oidc_tx=junk" }, "code=c&state=s"));
+  assert.equal(bad?.status, 400);
+  assert.match(bad?.body ?? "", /state mismatch/);
+});
+
+// ——— bearer audience policy (issue #776)
+
+test("bearer policy (#776): only a separate API audience enables bearer access; never the client id", () => {
+  assert.deepEqual(bearerPolicy({ clientId: CLIENT, audience: [API] }), { enabled: true, audience: [API] });
+  for (const [name, audience] of [
+    ["missing", []],
+    ["equal to the client id", [CLIENT]],
+    ["mixed list", [API, CLIENT]],
+  ] as const) {
+    const p = bearerPolicy({ clientId: CLIENT, audience: [...audience] });
+    assert.equal(p.enabled, false, name);
+    if (!p.enabled) assert.match(p.reason, new RegExp(AUTH_ENV.audience), `${name}: names the setting to fix`);
+  }
+});
+
+test("bearer policy (#776): an ID token issued to the app's own client is rejected as a bearer credential; an API-audience token is accepted", async () => {
+  await withIssuer(async (iss) => {
+    const auth = createAuth(config(iss.url, { requireLogin: false }));
+    const idToken = await signJwt(iss.signer, claims(iss, { aud: CLIENT, nonce: "n-1" }));
+    const leaked = await auth.authorize(req("GET", "/x", { authorization: "Bearer " + idToken }));
+    assert.equal(leaked.ok ? 200 : leaked.response.status, 401);
+    const access = await signJwt(iss.signer, claims(iss));
+    assert.equal((await auth.authorize(req("GET", "/x", { authorization: "Bearer " + access }))).ok, true);
+  });
+});
+
+test("bearer policy (#776): a disabled bearer path refuses every token with a 401 and warns once at startup", async () => {
+  await withIssuer(async (iss) => {
+    for (const audience of [[], [CLIENT], [API, CLIENT]]) {
+      const logs: string[] = [];
+      const auth = createAuth(config(iss.url, { audience, requireLogin: false }), { log: (level, msg) => logs.push(`${level}:${msg}`) });
+      assert.equal(logs.filter((l) => l.startsWith("warn:OIDC bearer access is disabled")).length, 1, JSON.stringify(audience));
+      assert.equal(auth.describe().oidc && Reflect.get(Object(auth.describe().oidc), "bearer"), "disabled");
+      for (const aud of [CLIENT, API]) {
+        const token = await signJwt(iss.signer, claims(iss, { aud }));
+        const r = await auth.resolve(req("GET", "/x", { authorization: "Bearer " + token }));
+        assert.equal(r.caller, ANONYMOUS_CALLER);
+        assert.match(r.error ?? "", /bearer access is disabled/);
+      }
+    }
+  });
+});
+
+test("config (#776): the audience comes from env or the manifest and never defaults to the client id", () => {
+  const m: AppManifest = JSON.parse(JSON.stringify({ schemaVersion: 1, id: "a", name: "a", security: { mode: "oidc", providers: [{ type: "oidc", issuer: "https://dex", clientId: "web", audience: ["api"] }] } }));
+  assert.deepEqual(readOidcConfig(m, () => undefined)?.audience, ["api"]);
+  assert.deepEqual(readOidcConfig(m, (n) => (n === AUTH_ENV.audience ? "api-a api-b" : undefined))?.audience, ["api-a", "api-b"]);
+  const bare: AppManifest = JSON.parse(JSON.stringify({ schemaVersion: 1, id: "a", name: "a", security: { mode: "oidc", providers: [{ type: "oidc", issuer: "https://dex", clientId: "web" }] } }));
+  assert.deepEqual(readOidcConfig(bare, () => undefined)?.audience, []);
 });

@@ -133,7 +133,17 @@ export interface HostContext {
    * allocation-free optimization on the hot path.
    */
   statFile?(path: string): Promise<{ isFile: boolean } | null>;
-  /** Open (creating if needed) a SQLite database at a filesystem path. */
+  /**
+   * Canonicalize `path`, resolving every symlink along it — including a dangling one — even when
+   * its trailing components do not exist yet (those are appended verbatim). OPTIONAL
+   * (public seam, see `statFile`): the datasource uses it to prove a SQLite path resolves inside
+   * the app root even through symlinks; a host without it gets the lexical confinement only.
+   */
+  realPath?(path: string): Promise<string>;
+  /**
+   * Open (creating if needed) a SQLite database at a filesystem path. Built-in adapters install
+   * the `sqlite-guard.ts` policy (ATTACH/DETACH/load_extension and out-of-directory VACUUM INTO denied) on every handle.
+   */
   openSqlite(path: string): SqliteDb;
   /**
    * Dynamically import a handler/module by app-relative path. Path resolution differs
@@ -266,16 +276,60 @@ export interface RegisterWorkerOptions {
   timeoutMs?: number;
   /** Restrict the variables surfaced to the handler to this subset (engine-side projection). */
   fetchVariables?: string[];
+  /** Called when the handler resolved but reporting its result to the engine (`complete`)
+   *  failed (issue #769). The job is still left locked for engine redelivery; the hook lets an
+   *  app classify the failure at the completion seam — e.g. tell a 404 for a cancelled
+   *  instance from an expired lock or a duplicate completion. A throwing/rejecting hook is
+   *  logged and swallowed: it can never crash the worker or change the redelivery outcome. */
+  onCompleteFailure?: (failure: CompleteFailure) => void | Promise<void>;
+}
+
+/** The completion failure handed to {@link RegisterWorkerOptions.onCompleteFailure}. */
+export interface CompleteFailure {
+  /** The job whose handler succeeded but whose completion failed. */
+  readonly job: EngineJob;
+  /** The HTTP status carried by the transport error, when it has one (e.g. `404`). */
+  readonly status: number | undefined;
+  /** The raw error the transport raised. */
+  readonly cause: unknown;
 }
 
 /**
- * A process instance's terminal-relevant lifecycle state, as the engine reports it.
- * `ACTIVE` (still running), `COMPLETED` (ended normally at an end event), or
- * `TERMINATED` (cancelled/terminated — via a row-cancel, an operator, or a crash).
- * Deliberately the small set the instance-tracking reconciler keys on, not the richer
- * element-instance state set (which adds SKIPPED/CANCELED/FAILED for tokens).
+ * Every process-instance lifecycle state the engine reports — the single source of truth the
+ * {@link ProcessInstanceState} union, the engine-row normalizer, the instance-state store's
+ * validator and the MCP `state` enum all derive from (no parallel literal lists to drift).
+ * `ACTIVE` (still running), `COMPLETED` (ended normally at an end event), `TERMINATED`
+ * (cancelled/terminated — via a row-cancel, an operator, or a crash), or `SUSPENDED` (paused by
+ * the engine; non-terminal, so the instance-tracking reconciler — which acts only on
+ * `TERMINATED` — leaves it alone). `SUSPENDED` is process-only: it is not an element-instance
+ * state — see {@link ElementInstanceState} for the (distinct) state set Urban surfaces for tokens.
  */
-export type ProcessInstanceState = "ACTIVE" | "COMPLETED" | "TERMINATED";
+// Frozen: the runtime guard and the row normalizer read this exported array, so a consumer must not be
+// able to mutate it (e.g. drop SUSPENDED) and silently change validation.
+export const PROCESS_INSTANCE_STATES = Object.freeze(["ACTIVE", "COMPLETED", "TERMINATED", "SUSPENDED"] as const);
+
+/** A process instance's lifecycle state, as the engine reports it — see {@link PROCESS_INSTANCE_STATES}. */
+export type ProcessInstanceState = (typeof PROCESS_INSTANCE_STATES)[number];
+
+/**
+ * Compile-time drift guard (#723): the tuple must equal the engine's generated row state in BOTH
+ * directions, so an engine upgrade that adds (or removes) a process-instance state fails typecheck
+ * instead of letting the adapters silently drop rows in the new state.
+ */
+type EngineProcessInstanceState = EngineSearch.ProcessInstanceResult["state"];
+type AssertTrue<T extends true> = T;
+export type ProcessInstanceStatesMatchEngine = AssertTrue<
+  [EngineProcessInstanceState] extends [ProcessInstanceState]
+    ? [ProcessInstanceState] extends [EngineProcessInstanceState]
+      ? true
+      : false
+    : false
+>;
+
+/** Narrow an arbitrary value to a {@link ProcessInstanceState} (exact, case-sensitive match). */
+export function isProcessInstanceState(value: unknown): value is ProcessInstanceState {
+  return PROCESS_INSTANCE_STATES.some((state) => state === value);
+}
 
 /**
  * A user task's lifecycle state, as the engine reports it on a `/v2/user-tasks/search`
@@ -313,6 +367,8 @@ export interface CreatedProcessInstance extends ProcessDefinitionIdentity {
 /** A single process instance's lifecycle snapshot returned by {@link EngineClient.searchProcessInstances}. */
 export interface ProcessInstanceSnapshot extends ProcessDefinitionIdentity {
   readonly processInstanceKey: string;
+  /** Lifecycle state — see {@link PROCESS_INSTANCE_STATES}. `COMPLETED`/`TERMINATED` are terminal;
+   *  `ACTIVE` and `SUSPENDED` (paused by the engine) are not. */
   readonly state: ProcessInstanceState;
   /** The key of this instance's *immediate* parent process instance — the caller that instantiated
    *  it as a native child (a `<bpmn:callActivity>`). `undefined` for a top-level (root) instance,
@@ -370,27 +426,62 @@ export interface UserTaskSummary {
  * (which adds an optional `state`) and {@link EngineClient.openUserTasks} (which pins
  * `state: "CREATED"` for you), so the two accessors cannot drift on how a task is selected.
  */
-export interface UserTaskFilter {
-  processInstanceKey?: string;
-  assignee?: string;
-  candidateGroup?: string;
-  /** Select only tasks whose owning instance has this *immediate* parent process instance. Honored
-   *  server-side by the live gateway where the read model supports it; the in-process testkit
-   *  applies it client-side against the row's parent linkage (absent today on the user-task read
-   *  model, so it matches nothing until the engine surfaces it there). */
+export type UserTaskFilter = Omit<EngineSearch.UserTaskFilter, "state"> & {
+  /** Select only tasks whose owning instance has this *immediate* parent process instance. Not
+   *  a spec filter property (back-compat widening over the generated `UserTaskFilter`): the live
+   *  gateway is sent it as-is; the in-process testkit applies it client-side against the row's
+   *  parent linkage (absent today on the user-task read model, so it matches nothing until the
+   *  engine surfaces it there). */
   parentProcessInstanceKey?: string;
   /** Select only tasks whose owning instance belongs to this *root* process-instance hierarchy — the
-   *  selector a reduced-capability path uses to fetch every open task under one root subject. */
+   *  selector a reduced-capability path uses to fetch every open task under one root subject. Not
+   *  a spec filter property (back-compat widening, handled like `parentProcessInstanceKey`). */
   rootProcessInstanceKey?: string;
-}
+};
+
+/** The full selector set of {@link EngineClient.searchUserTasks}: a {@link UserTaskFilter} plus
+ *  the generated lifecycle `state` selector (a bare {@link UserTaskState} or any advanced operator). */
+export type UserTaskSearchFilter = UserTaskFilter & {
+  state?: EngineSearch.UserTaskFilter["state"];
+};
+
+/** A paged user-task search request: the generated `UserTaskSearchQuery` (`page`, `sort`)
+ *  carrying a {@link UserTaskSearchFilter}. */
+export type UserTaskSearchQuery = Omit<EngineSearch.UserTaskSearchQuery, "filter"> & {
+  readonly filter?: UserTaskSearchFilter;
+};
+
+/**
+ * Selectors for a process-instance search — the engine's generated `ProcessInstanceFilter`
+ * (`@nanobpm/engine-wasm/readmodel-types`), so every spec filter property (`processDefinitionKey`,
+ * `startDate`/`endDate` windows, `hasIncident`, `tenantId`, `variables`, …) and every advanced
+ * operator is reachable. Two back-compat widenings over the generated type: `processInstanceKeys`
+ * (the pre-#636 key list, sent as `processInstanceKey: { $in }` with the page capped to its length)
+ * and `rootProcessInstanceKey` (not a spec filter property; sent to the live gateway as-is, applied
+ * client-side by the in-process testkit). A blank key selector (or `processInstanceKeys` entry)
+ * is rejected with a `SearchFilterValidationError` (400), never widened into "no filter" (#725).
+ */
+export type ProcessInstanceFilter = EngineSearch.ProcessInstanceFilter & {
+  /** Select only these instances (legacy list form of `processInstanceKey: { $in }`). */
+  processInstanceKeys?: string[];
+  /** Select only instances belonging to this *root* process-instance hierarchy — "every instance
+   *  under this root subject", the deep-descendant correlation query. */
+  rootProcessInstanceKey?: string;
+};
+
+/** A paged process-instance search request: the generated `ProcessInstanceSearchQuery` (`page`,
+ *  `sort`) carrying a {@link ProcessInstanceFilter}. */
+export type ProcessInstanceSearchQuery = Omit<EngineSearch.ProcessInstanceSearchQuery, "filter"> & {
+  readonly filter?: ProcessInstanceFilter;
+};
 
 /**
  * An element instance's lifecycle state, as the engine reports it on a
  * `/v2/element-instances/search` result. Mirrors the engine's `ElementInstanceStateEnum`:
  * `ACTIVE` (a token is currently *at* this element), `COMPLETED` (the token has left it), or
- * `TERMINATED` (the element was interrupted). Structurally the same state set as
- * {@link ProcessInstanceState} (one active state plus the `COMPLETED`/`TERMINATED` terminals),
- * but a distinct concept — element instances are the tokens *within* a process instance — so it
+ * `TERMINATED` (the element was interrupted). Not the same state set as
+ * {@link ProcessInstanceState}: process instances can additionally be `SUSPENDED` (process-only),
+ * and element instances are a distinct concept — the tokens *within* a process instance — so it
  * is kept as its own type rather than aliased.
  */
 export type ElementInstanceState = "ACTIVE" | "COMPLETED" | "TERMINATED";
@@ -492,9 +583,21 @@ export class UnsupportedWaitStateTypeError extends Error {
  * enforced identically whether the query runs against a live gateway or the in-process
  * emulation. No-ops for an in-floor type.
  */
-export function assertDeployedWaitStateType(waitStateType?: WaitStateType): void {
-  if (waitStateType !== undefined && !DEPLOYED_WAIT_STATE_TYPES.includes(waitStateType)) {
-    throw new UnsupportedWaitStateTypeError(waitStateType);
+export function assertDeployedWaitStateType(
+  waitStateType?: EngineSearch.WaitStateTypeFilterProperty | null,
+): void {
+  // Every concrete type the selector names — a bare value, or the `$eq`/`$neq`/`$in` operands of the
+  // generated advanced filter (#636) — must be in the floor: the gateway's filter enum rejects any
+  // other spelling with HTTP 422 regardless of the operator it appears under.
+  const named: unknown[] =
+    waitStateType === undefined || waitStateType === null
+      ? []
+      : typeof waitStateType === "string"
+        ? [waitStateType]
+        : [waitStateType.$eq, waitStateType.$neq, ...(waitStateType.$in ?? [])];
+  for (const t of named) {
+    if (t === undefined) continue;
+    if (!DEPLOYED_WAIT_STATE_TYPES.some((d) => d === t)) throw new UnsupportedWaitStateTypeError(String(t));
   }
 }
 
@@ -528,29 +631,33 @@ export type ElementInstanceWaitState =
   );
 
 /**
- * Selectors for an element-instance search: which process instance, element, and/or lifecycle
- * state to match. Used by {@link EngineClient.searchElementInstances}.
+ * Selectors for an element-instance search — the engine's generated `ElementInstanceFilter`
+ * (`@nanobpm/engine-wasm/readmodel-types`), so every spec filter property (`processInstanceKey`,
+ * `elementId`, `state`, `type`, `hasIncident`, `$or`, …) and every advanced operator is reachable.
+ * Used by {@link EngineClient.searchElementInstances}. A blank key selector is rejected with a
+ * `SearchFilterValidationError` (400), never widened into "no filter" (#725).
  */
-export interface ElementInstanceFilter {
-  processInstanceKey?: string;
-  elementId?: string;
-  state?: ElementInstanceState;
-}
+export type ElementInstanceFilter = EngineSearch.ElementInstanceFilter;
+
+/** A paged element-instance search request: the generated `ElementInstanceSearchQuery`
+ *  (`filter`, `sort`, `page`). */
+export type ElementInstanceSearchQuery = EngineSearch.ElementInstanceSearchQuery;
 
 /**
- * Selectors for an element-instance *wait-state* search: which process instance, element,
- * and/or kind of wait to match. Used by {@link EngineClient.searchElementInstanceWaitStates}.
+ * Selectors for an element-instance *wait-state* search — the engine's generated
+ * `ElementInstanceWaitStateFilter`: which process instance, root instance, element, element
+ * type and/or kind of wait to match. Used by {@link EngineClient.searchElementInstanceWaitStates}.
  * There is deliberately no lifecycle-`state` selector — a wait state is always an active park.
  *
- * A `waitStateType` selector must fall within the deployed floor
- * ({@link DEPLOYED_WAIT_STATE_TYPES}); a value outside it is rejected with
- * {@link UnsupportedWaitStateTypeError} (the live gateway answers HTTP 422).
+ * Every type a `waitStateType` selector names (bare, or under `$eq`/`$neq`/`$in`) must fall
+ * within the deployed floor ({@link DEPLOYED_WAIT_STATE_TYPES}); a value outside it is rejected
+ * with {@link UnsupportedWaitStateTypeError} (the live gateway answers HTTP 422).
  */
-export interface ElementInstanceWaitStateFilter {
-  processInstanceKey?: string;
-  elementId?: string;
-  waitStateType?: WaitStateType;
-}
+export type ElementInstanceWaitStateFilter = EngineSearch.ElementInstanceWaitStateFilter;
+
+/** A paged wait-state search request: the generated `ElementInstanceWaitStateQuery`
+ *  (`filter`, `sort`, `page`). */
+export type ElementInstanceWaitStateSearchQuery = EngineSearch.ElementInstanceWaitStateQuery;
 
 /**
  * The engine's own incident-state enum — the lifecycle states an engine actually reports and
@@ -571,14 +678,15 @@ export type EngineIncidentState = "ACTIVE" | "MIGRATED" | "PENDING" | "RESOLVED"
 export type IncidentState = EngineIncidentState | "UNKNOWN";
 
 /**
- * Selectors for an incident search: which process instance and/or lifecycle state to match.
- * Used by {@link EngineClient.searchIncidents}. An eventually consistent (zero-wait) read; an
- * unset selector matches every incident.
+ * Selectors for an incident search — the engine's generated `IncidentFilter`: process instance,
+ * lifecycle `state`, `errorType`, `elementId`, `jobKey`, `creationTime`, … each with every advanced
+ * operator. Used by {@link EngineClient.searchIncidents}. An eventually consistent (zero-wait)
+ * read; an unset selector matches every incident, a blank key selector is rejected (#725).
  */
-export interface IncidentFilter {
-  processInstanceKey?: string;
-  state?: EngineIncidentState;
-}
+export type IncidentFilter = EngineSearch.IncidentFilter;
+
+/** A paged incident search request: the generated `IncidentSearchQuery` (`filter`, `sort`, `page`). */
+export type IncidentSearchQuery = EngineSearch.IncidentSearchQuery;
 
 /**
  * A single incident (a stuck token — a job out of retries, an unhandled error, a failed
@@ -615,15 +723,31 @@ export interface FormSchema {
 }
 
 /**
- * Selectors for a variable search: which process instance and/or scope to match, optionally
- * narrowed to a single variable `name`. Used by {@link EngineClient.searchVariables}. An
- * eventually consistent (zero-wait) read; an unset selector matches every variable in scope.
+ * Selectors for a variable search — the engine's generated `VariableFilter`
+ * (`@nanobpm/engine-wasm/readmodel-types`): which process instance and/or scope to match,
+ * optionally narrowed by `name`/`value`/`variableKey`/`tenantId`/`isTruncated`, each with every
+ * advanced operator. Used by {@link EngineClient.searchVariables}. An eventually consistent
+ * (zero-wait) read; an unset selector matches every variable in scope, while a blank string
+ * `processInstanceKey`/`scopeKey`/`name`/`userTaskKey` is rejected with a
+ * `SearchFilterValidationError` (400) rather than widened (#725).
  */
-export interface VariableFilter {
-  processInstanceKey?: string;
-  scopeKey?: string;
-  name?: string;
+export interface VariableFilter extends EngineSearch.VariableFilter {
+  /**
+   * Narrow to the variables visible FROM this user task (#704) — its *effective* variables:
+   * the task's own scope chain (the process scope, then each enclosing flow scope such as a
+   * sub-process or multi-instance iteration, down to the task's own element instance), one row
+   * per name with the NEARER scope winning on a clash. Variables of sibling element instances
+   * (e.g. a parallel sub-process instance) are never included. An unknown task matches nothing.
+   * The plain-string `processInstanceKey`/`scopeKey`/`name` selectors still apply on top
+   * (`scopeKey` to the RESOLVED rows); other selectors cannot be combined with it. Urban-only:
+   * not part of the generated filter, so it is never sent to the plain variable search. Served by the engine's
+   * `/v2/user-tasks/{userTaskKey}/effective-variables/search`.
+   */
+  userTaskKey?: string;
 }
+
+/** A paged variable search request: the generated `VariableSearchQuery` (`page`, `sort`). */
+export type VariableSearchQuery = EngineSearch.VariableSearchQuery;
 
 /**
  * A single process variable as {@link EngineClient.searchVariables} reports it — the read
@@ -647,20 +771,22 @@ export interface VariableSummary {
 }
 
 /**
- * Selectors for a job search: which process instance, lifecycle `state`, job `type`, `elementId`,
- * and/or leasing `worker` to match. Used by {@link EngineClient.searchJobs}. `state` is kept a
- * transport-agnostic bare string (the engine's job-state enum is broad and forward-looking — e.g.
- * `CREATED`/`COMPLETED`/`FAILED`/`TIMED_OUT`), so a new engine state flows through without having
- * to be enumerated here. An eventually consistent (zero-wait) read; an unset selector matches
- * every job.
+ * Selectors for a job search — the engine's generated `JobFilter` (process instance, `state`,
+ * `type`, `elementId`, `worker`, `kind`, `retries`, `deadline`, …, each with every advanced
+ * operator). Used by {@link EngineClient.searchJobs}. One back-compat widening: `state` also
+ * accepts any bare string (the pre-#636 contract), so a forward-looking engine state flows
+ * through without being enumerated here. An eventually consistent (zero-wait) read; an unset
+ * selector matches every job, a blank key/legacy selector is rejected (#725).
  */
-export interface JobFilter {
-  processInstanceKey?: string;
-  state?: string;
-  type?: string;
-  elementId?: string;
-  worker?: string;
-}
+export type JobFilter = Omit<EngineSearch.JobFilter, "state"> & {
+  state?: EngineSearch.JobFilter["state"] | (string & {});
+};
+
+/** A paged job search request: the generated `JobSearchQuery` (`sort`, `page`) carrying a
+ *  {@link JobFilter}. */
+export type JobSearchQuery = Omit<EngineSearch.JobSearchQuery, "filter"> & {
+  readonly filter?: JobFilter;
+};
 
 /**
  * A single job as {@link EngineClient.searchJobs} reports it — mirrors the engine's v2
@@ -758,7 +884,8 @@ export interface AgentHistoryRecord {
  *  (`agentDefinitionKey`, `processDefinitionKey`, `tenantId`, the `creationDate`/`lastUpdatedDate`/
  *  `completionDate` windows, …) and every advanced operator (`$eq`, `$in`, `$gte`, `$lt`, `$like`,
  *  `$exists`, …) is reachable. The one widening is `status`, which also admits a bare string for
- *  back-compat with the pre-#630 hand-written selector. A blank string selector is not applied. */
+ *  back-compat with the pre-#630 hand-written selector. A blank legacy key/id selector is rejected
+ *  with a `SearchFilterValidationError` (400), never widened into "no filter" (#725). */
 export type AgentInstanceFilter = Omit<EngineSearch.AgentInstanceFilter, "status"> & {
   readonly status?: EngineSearch.AgentInstanceStatusFilterProperty | (string & {});
 };
@@ -797,6 +924,11 @@ export type SearchPageInfo = EngineSearch.SearchQueryPageResponse;
 export interface SearchPage<T> {
   readonly items: T[];
   readonly page: SearchPageInfo;
+  /** Transport-level size, in bytes, of every HTTP response behind this page — SDK-internal retries
+   *  included; the `Content-Length` wire size (compressed when encoded) where sent, else the body
+   *  bytes read. Absent when the adapter cannot measure its transport (an injected or in-memory
+   *  client). Lets callers bound gateway traffic precisely instead of re-serialising `items` (#749). */
+  readonly responseBytes?: number;
 }
 
 /**
@@ -841,9 +973,11 @@ export interface EngineClient {
    *  whether a human can act — any reconcile / affordance path — use
    *  {@link EngineClient.openUserTasks} instead; reserve `searchUserTasks` for the rare
    *  legitimate "any lifecycle state" audit/read case. */
-  searchUserTasks(filter?: UserTaskFilter & {
-    state?: UserTaskState;
-  }): Promise<UserTaskSummary[]>;
+  searchUserTasks(filter?: UserTaskSearchFilter): Promise<UserTaskSummary[]>;
+  /** The paged form of {@link searchUserTasks}: the full generated query (`filter`, `sort`,
+   *  `page`) in, mapped tasks plus the engine's page info out (see {@link paginate}).
+   *  `searchUserTasks` is exactly the `items` of this call's first page. */
+  searchUserTasksPage(query?: UserTaskSearchQuery): Promise<SearchPage<UserTaskSummary>>;
   /** The user tasks that are actually *open* (answerable) — semantically the accessor to
    *  reach for whenever you are deciding whether a human can act (reconcile / affordance
    *  paths). A thin, intent-named wrapper that pins the lifecycle-state invariant the SDK
@@ -874,19 +1008,13 @@ export interface EngineClient {
    * consistent read (zero-wait); pass the keys currently marked active in the
    * read model and, optionally, a `state` to narrow the result.
    */
-  searchProcessInstances(filter?: {
-    processInstanceKeys?: string[];
-    state?: ProcessInstanceState;
-    /** Select only instances of this BPMN process id (every deployed version). A blank or
-     *  whitespace-only value is treated as absent (no filter). */
-    processDefinitionId?: string;
-    /** Select only instances whose *immediate* parent is this process instance — the reduced-path
-     *  query for "the native children spawned by this subject". */
-    parentProcessInstanceKey?: string;
-    /** Select only instances belonging to this *root* process-instance hierarchy — "every instance
-     *  under this root subject", the deep-descendant correlation query. */
-    rootProcessInstanceKey?: string;
-  }): Promise<ProcessInstanceSnapshot[]>;
+  searchProcessInstances(filter?: ProcessInstanceFilter): Promise<ProcessInstanceSnapshot[]>;
+  /** The paged form of {@link searchProcessInstances}: the full generated query (`filter`,
+   *  `sort`, `page`) in, mapped snapshots plus the engine's page info out (see {@link paginate}).
+   *  `searchProcessInstances` is exactly the `items` of this call's first page. */
+  searchProcessInstancesPage(
+    query?: ProcessInstanceSearchQuery,
+  ): Promise<SearchPage<ProcessInstanceSnapshot>>;
   /**
    * Search element instances ("tokens") by process instance, element, and/or lifecycle state
    * (`POST /v2/element-instances/search`). Where {@link searchProcessInstances} answers "is
@@ -900,6 +1028,12 @@ export interface EngineClient {
   searchElementInstances(
     filter?: ElementInstanceFilter,
   ): Promise<ElementInstanceSummary[]>;
+  /** The paged form of {@link searchElementInstances}: the full generated query (`filter`,
+   *  `sort`, `page`) in, mapped element instances plus the engine's page info out (see
+   *  {@link paginate}). `searchElementInstances` is exactly the `items` of this call's first page. */
+  searchElementInstancesPage(
+    query?: ElementInstanceSearchQuery,
+  ): Promise<SearchPage<ElementInstanceSummary>>;
   /**
    * Search the *wait states* of element instances
    * (`POST /v2/element-instances/wait-states/search`) — the parks the deployed engine's
@@ -919,6 +1053,12 @@ export interface EngineClient {
   searchElementInstanceWaitStates(
     filter?: ElementInstanceWaitStateFilter,
   ): Promise<ElementInstanceWaitState[]>;
+  /** The paged form of {@link searchElementInstanceWaitStates} (same deployed-floor guard): the
+   *  full generated query in, mapped wait states plus the engine's page info out (see
+   *  {@link paginate}). */
+  searchElementInstanceWaitStatesPage(
+    query?: ElementInstanceWaitStateSearchQuery,
+  ): Promise<SearchPage<ElementInstanceWaitState>>;
   /**
    * Fetch a single element instance by its key (`GET /v2/element-instances/{elementInstanceKey}`),
    * or `null` when it cannot be resolved — the key is blank, no such element instance exists
@@ -940,6 +1080,9 @@ export interface EngineClient {
    * they answer "how far has this instance progressed", this answers "why is it stuck".
    */
   searchIncidents(filter?: IncidentFilter): Promise<IncidentSummary[]>;
+  /** The paged form of {@link searchIncidents}: the full generated query in, mapped incidents plus
+   *  the engine's page info out (see {@link paginate}). */
+  searchIncidentsPage(query?: IncidentSearchQuery): Promise<SearchPage<IncidentSummary>>;
   /**
    * Search process variables by owning process instance and/or scope, optionally narrowed to a
    * single `name` (`POST /v2/variables/search`). The read counterpart to the write-only
@@ -950,6 +1093,10 @@ export interface EngineClient {
    * and an `isTruncated` flag set when the engine clipped a large value for the read model.
    */
   searchVariables(filter?: VariableFilter): Promise<VariableSummary[]>;
+  /** The paged form of {@link searchVariables}: the full generated query (`filter`, `sort`,
+   *  `page`) in, mapped variables plus the engine's page info out (see {@link paginate}).
+   *  `searchVariables` is exactly the `items` of this call's first page. */
+  searchVariablesPage(query?: VariableSearchQuery): Promise<SearchPage<VariableSummary>>;
   /**
    * Search jobs by owning process instance, lifecycle `state`, job `type`, `elementId`, and/or
    * leasing `worker` (`POST /v2/jobs/search`). This is the "is it actually stuck" read: a
@@ -962,6 +1109,9 @@ export interface EngineClient {
    * `elementId`/`deadline` diagnostics.
    */
   searchJobs(filter?: JobFilter): Promise<JobSummary[]>;
+  /** The paged form of {@link searchJobs}: the full generated query in, mapped jobs plus the
+   *  engine's page info out (see {@link paginate}). */
+  searchJobsPage(query?: JobSearchQuery): Promise<SearchPage<JobSummary>>;
   /**
    * Fetch the deployed BPMN XML of a process definition by its `processDefinitionKey`
    * (`GET /v2/process-definitions/{processDefinitionKey}/xml`), or `null` when the key is blank,
@@ -1084,16 +1234,23 @@ export const ENGINE_CLIENT_METHODS = [
   "cancelInstance",
   "publishMessage",
   "searchUserTasks",
+  "searchUserTasksPage",
   "openUserTasks",
   "getForm",
   "completeUserTask",
   "searchProcessInstances",
+  "searchProcessInstancesPage",
   "searchElementInstances",
+  "searchElementInstancesPage",
   "searchElementInstanceWaitStates",
+  "searchElementInstanceWaitStatesPage",
   "getElementInstance",
   "searchIncidents",
+  "searchIncidentsPage",
   "searchVariables",
+  "searchVariablesPage",
   "searchJobs",
+  "searchJobsPage",
   "getProcessDefinitionXml",
   "searchAgentInstances",
   "searchAgentInstanceHistory",

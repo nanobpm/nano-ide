@@ -44,6 +44,7 @@ export {
   bindModeToHost,
   expandEnv,
   expandEnvString,
+  isAgenticMode,
   isBindMode,
   loadManifest,
   parseManifest,
@@ -51,12 +52,15 @@ export {
   resolveBindMode,
   workerJobType,
   workerTimeoutMs,
+  AGENTIC_MODES,
   ALL_INTERFACES_HOST,
   BIND_ENV_VAR,
   LOOPBACK_HOST,
 } from "./core/manifest.ts";
 export type {
   ActionDecl,
+  AgenticConfig,
+  AgenticMode,
   AppManifest,
   BindMode,
   ChatSurface,
@@ -98,8 +102,10 @@ export type {
   ElementInstanceState,
   ElementInstanceSummary,
   ElementInstanceFilter,
+  ElementInstanceSearchQuery,
   ElementInstanceWaitState,
   ElementInstanceWaitStateFilter,
+  ElementInstanceWaitStateSearchQuery,
   WaitStateType,
   EngineJob,
   FormSchema,
@@ -111,20 +117,28 @@ export type {
   IncidentState,
   EngineIncidentState,
   IncidentFilter,
+  IncidentSearchQuery,
   IncidentSummary,
   JobFilter,
+  JobSearchQuery,
   JobHandler,
   JobSummary,
   CreatedProcessInstance,
   ProcessDefinitionIdentity,
+  ProcessInstanceFilter,
+  ProcessInstanceSearchQuery,
   ProcessInstanceSnapshot,
   ProcessInstanceState,
   RegisterWorkerOptions,
+  CompleteFailure,
   SqliteDb,
   UserTaskState,
   UserTaskSummary,
   UserTaskFilter,
+  UserTaskSearchFilter,
+  UserTaskSearchQuery,
   VariableFilter,
+  VariableSearchQuery,
   VariableSummary,
   WatchHandle,
   WorkerSubscription,
@@ -151,9 +165,8 @@ export {
   resolveFormIdentifier,
 } from "./core/form-contract.ts";
 // The adapter-agnostic process-definition-identity normalizer (the single mapping both
-// `createInstance` and `searchProcessInstances` use), owned today by the live SDK adapter; the WASM
-// test adapter keeps a mirrored local copy until #585, so cross-adapter drift-freedom is not yet
-// claimed. `ProcessDefinitionIdentity` itself is re-exported from `./core/host.ts`.
+// `createInstance` and `searchProcessInstances` use), run by both the live SDK adapter and the WASM
+// test adapter (`@nanobpm/urban-testkit`). `ProcessDefinitionIdentity` itself is re-exported from `./core/host.ts`.
 export {
   pickProcessDefinitionIdentity,
   presentEngineKey,
@@ -168,6 +181,8 @@ export type { Logger, LogLevel, LogFields, LogSink } from "./core/logger.ts";
 // BPMN error contract: a handler throws `BpmnError(code)` to raise a modelled
 // error routed to an error boundary (ADR 0050), instead of a retryable failure.
 export { BpmnError, isBpmnError } from "./core/host.ts";
+// Blank legacy search selectors are rejected, never widened (issue #725).
+export { SearchFilterValidationError, isSearchFilterValidationError } from "./core/search-filter-error.ts";
 // Retry-later contract (issue #696): a handler throws `RetryLaterError` (or any error carrying
 // `retryAt: Date` / `backoffMs`) to fail the job with back-off without spending a retry.
 export {
@@ -180,10 +195,13 @@ export {
   RETRY_LATER_DEFAULT_MAX_TOTAL_MS,
 } from "./core/retry-later.ts";
 export type { RetryLaterOptions, RetryLaterLike, RetryLaterPlan } from "./core/retry-later.ts";
+// Required-variable contract (issue #154): `requireVar(job.variables, "planKey")` throws a typed,
+// non-retryable `MissingVariableError` ("required variable `planKey` is not set") → clean incident.
+export { MissingVariableError, isNonRetryableError, requireVar } from "./core/required-vars.ts";
 // The runtime source of truth for the `EngineClient` method surface (issue #341): a test
 // double / adapter iterates it to prove at runtime that it implements the full interface,
 // catching the "fake lags the SDK" seam-lag class categorically.
-export { ENGINE_CLIENT_METHODS, emptySearchPageInfo, paginate } from "./core/host.ts";
+export { ENGINE_CLIENT_METHODS, emptySearchPageInfo, isProcessInstanceState, paginate, PROCESS_INSTANCE_STATES } from "./core/host.ts";
 // Deployed wait-state floor (issue nanobpm/nano-ide#497): the `waitStateType` values the
 // deployed gateway actually serves, plus the shared guard both EngineClient adapters use so
 // a filter outside the floor fails identically in emulation and against a live engine.
@@ -202,7 +220,7 @@ export {
 export type { ConnectorsHandle } from "./core/modules/connectors.ts";
 
 // Data layer
-export { DataLayer, TypeRepo } from "./core/modules/datasource.ts";
+export { applyMigrations, DataLayer, openSqliteSource, resolveAppPath, resolveSqlitePath, TypeRepo } from "./core/modules/datasource.ts";
 export type { ProvisionedSource } from "./core/modules/datasource.ts";
 export { runDataOp } from "./core/modules/dataops.ts";
 export type { DataOp, DataRequest, ResolvedSource } from "./core/modules/dataops.ts";
@@ -221,6 +239,7 @@ export { cancelInstanceReconciling } from "./core/modules/cancel.ts";
 export type { CancelInstanceResult, CancelInstanceState } from "./core/modules/cancel.ts";
 export { mountActions, resolveActionHandler } from "./core/modules/actions.ts";
 export type { ActionHandler, ActionRequest, ActionResult, ActionsHandle } from "./core/modules/actions.ts";
+export { VIEWER_TIMEZONE_HEADER, canonicalTimeZone, hostTimeZone, isIanaTimeZone, localDay, viewerTimeZone } from "./core/timezone.ts";
 export { defineOperation, mountApi, readApiBinding, resolveOperationHandler, NotImplemented } from "./core/modules/api.ts";
 export type {
   ApiBinding,
@@ -234,13 +253,19 @@ export type {
 export {
   ANONYMOUS_CALLER,
   AUTH_ENV,
+  bearerPolicy,
   callerHasRole,
   createAuth,
   readOidcConfig,
 } from "./core/modules/auth.ts";
-export type { AuthService, Caller, OidcConfig } from "./core/modules/auth.ts";
+export type { AuthService, BearerPolicy, Caller, OidcConfig } from "./core/modules/auth.ts";
 export type { AppJobHandler } from "./core/modules/workers.ts";
-export { resolveHandler, sdkDecisionEvaluator } from "./core/modules/workers.ts";
+export {
+  DEFAULT_WORKER_SETTLE_TIMEOUT_MS,
+  resolveHandler,
+  sdkDecisionEvaluator,
+  WorkerSettlementError,
+} from "./core/modules/workers.ts";
 export {
   buildMessages,
   callLlm,
@@ -481,18 +506,40 @@ export {
   agentHistorySearchRequest,
   agentInstanceSearchRequest,
   createNanoSdkEngineClient,
+  createOcaEngineClient,
+  elementInstanceSearchRequest,
+  elementInstanceWaitStateSearchRequest,
+  incidentSearchRequest,
+  jobSearchRequest,
   mapAgentHistoryPage,
   mapAgentInstancePage,
+  mapProcessInstanceRow,
+  mapSearchPage,
+  mapUserTaskRow,
+  mapVariableRow,
+  ocaClientConfig,
+  processInstanceSearchRequest,
   SdkEngineClient,
+  splitUserTaskVariableFilter,
+  userTaskSearchRequest,
+  variableSearchRequest,
+  workerTransportFor,
 } from "./engine/nanosdk.ts";
 export type {
+  NanoSdkActivatedJob,
   NanoSdkClient,
   NanoSdkEngineOptions,
   NanoSdkJobWorker,
   NanoSdkJobWorkerConfig,
+  OcaActivatedJob,
+  OcaClient,
+  OcaEngineOptions,
+  OcaJobWorker,
+  OcaJobWorkerConfig,
 } from "./engine/nanosdk.ts";
 export type { EngineSdkClient } from "./engine/sdk.ts";
-export { installSignalHandlers, runFromEnv } from "./run.ts";
+export type { HttpResponseHook, HttpResponseMetrics } from "./engine/transport-metrics.ts";
+export { engineAuthConfig, installSignalHandlers, runFromEnv } from "./run.ts";
 export type { RunOptions } from "./run.ts";
 export { runDev, shouldReload } from "./devserver.ts";
 export type { DevDeps, DevOptions, DevServer } from "./devserver.ts";

@@ -28,6 +28,7 @@ body:
         - "IDE pack — app-embedded-jvm"
         - "IDE pack — app-embedded-graalvm-native"
         - "IDE pack — trigger-mqtt"
+        - "IDE pack — components-agents"
         - "IDE pack — theme-nord"
         - "IDE pack — theme-solarized"
         - "IDE pack — theme-synthwave"

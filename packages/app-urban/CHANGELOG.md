@@ -1,5 +1,222 @@
 # Changelog
 
+## [1.1.111](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.110...@nanobpm/nano-ide-app-urban-1.1.111) (2026-12-27)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^1.1.0 to ^1.2.0
+
+## [1.1.110](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.109...@nanobpm/nano-ide-app-urban-1.1.110) (2026-12-23)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^1.0.0 to ^1.1.0
+
+## [1.1.109](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.108...@nanobpm/nano-ide-app-urban-1.1.109) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.113.2 to ^1.0.0
+
+## [1.1.108](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.107...@nanobpm/nano-ide-app-urban-1.1.108) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.113.1 to ^0.113.2
+
+## [1.1.107](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.106...@nanobpm/nano-ide-app-urban-1.1.107) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.113.0 to ^0.113.1
+
+## [1.1.106](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.105...@nanobpm/nano-ide-app-urban-1.1.106) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.112.2 to ^0.113.0
+
+## [1.1.105](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.104...@nanobpm/nano-ide-app-urban-1.1.105) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.112.1 to ^0.112.2
+
+## [1.1.104](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.103...@nanobpm/nano-ide-app-urban-1.1.104) (2026-12-22)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.112.0 to ^0.112.1
+
+## [1.1.103](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.102...@nanobpm/nano-ide-app-urban-1.1.103) (2026-12-21)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.111.0 to ^0.112.0
+
+## [1.1.102](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban@1.1.101...@nanobpm/nano-ide-app-urban-1.1.102) (2026-12-21)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.110.0 to ^0.111.0
+
+## [1.1.101](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.100...@nanobpm/nano-ide-app-urban-1.1.101) (2026-12-20)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.109.0 to ^0.110.0
+
+## [1.1.100](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.99...@nanobpm/nano-ide-app-urban-1.1.100) (2026-12-20)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.108.0 to ^0.109.0
+
+## [1.1.99](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.98...@nanobpm/nano-ide-app-urban-1.1.99) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.107.6 to ^0.108.0
+
+## [1.1.98](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.97...@nanobpm/nano-ide-app-urban-1.1.98) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.107.5 to ^0.107.6
+
+## [1.1.97](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.96...@nanobpm/nano-ide-app-urban-1.1.97) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.107.4 to ^0.107.5
+
+## [1.1.96](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.95...@nanobpm/nano-ide-app-urban-1.1.96) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.107.3 to ^0.107.4
+
+## [1.1.95](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.94...@nanobpm/nano-ide-app-urban-1.1.95) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.107.2 to ^0.107.3
+
+## [1.1.94](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.93...@nanobpm/nano-ide-app-urban-1.1.94) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.107.1 to ^0.107.2
+
+## [1.1.93](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.92...@nanobpm/nano-ide-app-urban-1.1.93) (2026-12-19)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.107.0 to ^0.107.1
+    * create-urban-app bumped from ^0.15.3 to ^0.15.4
+
+## [1.1.92](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.91...@nanobpm/nano-ide-app-urban-1.1.92) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.106.0 to ^0.107.0
+
+## [1.1.91](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.90...@nanobpm/nano-ide-app-urban-1.1.91) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.105.0 to ^0.106.0
+
+## [1.1.90](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.89...@nanobpm/nano-ide-app-urban-1.1.90) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.104.0 to ^0.105.0
+
+## [1.1.89](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.88...@nanobpm/nano-ide-app-urban-1.1.89) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.103.0 to ^0.104.0
+
+## [1.1.88](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.87...@nanobpm/nano-ide-app-urban-1.1.88) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^0.102.2 to ^0.103.0
+
 ## [1.1.87](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.86...@nanobpm/nano-ide-app-urban-1.1.87) (2026-12-14)
 
 

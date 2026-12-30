@@ -199,6 +199,39 @@ export interface WithNetwork {
   network?: NetworkConfig;
 }
 
+/**
+ * The `agentic.mode` values (issue #768), mirroring spec-app's `nano-app.schema.json`
+ * `agentic.mode` enum (nano-bpm#2917). `"secure"` opts the app's `/agentic` WebSocket into the
+ * nano gateway's credential exemption; `"local"` keeps it gateway-credentialed.
+ */
+export const AGENTIC_MODES = ["secure", "local"] as const;
+
+/** An {@link AgenticConfig} mode. */
+export type AgenticMode = (typeof AGENTIC_MODES)[number];
+
+/**
+ * App-level agentic-channel settings (issue #768). Mirrored locally — exactly like
+ * {@link NetworkConfig} — until `@nanobpm/nano-app-schema` ships the `agentic` block in its
+ * JSON Schema; then this type and the allow-list entry in validate.ts can be deleted.
+ */
+export interface AgenticConfig {
+  /** Gateway exposure mode of the app's `/agentic` WebSocket. */
+  mode?: AgenticMode;
+}
+
+/** The keys the runtime-side `agentic` block understands (validator allow-list source of truth). */
+export const AGENTIC_KEYS: readonly (keyof AgenticConfig)[] = ["mode"];
+
+/** A runtime-side view of a manifest carrying the pending-schema `agentic` block. */
+export interface WithAgentic {
+  agentic?: AgenticConfig;
+}
+
+/** True when `v` is a valid {@link AgenticMode}. */
+export function isAgenticMode(v: unknown): v is AgenticMode {
+  return AGENTIC_MODES.some((mode) => mode === v);
+}
+
 /** Loopback bind address — secure/local default. */
 export const LOOPBACK_HOST = "127.0.0.1";
 /** All-interfaces IPv4 bind address — LAN / distributed fleet. */

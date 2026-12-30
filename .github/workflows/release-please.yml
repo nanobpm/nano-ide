@@ -67,6 +67,31 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
+      # release-please's node-workspace plugin bumps intra-repo dependencies and
+      # devDependencies but NOT peerDependencies (issue #586). Derive every intra-repo
+      # peer floor from the sibling's freshly bumped version on the release PR branch,
+      # so a peer like @nanobpm/urban-testkit -> @nanobpm/urban tracks each release
+      # without a manual follow-up PR. ci.yml's peer-floors job guards the same rule.
+      - name: Check out the release PR branch
+        if: ${{ steps.rp.outputs.pr != '' }}
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ fromJSON(steps.rp.outputs.pr).headBranchName }}
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - name: Sync intra-repo peerDependencies floors on the release PR
+        if: ${{ steps.rp.outputs.pr != '' }}
+        run: |
+          node scripts/sync-peer-floors.mjs --write
+          if git diff --quiet; then
+            echo "Peer floors already track their siblings; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore: sync intra-repo peerDependencies floors"
+          git push
+
       # Turn on auto-merge for the open release PR. `--auto` waits for the
       # required checks + Copilot review, then squash-merges. No bypass: if any
       # check fails the PR simply stays open. Skipped on runs that only cut

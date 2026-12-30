@@ -10,10 +10,10 @@ import { dirname, join, normalize } from "node:path";
 // `@types/node` / `skipLibCheck` on a consumer just to typecheck a handler.
 //
 // This walks the *relative*-import closure from worker.ts, so it covers urban's own reachable
-// sources. It does NOT follow the bare `@nanobpm/nano-sdk` dependency behind `AppApi.sdk`
-// (engine/sdk.ts) — that dependency's own node-freeness is enforced separately by the
-// `@nanobpm/nano-sdk` >= 1.2.2 floor in package.json (which pulls @camunda8 >= 10.0.0-alpha.20,
-// whose public types no longer reference node:worker_threads). Together, urban's node-free
+// sources. It does NOT follow the bare `@camunda8/orchestration-cluster-api` dependency behind
+// `AppApi.sdk` (engine/sdk.ts) — that dependency's own node-freeness is enforced separately by
+// its floor in package.json (>= 10.0.0-alpha.20, whose public types no longer reference
+// node:worker_threads). Together, urban's node-free
 // relative closure + that SDK floor make a scaffolded stub (ADR 0056) typecheck on Node or Deno
 // with no `@types/node` and no `skipLibCheck`.
 

@@ -235,12 +235,44 @@ export interface WorkersHandle extends Mounted {
   readonly jobTypes: string[];
 }
 
+/** Default real-time bound on how long the workers module's `stop()` awaits in-flight handlers
+ *  (issue #449). A handler stalled on a promise that ignores cancellation must not wedge app teardown
+ *  forever. */
+export const DEFAULT_WORKER_SETTLE_TIMEOUT_MS = 30_000;
+
+/**
+ * Raised by the workers module's `stop()` when in-flight handlers did not settle within the real-time
+ * deadline (issue #449). Those handlers are still alive and may still use `app.data`/`app.engine`, so
+ * the runtime must NOT close the data layer or the engine underneath them: it propagates this failure
+ * from `app.stop()` and keeps its teardown state so the caller can retry.
+ */
+export class WorkerSettlementError extends Error {
+  /** `options.message` overrides the default text so every settlement seam (the workers module, an
+   *  engine client's bounded close) reports incomplete settlement through this ONE type — the runtime
+   *  keys its fail-closed teardown on it, so any other error is treated as terminal. */
+  constructor(timeoutMs: number, pending: number, options?: { message?: string }) {
+    super(
+      options?.message ??
+        `workers stop() timed out after ${timeoutMs}ms with ${pending} handler(s) still in flight ` +
+          "(a worker handler stalled on work that ignores cancellation?); resources were NOT released",
+    );
+    this.name = "WorkerSettlementError";
+  }
+}
+
+export interface MountWorkersOptions {
+  /** Real-time bound for `stop()`'s handler settlement. Defaults to {@link DEFAULT_WORKER_SETTLE_TIMEOUT_MS}. */
+  settleTimeoutMs?: number;
+}
+
 /** Load handler modules and register a push worker per declared worker. */
 export async function mountWorkers(
   ctx: RuntimeContext,
   app: AppApi,
   sched: SchedulerDeps = defaultScheduler(),
+  opts: MountWorkersOptions = {},
 ): Promise<WorkersHandle> {
+  const settleTimeoutMs = opts.settleTimeoutMs ?? DEFAULT_WORKER_SETTLE_TIMEOUT_MS;
   const decls = ctx.manifest.workers ?? [];
   const subs: WorkerSubscription[] = [];
   const jobTypes: string[] = [];
@@ -251,8 +283,68 @@ export async function mountWorkers(
   // virtual clock, so `advanceTime()` bounds the loop instead of it burning real wall-time;
   // in production it is the live scheduler (real timers) — no behavior change. Mirrors how
   // `mountTriggers`/`mountInstanceTracking` receive the same seam.
-  const clock = schedulerClock(sched);
+  //
+  // Shutdown lifecycle (issue #449): `stop()` aborts `stopping`, and the app clock's `wait()` is
+  // bound to it (composed with any scheduler shutdown signal) so a handler parked on a virtual-clock
+  // wait unwinds at teardown instead of wedging `stop()` on a timer no one will advance.
+  const stopping = new AbortController();
+  // Delegate through the original object rather than spreading it: a class-based SchedulerDeps keeps
+  // its methods on the prototype and relies on `this`, both of which a spread would lose.
+  const clock = schedulerClock({
+    setTimer: (fn, delayMs) => sched.setTimer(fn, delayMs),
+    clearTimer: (handle) => sched.clearTimer(handle),
+    now: () => sched.now(),
+    signal: sched.signal ? AbortSignal.any([sched.signal, stopping.signal]) : stopping.signal,
+  });
   const clockedApp: AppApi = { ...app, now: clock.now, wait: clock.wait };
+
+  // Active handler invocations (issue #449). A worker subscription's `unsubscribe()` only stops
+  // NEW deliveries; a handler already running keeps using `app.data`/`app.engine`. `stop()` awaits
+  // every active handler to settlement so the app's teardown can only close the data layer and the
+  // engine underneath a handler AFTER it finished — never while it is mid-flight. A handler that
+  // itself triggers the app's teardown (and so awaits this `stop()`) is excluded via the host's async
+  // store, otherwise `stop()` would dead-await the handler that is awaiting it. EVERY handler awaiting
+  // `stop()` is recorded in `stopAwaiters` (not only the current caller), and a settle pass already
+  // mid-await is woken to re-filter whenever one joins — so two handlers that each stop, or an
+  // external stop whose wait includes a handler that later stops, never await each other.
+  //
+  // Hosts without `createAsyncStore` cannot tell a handler-initiated stop from an external one. Their
+  // policy is the same real-time deadline every stop() has: the wait is bounded, and on expiry stop()
+  // rejects with {@link WorkerSettlementError} (fail closed — the runtime keeps the data layer and the
+  // engine open) instead of hanging.
+  const active = new Set<Promise<unknown>>();
+  // Unsubscribe drains, started once by the first stop() and shared by every retry.
+  let drains: Promise<void>[] | undefined;
+  const subDone: boolean[] = [];
+  const stopAwaiters = new Set<Promise<unknown>>();
+  // Self-stop exclusions added by stop(), each retired when ITS caller's enclosing teardown ends.
+  const selfExcluded = new Set<Promise<unknown>>();
+  const wakes = new Set<() => void>();
+  const ownStore = ctx.host.createAsyncStore?.<{ own?: Promise<unknown> }>();
+  // Which subscription (index into `subs`) each active handler was delivered by, so stop() exempts
+  // only the unsubscribe drains that are blocked on a self-stopping handler of THAT subscription.
+  const activeSub = new Map<Promise<unknown>, number>();
+  const track = <R>(subIdx: number, run: () => R | Promise<R>): Promise<R> => {
+    // A delivery that lands after stop() began is rejected (the job fails back to the engine for
+    // redelivery) instead of running: stop() may exempt a self-stopping handler's still-draining
+    // subscription, and the app tears down data/engine underneath anything started now.
+    if (stopping.signal.aborted) return Promise.reject(new Error("workers stopping: delivery rejected"));
+    const slot: { own?: Promise<unknown> } = {};
+    // An async IIFE runs `run` synchronously (no extra tick before the handler starts) while
+    // normalising a sync throw into a rejection.
+    const p = (async () => (ownStore ? ownStore.run(slot, run) : run()))();
+    slot.own = p;
+    active.add(p);
+    activeSub.set(p, subIdx);
+    const forget = () => {
+      active.delete(p);
+      activeSub.delete(p);
+      stopAwaiters.delete(p);
+      selfExcluded.delete(p);
+    };
+    p.then(forget, forget);
+    return p;
+  };
 
   // The framework lineage projection (issue #254): each activated job records the `_urban.lineage`
   // edge its instance carries, so intent→progress lineage materialises for free. Absent when the
@@ -317,13 +409,15 @@ export async function mountWorkers(
         env: (n) => app.env(n),
         evaluateDecision: app.sdk ? sdkDecisionEvaluator(app.sdk) : undefined,
       };
-      const wrapped: JobHandler = (job) => {
-        if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
-        return runInJobContext(
-          jobExecContext(job, jobType),
-          () => runLlmJob(job.variables, binding, rt),
-        );
-      };
+      const subIdx = subs.length;
+      const wrapped: JobHandler = (job) =>
+        track(subIdx, () => {
+          if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
+          return runInJobContext(
+            jobExecContext(job, jobType),
+            () => runLlmJob(job.variables, binding, rt),
+          );
+        });
       const sub = await ctx.engine.registerWorker(jobType, wrapped, {
         workerName: `${ctx.manifest.id}:${jobType}`,
         // The declared job lock timeout (issue #596) — absent ⇒ the engine/SDK default.
@@ -342,13 +436,15 @@ export async function mountWorkers(
           `(expected handlers["${jobType}"], a named export, or a default function)`,
       );
     }
-    const wrapped: JobHandler = (job) => {
-      if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
-      return runInJobContext(
-        jobExecContext(job, jobType),
-        () => handler(job, withJobLog(clockedApp, job)),
-      );
-    };
+    const subIdx = subs.length;
+    const wrapped: JobHandler = (job) =>
+      track(subIdx, () => {
+        if (lineageStore) recordJobLineage(lineageStore, job, ctx.host.log);
+        return runInJobContext(
+          jobExecContext(job, jobType),
+          () => handler(job, withJobLog(clockedApp, job)),
+        );
+      });
     const sub = await ctx.engine.registerWorker(jobType, wrapped, {
       workerName: `${ctx.manifest.id}:${jobType}`,
       // The declared job lock timeout (issue #596) — absent ⇒ the engine/SDK default.
@@ -363,9 +459,98 @@ export async function mountWorkers(
     name: "workers",
     jobTypes,
     async stop() {
-      // Graceful unsubscribe on exit (defensive against the Falcon dead-subscriber stall).
-      await Promise.allSettled(subs.map((s) => s.unsubscribe()));
+      // Establish cancellation and self-stop bookkeeping BEFORE draining the subscriptions: an SDK
+      // unsubscribe (`stopGracefully`) awaits its active handlers, so a handler waiting on this abort
+      // or on this very stop would otherwise wedge the unsubscribe outside the settlement deadline.
+      // Exclude the caller's own handler (a handler-initiated app stop) so this never dead-awaits
+      // itself (issue #449).
+      stopping.abort(new Error("workers stopping"));
+      // A handler that calls stop() synchronously runs before `track` has published its promise
+      // into the slot, so capture the slot now and read `own` after yielding one microtask.
+      const ownSlot = ownStore?.current();
+      await Promise.resolve();
+      const own = ownSlot?.own;
+      // The exclusion lives until this caller's ENCLOSING app teardown ends (`retire()`), not just this call:
+      // after this stop() returns the self-stopper goes on to await the rest of teardown (e.g. an
+      // engine close that awaits OTHER handlers), so re-awaiting it from a sibling self-stopper's
+      // still-running stop() would form a cycle. retire() then drops it on success AND failure, so a
+      // later external retry awaits a still-live handler instead of skipping it.
+      if (own !== undefined && active.has(own) && !stopAwaiters.has(own)) {
+        stopAwaiters.add(own);
+        selfExcluded.add(own);
+        for (const wake of [...wakes]) wake();
+      }
+      // Graceful unsubscribe on exit (defensive against the Falcon dead-subscriber stall), started
+      // now and awaited inside the bounded wait below. Its drain is complete once every handler it
+      // could be awaiting has settled; while a self-stopping handler is still running, the drain
+      // necessarily awaits it, so it is not re-awaited here.
+      // Memoised per subscription across stop() calls: a retry after a settlement timeout must keep
+      // awaiting the ORIGINAL drain (a repeated `unsubscribe()` may return at once while the first
+      // drain is still awaiting its handlers), never a fresh one that settles early.
+      drains ??= subs.map((sub, i) => {
+        const done = () => {
+          subDone[i] = true;
+        };
+        // Started synchronously (as before); a sync throw becomes a settled drain, not a crash.
+        return (async () => sub.unsubscribe())().then(done, done);
+      });
+      const unsubscribes = drains;
+      // A subscription's drain may be skipped only while it awaits one of its OWN self-stopping
+      // handlers; every other subscription's unsubscribe stays inside the settlement deadline.
+      const exempt = (i: number) =>
+        [...active].some((p) => stopAwaiters.has(p) && activeSub.get(p) === i);
+      const outstanding = () => unsubscribes.filter((_, i) => !subDone[i] && !exempt(i));
+      const unsettled = () => [...active].filter((p) => !stopAwaiters.has(p));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let expired = false;
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          expired = true;
+          resolve();
+        }, settleTimeoutMs);
+      });
+      try {
+        for (;;) {
+          const pending = unsettled();
+          const draining = outstanding();
+          if (pending.length === 0 && draining.length === 0) return;
+          if (expired) {
+            throw new WorkerSettlementError(settleTimeoutMs, Math.max(pending.length, 1));
+          }
+          let wake!: () => void;
+          const woken = new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wakes.add(wake);
+          try {
+            await Promise.race([
+              pending.length > 0 ? Promise.allSettled(pending) : Promise.allSettled(draining),
+              woken,
+              deadline,
+            ]);
+          } finally {
+            wakes.delete(wake);
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     },
+    retire() {
+      // Per caller: drop only the exclusion of the handler whose own app teardown just ended (read
+      // from the async store, which follows that teardown's await chain). A sibling self-stopper or
+      // an overlapping external stop still in flight must not keep this handler excluded once it
+      // has caught its failure and resumed work.
+      const own = ownStore?.current()?.own;
+      if (own === undefined || !selfExcluded.has(own)) return;
+      selfExcluded.delete(own);
+      stopAwaiters.delete(own);
+    },
+    selfStopping() {
+      const own = ownStore?.current()?.own;
+      return own !== undefined && selfExcluded.has(own);
+    },
+    settled: () => active.size === 0,
     describe: () => ({ jobTypes }),
   };
 }

@@ -19,6 +19,17 @@ export interface RuntimeContext {
 export interface Mounted {
   readonly name: string;
   stop(): Promise<void>;
+  /** Optional: false while work this module dispatched is still in flight after `stop()` returned
+   *  (e.g. a handler excluded as a self-stopper). Teardown keeps such a module mounted when the
+   *  overall stop fails, so a retry re-awaits it instead of closing resources underneath it. */
+  settled?(): boolean;
+  /** Optional: called once the outermost app teardown that called `stop()` ends (success or
+   *  failure), to drop per-teardown state such as self-stop exclusions. */
+  retire?(): void;
+  /** Optional: true when the CURRENT async context is a handler this module dispatched that has
+   *  called the app's stop() itself (a self-stopper). Teardown uses it to tell a handler-initiated
+   *  stop from an external one: only an external stop may wait on another teardown's outcome. */
+  selfStopping?(): boolean;
   /** Optional human-readable summary for `inspect()`. */
   describe?(): Record<string, unknown>;
 }
@@ -37,8 +48,8 @@ export interface AppApi {
   data: DataLayer;
   engine: EngineClient;
   /**
-   * The underlying `@nanobpm/nano-sdk` engine client, present when the app runs on
-   * the nano-sdk transport (the default). It exposes the full Camunda
+   * The underlying oca-js (`@camunda8/orchestration-cluster-api`) engine client, present when the app runs on
+   * the default engine client. It exposes the full Camunda
    * orchestration-cluster surface — decisions, cluster variables, incidents, user
    * tasks, agents, batch operations — beyond the transport-agnostic `engine` seam,
    * over the same connection. Undefined when a non-SDK engine is injected (e.g. an

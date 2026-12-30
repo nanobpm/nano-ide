@@ -208,7 +208,8 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Apply a generated `sort` (`[{ field, order? }]`, ascending by default) to `rows`, stably. */
+/** Apply a generated `sort` (`[{ field, order? }]`, ascending by default) to `rows`, stably. Absent
+ *  values order before every present one: first in `ASC`, last in `DESC`, as in the engine. */
 export function sortSearchRows<T extends object>(
   rows: readonly T[],
   sort: readonly unknown[] | undefined,
@@ -225,13 +226,8 @@ export function sortSearchRows<T extends object>(
       for (const { field, desc } of keys) {
         const a = Reflect.get(x.row, field);
         const b = Reflect.get(y.row, field);
-        // Absent values sort last regardless of direction.
-        if (a === undefined || a === null) {
-          if (b === undefined || b === null) continue;
-          return 1;
-        }
-        if (b === undefined || b === null) return -1;
-        const c = compare(a, b, field) ?? 0;
+        // An absent value is the smallest: first in ASC, last in DESC (engine parity, #797).
+        const c = compare(a, b, field) ?? Number(isPresent(a)) - Number(isPresent(b));
         if (c !== 0) return desc ? -c : c;
       }
       return x.i - y.i;

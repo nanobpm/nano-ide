@@ -21,7 +21,7 @@ import {
   type EngineJob,
   paginate,
 } from "@nanobpm/urban/runtime";
-import { createWasmEngineClient } from "./wasm-engine.ts";
+import { clientSidePage, createWasmEngineClient, SPEC_DEFAULT_PAGE_LIMIT } from "./wasm-engine.ts";
 import { UnsupportedSearchSelectorError } from "./search-filter.ts";
 import { TestEngine } from "@nanobpm/engine-wasm/readmodel";
 
@@ -1193,6 +1193,105 @@ test("EngineClient seam (WASM): a job left locked by a completion failure is red
   } finally {
     TestEngine.prototype.completeJob = original;
     TestEngine.prototype.failJob = originalFail;
+    await engine.close();
+  }
+});
+
+// Differential conformance (issue #797): the client-side search emulation must sort and page exactly
+// as the REAL engine does. Every case sends one request to the engine's own search and evaluates the
+// same request over the same engine rows with `clientSidePage`, so an expectation is never hand-copied.
+test("client-side search emulation: null ordering and page limits match the real engine (#797)", async () => {
+  const loader = await createWasmEngineClient(); // initializes the WASM module for the raw engine below
+  const raw = new TestEngine();
+  try {
+    for (const xml of [GRANDCHILD_BPMN, CHILD_BPMN, GRANDPARENT_BPMN, USER_TASK_BPMN]) raw.deploy(xml);
+    raw.createInstance("gp_lineage", "{}"); // child instances: a present parentProcessInstanceKey
+    // Interleave present and absent businessIds, with more rows than one default page.
+    for (let i = 0; i < SPEC_DEFAULT_PAGE_LIMIT + 5; i++) {
+      raw.createInstance("paged_review", "{}", null, null, i % 3 === 1 ? `order-${i % 7}` : null);
+    }
+    const everyTask = JSON.parse(raw.searchUserTasks(JSON.stringify({ page: { limit: 10_000 } }))).items;
+    for (const [i, day] of [[1, "02"], [4, "01"], [7, "02"]] as const) {
+      raw.updateUserTask(everyTask[i].userTaskKey, JSON.stringify({ dueDate: `2030-01-${day}T00:00:00Z` }));
+    }
+
+    const searches = [
+      {
+        operation: "searchProcessInstances",
+        call: (q: string) => raw.searchProcessInstances(q),
+        key: "processInstanceKey",
+        fields: ["parentProcessInstanceKey", "businessId"],
+      },
+      { operation: "searchUserTasks", call: (q: string) => raw.searchUserTasks(q), key: "userTaskKey", fields: ["dueDate"] },
+    ];
+    for (const { operation, call, key, fields } of searches) {
+      const rows: Record<string, unknown>[] = JSON.parse(call(JSON.stringify({ page: { limit: 10_000 } }))).items;
+      const schema = { operation, fields: new Set([key, ...fields]) };
+      const sorts: { field: string; order?: string }[][] = fields.flatMap((field) => [
+        [{ field }],
+        [{ field, order: "ASC" }],
+        [{ field, order: "DESC" }],
+        [{ field, order: "ASC" }, { field: key, order: "DESC" }],
+        [{ field, order: "DESC" }, { field: key, order: "DESC" }],
+      ]);
+      for (const { field } of sorts.flat()) {
+        const present = rows.filter((r) => r[field] !== null).length;
+        assert.ok(present > 0 && (field === key || present < rows.length), `${operation}: ${field} mixes null and present`);
+      }
+      const pages = [undefined, {}, { from: 0 }, { from: 3 }, { from: SPEC_DEFAULT_PAGE_LIMIT }, { limit: 0 }, { limit: 7 }, { limit: 10_000 }];
+      for (const sort of [undefined, ...sorts]) {
+        for (const page of pages) {
+          const request = { filter: {}, ...(sort ? { sort } : {}), ...(page ? { page } : {}) };
+          const label = `${operation} ${JSON.stringify(request)}`;
+          const real = JSON.parse(call(JSON.stringify(request)));
+          const emulated = clientSidePage(rows, request, schema, false, (r) => r);
+          assert.deepEqual(emulated.items.map((r) => r[key]), real.items.map((r: Record<string, unknown>) => r[key]), label);
+          assert.equal(emulated.page.totalItems, real.page.totalItems, label);
+        }
+      }
+      for (const limit of [-1, 1.5, 10_001]) {
+        const request = { filter: {}, page: { limit } };
+        assert.throws(() => call(JSON.stringify(request)), `${operation}: the engine rejects limit ${limit}`);
+        assert.throws(() => clientSidePage(rows, request, schema, false, (r) => r), /page\.limit/);
+      }
+    }
+  } finally {
+    raw.free();
+    await loader.close();
+  }
+});
+
+test("EngineClient seam: every client-side *Page read applies the engine's default page limit; search* reads all (#797)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "paged_work.bpmn", content: PAGED_WORK_BPMN, contentType: "text/xml" },
+    ]);
+    const total = SPEC_DEFAULT_PAGE_LIMIT + 5;
+    for (let n = 0; n < total; n++) await engine.createInstance({ processDefinitionId: "paged_work" });
+
+    const reads = {
+      jobs: [(page?: object) => engine.searchJobsPage({ page }), () => engine.searchJobs()],
+      elements: [(page?: object) => engine.searchElementInstancesPage({ page }), () => engine.searchElementInstances()],
+      waits: [(page?: object) => engine.searchElementInstanceWaitStatesPage({ page }), () => engine.searchElementInstanceWaitStates()],
+      incidents: [(page?: object) => engine.searchIncidentsPage({ page }), () => engine.searchIncidents()],
+    } as const;
+    const check = async (name: keyof typeof reads) => {
+      const [paged, all] = reads[name];
+      const first = await paged();
+      assert.equal(first.items.length, SPEC_DEFAULT_PAGE_LIMIT, `${name}: default page`);
+      assert.equal(first.page.totalItems, total, `${name}: totalItems`);
+      const second = await paged({ after: first.page.endCursor });
+      assert.equal(second.items.length, 5, `${name}: the next cursor reaches the rest`);
+      assert.equal((await all()).length, total, `${name}: the non-paged read is never truncated`);
+    };
+    for (const name of ["jobs", "elements", "waits"] as const) await check(name);
+    await engine.registerWorker("paged_work", () => {
+      throw new Error("always fails → incident");
+    });
+    await engine.drain();
+    await check("incidents");
+  } finally {
     await engine.close();
   }
 });

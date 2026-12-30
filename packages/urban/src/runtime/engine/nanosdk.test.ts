@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { WaitStateTypeFilterProperty } from "@nanobpm/engine-wasm/readmodel-types";
-import { type AgentInstanceMetrics, type CompleteFailure, ENGINE_CLIENT_METHODS, PROCESS_INSTANCE_STATES } from "../core/host.ts";
+import { type AgentInstanceMetrics, type CompleteFailure, ENGINE_CLIENT_METHODS, paginate, PROCESS_INSTANCE_STATES } from "../core/host.ts";
 import { isRecord } from "../core/guards.ts";
 import { measuringFetch } from "./transport-metrics.ts";
 import type { HttpResponseMetrics } from "./transport-metrics.ts";
@@ -881,6 +881,36 @@ test("searchElementInstances passes zero-wait consistency, maps rows, and forwar
       state: "COMPLETED",
     },
   ]);
+});
+
+test("element-instance reads map startDate/endDate when the engine serves them and omit them when it does not (#803)", async () => {
+  const base = { processInstanceKey: "3", elementId: "task" };
+  const startDate = "2026-01-02T03:04:05.000Z";
+  const endDate = "2026-01-02T03:05:00.000Z";
+  const rows = [
+    { ...base, elementInstanceKey: "5", state: "COMPLETED", startDate, endDate },
+    // Still running: the engine reports `endDate: null`.
+    { ...base, elementInstanceKey: "6", state: "ACTIVE", startDate, endDate: null },
+    // An older engine serves neither field.
+    { ...base, elementInstanceKey: "7", state: "ACTIVE" },
+    // Unusable values are not surfaced as dates.
+    { ...base, elementInstanceKey: "8", state: "ACTIVE", startDate: "", endDate: 12 },
+  ];
+  const expected = [
+    { ...base, elementInstanceKey: "5", state: "COMPLETED", startDate, endDate },
+    { ...base, elementInstanceKey: "6", state: "ACTIVE", startDate },
+    { ...base, elementInstanceKey: "7", state: "ACTIVE" },
+    { ...base, elementInstanceKey: "8", state: "ACTIVE" },
+  ];
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchElementInstances: async () => ({ items: rows }),
+      getElementInstance: async (input) => rows.find((r) => r.elementInstanceKey === input.elementInstanceKey) ?? {},
+    }),
+  );
+  assert.deepEqual(await engine.searchElementInstances(), expected);
+  assert.deepEqual((await engine.searchElementInstancesPage()).items, expected);
+  for (const e of expected) assert.deepEqual(await engine.getElementInstance(e.elementInstanceKey), e);
 });
 
 test("searchElementInstances with no filter sends an empty filter", async () => {
@@ -2318,6 +2348,51 @@ test("job/incident/element-instance/wait-state search*Page forward sort and page
   // The non-paged reads are exactly the first page's items, through the same request builder.
   assert.deepEqual(await engine.searchJobs({ type: " t " }), jobs.items);
   assert.deepEqual(seen.at(-1), { filter: { type: "t" } }, "a legacy bare-string selector is still trimmed");
+});
+
+test("paginate walks every job and incident page, through an empty last page (#803)", async () => {
+  // Two full pages, then the engine's empty last page (no cursor): the total is an exact multiple of
+  // the page size, so only the empty page tells the walk it is done.
+  const PAGES: Record<string, { keys: string[]; endCursor: string | null }> = {
+    first: { keys: ["1", "2"], endCursor: "c1" },
+    c1: { keys: ["3", "4"], endCursor: "c2" },
+    c2: { keys: [], endCursor: null },
+  };
+  const seen: Record<string, unknown>[] = [];
+  const serve = (row: (key: string) => Record<string, unknown>) => async (input: Record<string, unknown>) => {
+    seen.push(input);
+    const after = isRecord(input.page) && typeof input.page.after === "string" ? input.page.after : "first";
+    const served = PAGES[after];
+    assert.ok(served, `unexpected cursor ${after}`);
+    return {
+      items: served.keys.map(row),
+      page: { totalItems: 4, hasMoreTotalItems: false, startCursor: null, endCursor: served.endCursor },
+    };
+  };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchJobs: serve((jobKey) => ({ jobKey, type: "t", state: "CREATED", processInstanceKey: "9" })),
+      searchIncidents: serve((incidentKey) => ({ incidentKey, processInstanceKey: "9", state: "ACTIVE" })),
+    }),
+  );
+  const filter = { processInstanceKey: "9" };
+  const requests = [
+    { filter, page: { limit: 2 } },
+    { filter, page: { after: "c1", limit: 2 } },
+    { filter, page: { after: "c2", limit: 2 } },
+  ];
+
+  const jobs: string[] = [];
+  for await (const j of paginate((page) => engine.searchJobsPage({ filter, page }), { limit: 2 })) jobs.push(j.jobKey);
+  assert.deepEqual(jobs, ["1", "2", "3", "4"]);
+  assert.deepEqual(seen.splice(0), requests, "every job page keeps the filter and the page size");
+
+  const incidents: string[] = [];
+  for await (const i of paginate((page) => engine.searchIncidentsPage({ filter, page }), { limit: 2 })) {
+    incidents.push(i.incidentKey);
+  }
+  assert.deepEqual(incidents, ["1", "2", "3", "4"]);
+  assert.deepEqual(seen, requests, "every incident page keeps the filter and the page size");
 });
 
 test("job/incident/element-instance/wait-state searches reject blank legacy selectors and out-of-floor wait types (#636, #725)", async () => {

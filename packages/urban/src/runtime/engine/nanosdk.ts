@@ -247,12 +247,16 @@ export function mapElementInstanceRow(
     return undefined;
   }
   const elementType = pickElementType(row);
+  const startDate = presentText(row.startDate);
+  const endDate = presentText(row.endDate);
   return {
     elementInstanceKey,
     processInstanceKey,
     elementId,
     ...(elementType ? { elementType } : {}),
     state,
+    ...(startDate ? { startDate } : {}),
+    ...(endDate ? { endDate } : {}),
   };
 }
 

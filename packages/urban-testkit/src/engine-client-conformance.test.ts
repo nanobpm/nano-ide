@@ -1075,6 +1075,14 @@ test("EngineClient seam: job/incident/element-instance/wait-state searches take 
     });
     assert.equal(incidents.page.totalItems, 2);
     assert.deepEqual(incidents.items.map((i) => i.processInstanceKey), [[keys[1], keys[2]].sort((a, b) => Number(a) - Number(b))[0]]);
+    const incidentInstances: string[] = [];
+    for await (const i of paginate(
+      (page) => engine.searchIncidentsPage({ sort: [{ field: "processInstanceKey", order: "DESC" }], page }),
+      { limit: 1 },
+    )) {
+      incidentInstances.push(i.processInstanceKey);
+    }
+    assert.deepEqual(incidentInstances, desc, "paginate + DESC sort reads every incident in order (#803)");
     assert.equal((await engine.searchIncidentsPage({ filter: { state: "RESOLVED" } })).items.length, 0);
     // The generated `errorType` taxonomy: a job out of retries is `JOB_NO_RETRIES` on both adapters.
     assert.equal((await engine.searchIncidentsPage({ filter: { errorType: "JOB_NO_RETRIES" } })).page.totalItems, 3);
@@ -1085,7 +1093,7 @@ test("EngineClient seam: job/incident/element-instance/wait-state searches take 
     // and the summary is projected afterwards (no internal field leaks).
     const failing = await engine.searchElementInstancesPage({ filter: { elementId: "work", hasIncident: true } });
     assert.equal(failing.items.length, 3);
-    assert.deepEqual(Object.keys(failing.items[0] ?? {}).sort(), ["elementId", "elementInstanceKey", "processInstanceKey", "state"]);
+    assert.deepEqual(Object.keys(failing.items[0] ?? {}).sort(), ["elementId", "elementInstanceKey", "processInstanceKey", "startDate", "state"]);
     assert.equal((await engine.searchElementInstancesPage({ filter: { hasIncident: false } })).items.length, 0);
     assert.equal((await engine.searchElementInstances({ elementId: "work", hasIncident: true })).length, 3);
     // A selector the snapshot cannot answer fails loudly rather than silently matching nothing.
@@ -1319,6 +1327,34 @@ test("client-side search emulation: null ordering and page limits match the real
   } finally {
     raw.free();
     await loader.close();
+  }
+});
+
+test("EngineClient seam: element instances report when they started, on the virtual clock (#803)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "paged_work.bpmn", content: PAGED_WORK_BPMN, contentType: "text/xml" },
+    ]);
+    const start = async () => (await engine.createInstance({ processDefinitionId: "paged_work" })).processInstanceKey;
+    const early = await start();
+    await engine.advanceTime(60_000);
+    const late = await start();
+    await engine.advanceTime(1_000);
+
+    const [first] = await engine.searchElementInstances({ processInstanceKey: early });
+    assert.equal(first?.startDate, "1970-01-01T00:00:00.000Z");
+    assert.equal(first?.endDate, undefined, "a running element has no end date");
+    assert.deepEqual(await engine.getElementInstance(first?.elementInstanceKey ?? ""), first);
+
+    // The generated date selectors and sort are answerable, as over REST.
+    const since = await engine.searchElementInstancesPage({ filter: { startDate: { $gte: "1970-01-01T00:01:00Z" } } });
+    assert.deepEqual(since.items.map((e) => [e.processInstanceKey, e.startDate]), [[late, "1970-01-01T00:01:00.000Z"]]);
+    const newestFirst = await engine.searchElementInstancesPage({ sort: [{ field: "startDate", order: "DESC" }] });
+    assert.deepEqual(newestFirst.items.map((e) => e.processInstanceKey), [late, early]);
+    assert.equal((await engine.searchElementInstances({ endDate: { $exists: true } })).length, 0);
+  } finally {
+    await engine.close();
   }
 });
 

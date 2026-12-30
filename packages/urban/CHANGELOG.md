@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.2.1...@nanobpm/urban-1.2.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **urban:** pass per-turn reasoning and cache token counts through ([#815](https://github.com/nanobpm/nano-ide/issues/815)) ([7456397](https://github.com/nanobpm/nano-ide/commit/74563974761715cb23ddb3e308c28d6431f05f92))
+
 ## [1.2.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.2.0...@nanobpm/urban-1.2.1) (2026-12-30)
 
 

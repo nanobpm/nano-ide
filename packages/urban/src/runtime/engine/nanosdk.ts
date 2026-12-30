@@ -695,6 +695,9 @@ function mapAgentInstanceMetrics(value: unknown): AgentInstanceMetrics | undefin
   return {
     inputTokens: num(value.inputTokens),
     outputTokens: num(value.outputTokens),
+    reasoningTokenCount: num(value.reasoningTokenCount),
+    cacheCreationTokenCount: num(value.cacheCreationTokenCount),
+    cacheReadTokenCount: num(value.cacheReadTokenCount),
     modelCalls: num(value.modelCalls),
     toolCalls: num(value.toolCalls),
   };

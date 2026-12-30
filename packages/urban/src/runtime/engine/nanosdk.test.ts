@@ -1710,7 +1710,15 @@ test("searchAgentInstances normalizes selectors, reads zero-wait, and maps rows"
             processDefinitionKey: "pd-1",
             processDefinitionId: "proc",
             elementInstanceKeys: ["ei-1", "", 42],
-            metrics: { inputTokens: 5, outputTokens: 7, modelCalls: 2, toolCalls: 1 },
+            metrics: {
+              inputTokens: 5,
+              outputTokens: 7,
+              reasoningTokenCount: 3,
+              cacheCreationTokenCount: 4,
+              cacheReadTokenCount: 6,
+              modelCalls: 2,
+              toolCalls: 1,
+            },
             creationDate: "2024-01-01T00:00:00Z",
             lastUpdatedDate: "2024-01-02T00:00:00Z",
             completionDate: null,
@@ -1741,7 +1749,15 @@ test("searchAgentInstances normalizes selectors, reads zero-wait, and maps rows"
       rootProcessInstanceKey: "30",
       processDefinitionKey: "pd-1",
       processDefinitionId: "proc",
-      metrics: { inputTokens: 5, outputTokens: 7, modelCalls: 2, toolCalls: 1 },
+      metrics: {
+        inputTokens: 5,
+        outputTokens: 7,
+        reasoningTokenCount: 3,
+        cacheCreationTokenCount: 4,
+        cacheReadTokenCount: 6,
+        modelCalls: 2,
+        toolCalls: 1,
+      },
       creationDate: "2024-01-01T00:00:00Z",
       lastUpdatedDate: "2024-01-02T00:00:00Z",
     },
@@ -2039,6 +2055,25 @@ test("spec-coverage guard: searchAgentInstanceHistory reads back every generated
     [reported, Object.fromEntries(props.map((p) => [p, 0]))],
     "every engine metric is passed through; null maps to 0",
   );
+});
+
+test("spec-coverage guard: searchAgentInstances and getAgentInstance read back every generated aggregate metric (#814)", async () => {
+  const props = await generatedTypeProperties("AgentInstanceMetrics");
+  for (const expected of ["reasoningTokenCount", "cacheCreationTokenCount", "cacheReadTokenCount"]) {
+    assert.ok(props.includes(expected), `spec metrics list ${expected}`);
+  }
+  // A distinct non-zero value per property, so a dropped, zeroed or crossed-over total fails.
+  const metrics = Object.fromEntries(props.map((p, i) => [p, i + 1]));
+  const row = { agentInstanceKey: "ai-1", processInstanceKey: "10", status: "COMPLETED", metrics };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchAgentInstances: async () => ({ items: [row] }),
+      getAgentInstance: async () => row,
+    }),
+  );
+  const found = await engine.searchAgentInstances();
+  assert.deepEqual(found.map((r) => r.metrics), [metrics]);
+  assert.deepEqual((await engine.getAgentInstance("ai-1"))?.metrics, metrics);
 });
 
 /** Every property of a generated filter type — fields AND the logical-OR `$or` member — following

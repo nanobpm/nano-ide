@@ -134,8 +134,12 @@ function openApiDoc(): unknown {
 }
 
 /** Build a fixture app whose HTTP surface is an OpenAPI `api` binding. `specFile` selects the spec
- *  format written to disk (`openapi.json` or `openapi.yaml`) so both parser paths are exercised. */
-async function makeApiFixture(specFile: "openapi.json" | "openapi.yaml"): Promise<string> {
+ *  format written to disk (`openapi.json` or `openapi.yaml`) so both parser paths are exercised;
+ *  `api` overrides the manifest binding (default: the explicit `spec` form naming that file). */
+async function makeApiFixture(
+  specFile: "openapi.json" | "openapi.yaml",
+  api: Record<string, unknown> = { spec: specFile, dir: "operations", validateResponses: "never" },
+): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "urban-testkit-api-"));
   await mkdir(join(dir, "processes"), { recursive: true });
   await mkdir(join(dir, "workers"), { recursive: true });
@@ -158,7 +162,7 @@ async function makeApiFixture(specFile: "openapi.json" | "openapi.yaml"): Promis
       sources: { app: { driver: "sqlite", url: "file:./db/app.db", migrations: "db/migrations" } },
     },
     workers: [{ taskType: "order.pack", handler: "workers/handlers.ts" }],
-    api: { spec: specFile, dir: "operations", validateResponses: "never" },
+    api,
   };
   await writeFile(join(dir, "nano.app.json"), JSON.stringify(manifest, null, 2));
   return dir;
@@ -173,6 +177,33 @@ test("api driver: enumerates the app's operations from its own spec", async () =
     const getOrder = app.api.operation("getOrder");
     assert.equal(getOrder?.method, "get");
     assert.deepEqual(getOrder?.pathParams, ["item"]);
+  } finally {
+    await app.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// The testkit reads the binding through urban's own `readApiBinding`, so the driver must agree with
+// the runtime on every binding form — not only the explicit `spec` one (issue #167, ADR 0059).
+test("api driver: `api: { enabled: true }` resolves the conventional openapi.yaml, as the runtime does", async () => {
+  const dir = await makeApiFixture("openapi.yaml", { enabled: true });
+  const app = await bootTestApp(dir);
+  try {
+    assert.ok(app.api, "the convention-only binding exposes the driver");
+    assert.deepEqual(app.api.operationIds().sort(), ["createOrder", "getOrder"]);
+    const created = await app.api.call<{ item: string }>("createOrder", { body: { item: "widget" } });
+    assert.equal(created.status, 202, "the enumerated operation is the one the runtime mounted");
+  } finally {
+    await app.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("api driver: `enabled: false` exposes no driver even when a spec is declared", async () => {
+  const dir = await makeApiFixture("openapi.json", { enabled: false, spec: "openapi.json" });
+  const app = await bootTestApp(dir);
+  try {
+    assert.equal(app.api, undefined);
   } finally {
     await app.stop();
     await rm(dir, { recursive: true, force: true });

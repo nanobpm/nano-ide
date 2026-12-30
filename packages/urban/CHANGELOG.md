@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.2.0...@nanobpm/urban-1.2.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **urban:** let explicit engine auth config win over empty env vars ([#811](https://github.com/nanobpm/nano-ide/issues/811)) ([68ab02e](https://github.com/nanobpm/nano-ide/commit/68ab02ead41e3fa49b8b89c75eb745a5dd089ac1))
+
 ## [1.2.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.1.0...@nanobpm/urban-1.2.0) (2026-12-27)
 
 

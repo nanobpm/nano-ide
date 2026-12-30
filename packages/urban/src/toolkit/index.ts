@@ -141,8 +141,11 @@ export {
   resolveSchema,
   toRouteMatcher,
   undeclaredPathParams,
+  unresolvedLocalRefs,
   validateValue,
 } from "../openapi/spec.ts";
+// The document gate `urban check` runs; an editor calls the same function (ADR 0059).
+export { specIssues, specStructureIssues } from "../openapi/validate.ts";
 export type {
   HttpMethodLower,
   OpenApiDoc,

@@ -73,6 +73,16 @@ retired; `nano.app.json` shrinks to app-level config — the proposed
 `api: { enabled: true }` (replacing today's `api: { spec, dir, base }`), plus data
 sources and feature toggles — and no longer enumerates individual endpoints.
 
+**The explicit `api.spec` / `api.dir` / `api.base` fields are accepted but
+deprecated.** `api: { enabled: true }` with the conventional `openapi.yaml` and
+`operations/` is the target form.
+
+- `spec` and `dir` keep working, with no warning. The published `nano-app`
+  manifest schema still requires `spec` and does not know `enabled`, so the
+  scaffold template keeps the explicit form until that schema accepts the new one.
+- `base` is accepted but has no effect: operations always mount at `/app/api`.
+- Removing any of them is a breaking change and needs its own decision.
+
 Endpoints that are genuinely webhook-shaped (capability-token relays such as
 `blackboard`, `abandon`, `feature-answer`) remain — they just become operations
 with the appropriate mount + security scheme. The duplicate `submit`/`plan` doors
@@ -170,10 +180,14 @@ places, so they can never disagree:
   Monaco's YAML mode for inline 2a.
 - **Your own IDE** — an `urban check` task/problem-matcher.
 
-The toolkit already performs part of 2b (`operationsWithoutId`,
-`operationsWithUnsafeId`, `undeclaredPathParams`, cycle-guarded `$ref` resolution,
-request/response `validateValue`); this ADR completes it (full 3.1 meta-schema
-conformance + the remaining coherence rules).
+The gate is one pure function, `specIssues` (`packages/urban/src/openapi/validate.ts`),
+which `urban check` calls and an editor can call for the same findings:
+
+- **2a** — `specStructureIssues` checks the document against the official OpenAPI
+  meta-schema for its declared version, 3.0 or 3.1. The schemas are vendored
+  (`npm run gen:oas-schemas -w packages/urban`), so the check works offline.
+- **2b** — `specCoherenceIssues` runs the coherence lints, including local `$ref`s
+  that resolve to nothing. A `$ref` to another document is not checked.
 
 ### Editor convenience (VS Code)
 

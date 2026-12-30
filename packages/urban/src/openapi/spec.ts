@@ -1069,16 +1069,110 @@ export function operationsWithoutResponse(doc: OpenApiDoc): string[] {
   return out;
 }
 
-/** One coherence-lint finding: the lint `rule` that fired and a human-readable `message`. */
+/** One spec finding: the `rule` that fired and a human-readable `message`. `location` is the JSON
+ *  Pointer fragment of the offending node (e.g. `#/paths/~1a/get`), for rules that report one. */
 export interface SpecCoherenceIssue {
   rule: string;
   message: string;
+  location?: string;
+}
+
+/** Where `$ref`s can occur: for each OpenAPI object, the fields holding further objects. `[]` marks
+ *  a list and `{}` a map with author-chosen keys; `*` stands for every non-`x-` key. Fields left out
+ *  hold literal data (`example`, `default`, `enum`, extensions), where a `$ref` is just a value. */
+const REF_GRAMMAR: Record<string, Record<string, string>> = {
+  Document: { paths: "Paths", webhooks: "PathItem{}", components: "Components" },
+  Components: {
+    schemas: "Schema{}", responses: "Response{}", parameters: "Parameter{}", examples: "Reference{}",
+    requestBodies: "RequestBody{}", headers: "Parameter{}", securitySchemes: "Reference{}",
+    links: "Reference{}", callbacks: "Paths{}", pathItems: "PathItem{}",
+  },
+  // Also a Callback Object, which maps expressions to path items the same way.
+  Paths: { "*": "PathItem" },
+  PathItem: {
+    ...Object.fromEntries([...HTTP_METHODS, "trace"].map((method) => [method, "Operation"])),
+    parameters: "Parameter[]",
+  },
+  Operation: { parameters: "Parameter[]", requestBody: "RequestBody", responses: "Responses", callbacks: "Paths{}" },
+  // Also a Header Object.
+  Parameter: { schema: "Schema", content: "MediaType{}", examples: "Reference{}" },
+  RequestBody: { content: "MediaType{}" },
+  Responses: { "*": "Response" },
+  Response: { headers: "Parameter{}", content: "MediaType{}", links: "Reference{}" },
+  MediaType: { schema: "Schema", examples: "Reference{}", encoding: "Encoding{}" },
+  Encoding: { headers: "Parameter{}" },
+  // An object with no nested references of its own (Example, Link, Security Scheme).
+  Reference: {},
+  Schema: {
+    properties: "Schema{}", patternProperties: "Schema{}", dependentSchemas: "Schema{}", $defs: "Schema{}",
+    allOf: "Schema[]", anyOf: "Schema[]", oneOf: "Schema[]", prefixItems: "Schema[]",
+    items: "Schema", additionalProperties: "Schema", not: "Schema", if: "Schema", then: "Schema",
+    else: "Schema", contains: "Schema", propertyNames: "Schema", contentSchema: "Schema",
+    unevaluatedItems: "Schema", unevaluatedProperties: "Schema",
+  },
+};
+
+/** Whether a `#…` reference resolves inside `root`: a JSON Pointer, or an `$anchor` name. */
+function resolvesWithin(root: unknown, anchors: ReadonlySet<string> | undefined, ref: string): boolean {
+  let fragment: string;
+  try {
+    fragment = decodeURIComponent(ref.slice(1));
+  } catch {
+    return false; // malformed percent-encoding
+  }
+  if (fragment === "") return true;
+  if (!fragment.startsWith("/")) return anchors?.has(fragment) ?? false;
+  let node = root;
+  for (const token of fragment.slice(1).split("/")) {
+    const key = token.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (Array.isArray(node) ? !/^(0|[1-9]\d*)$/.test(key) : !isRecord(node)) return false;
+    if (typeof node !== "object" || node === null || !Object.hasOwn(node, key)) return false;
+    node = Reflect.get(node, key);
+  }
+  return true;
+}
+
+/** Every local `$ref` (`#…`) in the document that resolves to nothing, with the location of the
+ *  `$ref` itself. References to other documents are not checked: that would need IO. */
+export function unresolvedLocalRefs(doc: OpenApiDoc): { location: string; ref: string }[] {
+  const refs: { location: string; ref: string; root: unknown }[] = [];
+  const anchors = new Map<unknown, Set<string>>();
+  const visit = (node: unknown, kind: string, location: string, parentRoot: unknown): void => {
+    const at = (key: string): string => `${location}/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`;
+    if (kind.endsWith("[]")) {
+      if (Array.isArray(node)) node.forEach((v, i) => visit(v, kind.slice(0, -2), at(String(i)), parentRoot));
+      return;
+    }
+    if (!isRecord(node)) return;
+    if (kind.endsWith("{}")) {
+      for (const [key, v] of Object.entries(node)) visit(v, kind.slice(0, -2), at(key), parentRoot);
+      return;
+    }
+    // A 3.1 schema with an `$id` is its own resource: refs inside it resolve against it.
+    const root = kind === "Schema" && typeof node.$id === "string" ? node : parentRoot;
+    if (kind === "Schema") {
+      for (const name of [node.$anchor, node.$dynamicAnchor]) {
+        if (typeof name === "string") anchors.set(root, (anchors.get(root) ?? new Set<string>()).add(name));
+      }
+    }
+    if (typeof node.$ref === "string" && node.$ref.startsWith("#")) refs.push({ location: at("$ref"), ref: node.$ref, root });
+    const fields = REF_GRAMMAR[kind];
+    for (const [key, v] of Object.entries(node)) {
+      const child = Object.hasOwn(fields, key) ? fields[key] : key.startsWith("x-") ? undefined : fields["*"];
+      if (child) visit(v, child, at(key), root);
+    }
+  };
+  visit(doc, "Document", "#", doc);
+  return refs
+    // The document is always accepted as a base too: the toolkit resolves component refs against it.
+    .filter(({ ref, root }) => ![root, doc].some((base) => resolvesWithin(base, anchors.get(base), ref)))
+    .map(({ location, ref }) => ({ location, ref }));
 }
 
 /**
  * Layer 2b of the ADR 0059 validation gate: every coherence lint over a parsed spec, as one flat
- * list. The single aggregation `urban check` (and any editor-side validator) runs — pure and
- * browser-safe, so on-save diagnostics can match the CLI exactly. Empty when the spec is coherent.
+ * list. Pure and browser-safe. Empty when the spec is coherent. `urban check` and editors call
+ * `specIssues` (`validate.ts`), which adds the layer 2a structural check.
  */
 export function specCoherenceIssues(doc: OpenApiDoc): SpecCoherenceIssue[] {
   const issues: SpecCoherenceIssue[] = [];
@@ -1101,6 +1195,9 @@ export function specCoherenceIssues(doc: OpenApiDoc): SpecCoherenceIssue[] {
   );
   run(() =>
     undeclaredSecuritySchemes(doc).map((s) => ({ rule: "undeclared-security-scheme", message: `security scheme ${s} is not declared in components.securitySchemes` })),
+  );
+  run(() =>
+    unresolvedLocalRefs(doc).map(({ location, ref }) => ({ rule: "unresolved-ref", location, message: `${location}: "${ref}" does not resolve in this document` })),
   );
   return issues;
 }

@@ -94,6 +94,7 @@
 		"gen:runtime": "node scripts/gen-runtime.mjs",
 		"check:runtime": "node scripts/gen-runtime.mjs --check",
 		"gen:mcp-tools": "node --experimental-strip-types scripts/gen-mcp-tools.ts",
+		"gen:oas-schemas": "node scripts/gen-oas-schemas.mjs",
 		"check:mcp": "node --experimental-strip-types scripts/gen-mcp-tools.ts --check",
 		"check:mcp-conformance": "node --experimental-strip-types scripts/check-mcp-conformance.ts",
 		"test": "node ../../scripts/run-tests.mjs \"src/**/*.test.ts\"",
@@ -105,6 +106,7 @@
 	},
 	"dependencies": {
 		"@camunda8/orchestration-cluster-api": "^11.0.0-alpha.57",
+		"@cfworker/json-schema": "^4.2.0",
 		"@modelcontextprotocol/sdk": "^1.30.0",
 		"@nanobpm/agentic": "^0.16.2",
 		"@nanobpm/engine-wasm": "^0.28.0",

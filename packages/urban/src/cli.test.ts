@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -384,5 +384,61 @@ test("#167: urban check normalises a backslash-separated api.spec path on POSIX"
   } finally {
     console.error = origErr;
     console.log = origLog;
+  }
+});
+
+/** Run `urban check` over a throwaway app holding `spec` as its `openapi.yaml`. */
+async function checkSpec(spec: string): Promise<{ code: number; output: string }> {
+  const dir = await mkdtemp(join(tmpdir(), "urban-check-spec-"));
+  const errors: string[] = [];
+  const origErr = console.error;
+  const origLog = console.log;
+  try {
+    await writeFile(join(dir, "nano.app.json"), JSON.stringify({ schemaVersion: 1, id: "a", name: "A", api: { spec: "openapi.yaml" } }));
+    await writeFile(join(dir, "openapi.yaml"), spec);
+    console.error = (...a: unknown[]) => { errors.push(a.join(" ")); };
+    console.log = () => {};
+    const code = await cmdCheck({
+      root: dir, manifest: "nano.app.json", check: false, deno: false, models: true, stdout: false,
+      install: true, serve: false, help: false, version: false, _: ["check"],
+    });
+    return { code, output: errors.join("\n") };
+  } finally {
+    console.error = origErr;
+    console.log = origLog;
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// ADR 0059 layer 2a, in both dialects the toolkit accepts.
+for (const version of ["3.0.3", "3.1.0"]) {
+  test(`#809: urban check rejects a structurally invalid OpenAPI ${version} spec, naming the location`, async () => {
+    const { code, output } = await checkSpec(
+      `openapi: ${version}\ninfo: { title: t }\npaths:\n  /a:\n    get:\n      operationId: getA\n      responses:\n        '200': { description: 7 }\n`,
+    );
+    assert.equal(code, 1);
+    assert.match(output, /#\/info: .*"version"/);
+    assert.match(output, /#\/paths\/~1a\/get\/responses\/200\/description: /);
+  });
+}
+
+// ADR 0059 layer 2b.
+test("#809: urban check rejects a dangling local $ref, naming the location", async () => {
+  const { code, output } = await checkSpec(
+    "openapi: 3.0.3\ninfo: { title: t, version: '1' }\npaths:\n  /a:\n    get:\n      operationId: getA\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema: { $ref: '#/components/schemas/Missing' }\n",
+  );
+  assert.equal(code, 1);
+  assert.match(output, /#\/paths\/~1a\/get\/responses\/200\/content\/application~1json\/schema\/\$ref: .*#\/components\/schemas\/Missing.*\[unresolved-ref\]/);
+});
+
+test("#809: the scaffold template and every fixture spec pass urban check", async () => {
+  for (const file of [
+    "../../create-urban-app/template/openapi.yaml",
+    "./openapi/cli-projection.fixture.yaml",
+    "./openapi/mcp-parity.fixture.yaml",
+    "./openapi/consumer-specs/nano-workforce.openapi.yaml",
+  ]) {
+    const { code, output } = await checkSpec(await readFile(new URL(file, import.meta.url), "utf8"));
+    assert.equal(code, 0, `${file}\n${output}`);
   }
 });

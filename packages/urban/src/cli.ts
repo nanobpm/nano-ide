@@ -104,7 +104,7 @@ const USAGE = `urban — build and run Urban apps (nano.app.json)
 Usage:
   urban new <name> [--root <path>] [--deno] [--style model|code]    scaffold a new Urban app
                                     (--code-first is shorthand for --style code)
-  urban check                       validate the manifest
+  urban check                       validate the manifest and the OpenAPI spec
   urban gen [--check] [--no-models] derive artifacts + scaffold write-once handler stubs
                                     (--check: verify up-to-date without writing; a missing stub or
                                     drifted artifact fails — run \`urban gen\`)
@@ -133,7 +133,7 @@ Engine address: $CAMUNDA_REST_ADDRESS (default http://localhost:8080/v2).
 `;
 
 /** The `urban check` findings for an app's OpenAPI binding: an unreadable/unparseable spec, or each
- *  coherence-lint issue from the pure `specCoherenceIssues`. Empty when the app declares no api. */
+ *  structural or coherence issue from the pure `specIssues`. Empty when the app declares no api. */
 export async function collectApiSpecIssues(
   manifest: unknown,
   readText: (path: string) => Promise<string>,
@@ -141,7 +141,8 @@ export async function collectApiSpecIssues(
   const { readApiBinding } = await import("./openapi/binding.ts");
   const binding = readApiBinding(manifest);
   if (!binding) return [];
-  const { parseSpec, specCoherenceIssues } = await import("./openapi/spec.ts");
+  const { parseSpec } = await import("./openapi/spec.ts");
+  const { specIssues } = await import("./openapi/validate.ts");
   const { resolveAppPath } = await import("./runtime/core/modules/datasource.ts");
   let doc: ReturnType<typeof parseSpec>;
   try {
@@ -149,7 +150,7 @@ export async function collectApiSpecIssues(
   } catch (e) {
     return [{ path: binding.spec, message: `unreadable OpenAPI spec: ${e instanceof Error ? e.message : String(e)}` }];
   }
-  return specCoherenceIssues(doc).map((i) => ({ path: binding.spec, message: `${i.message} [${i.rule}]` }));
+  return specIssues(doc).map((i) => ({ path: binding.spec, message: `${i.message} [${i.rule}]` }));
 }
 
 export async function cmdCheck(f: Flags): Promise<number> {
@@ -180,8 +181,8 @@ export async function cmdCheck(f: Flags): Promise<number> {
       issues.push(...collectPageIssues(doc, file));
     }
   }
-  // OpenAPI surface (ADR 0059 layers 1 + 2b): parse the bound spec and run every coherence lint, so
-  // `urban check` is the single toolkit gate for a malformed or incoherent spec.
+  // OpenAPI surface (ADR 0059 layers 1 + 2a + 2b): parse the bound spec, check it against the OpenAPI
+  // meta-schema and run every coherence lint, so `urban check` is the single toolkit gate for it.
   issues.push(...(await collectApiSpecIssues(manifest, (p) => host.readTextFile(p))));
   if (issues.length === 0) {
     console.log(`✔ ${manifest.name ?? manifest.id} — manifest is valid`);

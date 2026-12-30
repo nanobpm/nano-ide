@@ -16,7 +16,9 @@ import { selectHost } from "./adapters/detect.ts";
 import { errorMessage } from "./core/guards.ts";
 import type { HostContext, WatchHandle } from "./core/host.ts";
 import type { UrbanApp } from "./core/runtime.ts";
-import { createNodeGenIO, runGen } from "../toolkit/index.ts";
+// Not the toolkit barrel: it would load the OpenAPI meta-schemas with every runtime import.
+import { createNodeGenIO } from "../toolkit/fsio.ts";
+import { runGen } from "../toolkit/gen.ts";
 
 const SOURCE_EXT = [".bpmn", ".dmn", ".form", ".ts", ".js", ".mjs", ".sql"] as const;
 // Directories whose churn must never trigger a reload: generated output (gen writes here —

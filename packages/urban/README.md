@@ -29,7 +29,7 @@ Deno users can still import the TypeScript source directly via the `./source` ex
 | Command | What it does |
 |---|---|
 | `urban new <name>` | scaffold a new app in a new directory |
-| `urban check` | validate the app's `nano.app.json` manifest and its `*.page.json` layout props |
+| `urban check` | validate the app's `nano.app.json` manifest, its `*.page.json` layout props, and its OpenAPI spec (structure against the OpenAPI 3.0/3.1 meta-schema, local `$ref`s, coherence lints) |
 | `urban gen` | generate the `nano-generated/` artifacts (migrations, worker I/O) |
 | `urban gen --check` | fail if the generated artifacts are out of date (a CI drift gate) |
 | `urban run` | generate, then run the app — starts its workers and serves its surfaces |
@@ -119,7 +119,7 @@ emits a startup `warn` log because it exposes the app off-box.
 ```bash
 urban new invoices && cd invoices
 urban gen        # generate nano-generated/
-urban check      # validate the manifest
+urban check      # validate the manifest and the OpenAPI spec
 urban run        # start workers and serve surfaces
 ```
 

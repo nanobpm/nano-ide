@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.17.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.16.0...@nanobpm/urban-testkit-1.17.0) (2026-12-30)
+
+
+### Features
+
+* **urban:** expose element-instance startDate/endDate in EngineClient ([#821](https://github.com/nanobpm/nano-ide/issues/821)) ([a498f72](https://github.com/nanobpm/nano-ide/commit/a498f72ef36134d601028c4bcd71550fbc0de308))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^1.4.0 to ^1.5.0
+
 ## [1.16.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.15.5...@nanobpm/urban-testkit-1.16.0) (2026-12-30)
 
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.1.116](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.115...@nanobpm/nano-ide-app-urban-1.1.116) (2026-12-30)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @nanobpm/urban bumped from ^1.4.0 to ^1.5.0
+
 ## [1.1.115](https://github.com/nanobpm/nano-ide/compare/@nanobpm/nano-ide-app-urban-1.1.114...@nanobpm/nano-ide-app-urban-1.1.115) (2026-12-30)
 
 

@@ -672,6 +672,50 @@ test("EngineClient seam: a failed attempt's transcript is readable with commitSt
   }
 });
 
+// e2e (issue #806): per-turn metrics written to the real engine read back unchanged through the seam.
+test("EngineClient seam: per-turn reasoning and cache token counts read back from the engine (#806)", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    await engine.deployResources([
+      { name: "agent.bpmn", content: AGENT_BPMN, contentType: "application/xml" },
+    ]);
+    await engine.createInstance({ processDefinitionId: "agent_proc" });
+    const [job] = engine.leaseJobs("agent-630");
+    assert.ok(job, "the agent job is leasable");
+    const lease = {
+      elementInstanceKey: job.elementInstanceKey,
+      jobKey: job.jobKey,
+      jobLeaseToken: job.jobLeaseToken,
+    };
+    const created = engine.createAgentInstance({
+      ...lease,
+      history: [historyItem("h1", "CONFIGURATION", "cfg"), historyItem("h2", "USER", "hi")],
+    });
+    const agentInstanceKey = String(created.agentInstanceKey);
+    const metrics = {
+      inputTokens: 100,
+      outputTokens: 20,
+      reasoningTokenCount: 7,
+      cacheCreationTokenCount: 3,
+      cacheReadTokenCount: 60,
+      durationMs: 1500,
+    };
+    engine.updateAgentInstance(agentInstanceKey, {
+      ...lease,
+      history: [{ ...historyItem("h3", "ASSISTANT", "ok"), metrics }],
+    });
+    await engine.completeLeasedJob(job);
+
+    const turns = await engine.searchAgentInstanceHistory(agentInstanceKey, { role: "ASSISTANT" });
+    assert.deepEqual(
+      turns.map((r) => r.metrics),
+      [metrics],
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
 // #704: a user task inside a (parallel multi-instance) sub-process sees the variables seeded on ITS
 // OWN sub-process instance — `searchVariables({ userTaskKey })` is the task's scope chain (process
 // scope, then each enclosing flow scope, nearer winning), never a sibling instance's scope.

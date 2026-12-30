@@ -77,6 +77,7 @@ import {
 } from "../core/form-contract.ts";
 import type { EngineSdkClient } from "./sdk.ts";
 import { isRecord } from "../core/guards.ts";
+import { processGlobal } from "../adapters/globals.ts";
 import { SearchFilterValidationError } from "../core/search-filter-error.ts";
 import { DEFAULT_WORKER_SETTLE_TIMEOUT_MS, WorkerSettlementError } from "../core/modules/workers.ts";
 import { applyAmbientLineage } from "../core/lineage.ts";
@@ -2093,7 +2094,8 @@ export interface OcaEngineOptions {
   retryBackOff?: boolean;
   /** Extra oca-js configuration (e.g. `CAMUNDA_AUTH_STRATEGY`, `CAMUNDA_BASIC_AUTH_USERNAME`,
    *  OAuth settings), merged under the address/token/transport keys this function derives.
-   *  oca-js also reads `CAMUNDA_*` from the process environment itself. */
+   *  oca-js also reads `CAMUNDA_*` from the process environment itself; a value passed here wins
+   *  over the environment, including over a variable that is set but empty. */
   config?: Record<string, string | undefined>;
   /** Real-time bound on close()'s worker drain (see {@link SdkEngineClientOptions.settleTimeoutMs}). */
   settleTimeoutMs?: number;
@@ -2147,6 +2149,24 @@ export function ocaClientConfig(opts: OcaEngineOptions): Record<string, string> 
 }
 
 /**
+ * The environment oca-js must hydrate from so that explicit `config` wins over **empty**
+ * variables (#807). oca-js resolves values as config-then-environment, but checks a strategy's
+ * required keys as environment-then-config, so `CAMUNDA_BASIC_AUTH_PASSWORD=""` makes it report
+ * an explicitly configured password as missing. Returns a copy of the environment without the
+ * blank variables that `config` sets, or `undefined` (oca-js reads the process environment
+ * itself) when there is nothing to shield. Non-empty variables are never touched.
+ */
+function shieldedEnv(config: Record<string, string>): Record<string, string | undefined> | undefined {
+  const env = processGlobal()?.env;
+  if (!env) return undefined;
+  const blank = Object.keys(config).filter((key) => env[key]?.trim() === "");
+  if (blank.length === 0) return undefined;
+  const shielded = { ...env };
+  for (const key of blank) delete shielded[key];
+  return shielded;
+}
+
+/**
  * Build the Urban runtime's `EngineClient`, backed by a single oca-js
  * client. Provide a `client`/`createClient` seam to inject a fake (tests, embedded
  * transport); otherwise a client is constructed from `restAddress`/`token`/`transport`.
@@ -2167,9 +2187,11 @@ export async function createOcaEngineClient(
     });
   } else {
     const config = ocaClientConfig(opts);
+    const env = shieldedEnv(config);
     const createCamundaClient = await importOca();
     client = createCamundaClient({
       config,
+      ...(env ? { env } : {}),
       fetch: measuringFetch((input, init) => fetch(input, init), opts.onHttpResponse),
     });
   }

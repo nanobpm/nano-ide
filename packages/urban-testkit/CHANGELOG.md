@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.15.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.15.1...@nanobpm/urban-testkit-1.15.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **urban-testkit:** match engine null ordering and default page limit in client-side search ([#808](https://github.com/nanobpm/nano-ide/issues/808)) ([63532bc](https://github.com/nanobpm/nano-ide/commit/63532bce69b4d5fbfacd61e454e00c5a428eab90))
+
 ## [1.15.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.15.0...@nanobpm/urban-testkit-1.15.1) (2026-12-27)
 
 

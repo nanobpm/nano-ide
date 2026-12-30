@@ -1,10 +1,10 @@
 // The full pure OpenAPI document gate (ADR 0059 layers 2a + 2b): `urban check` and any editor call
 // `specIssues`, so both show the same findings. Browser-safe: no `node:` import, and the JSON Schema
 // validator interprets schemas rather than compiling them with `new Function`, so it works under a
-// strict CSP. Kept apart from `spec.ts` so the runtime does not load the meta-schemas.
+// strict CSP. Kept apart from `spec.ts` so `@nanobpm/urban/runtime` does not load the meta-schemas.
 import { Validator, type OutputUnit, type Schema } from "@cfworker/json-schema";
 import { OAS_30_SCHEMA, OAS_31_DIALECT_SCHEMAS, OAS_31_SCHEMA } from "./oas-schemas.ts";
-import { specCoherenceIssues, type OpenApiDoc, type SpecCoherenceIssue } from "./spec.ts";
+import { isOpenApi30, specCoherenceIssues, type OpenApiDoc, type SpecCoherenceIssue } from "./spec.ts";
 
 const JSON_SCHEMA_2020_12 = "https://json-schema.org/draft/2020-12/schema";
 const OAS_31_DIALECT = "^https://spec\\.openapis\\.org/oas/3\\.1/dialect/";
@@ -52,9 +52,8 @@ const validator31 = lazyValidator(OAS_31_WITH_DIALECT, "2020-12", [OAS_31_SCHEMA
 const validator31ForeignDialect = lazyValidator(OAS_31_SCHEMA, "2020-12", []);
 
 function selectValidator(doc: OpenApiDoc): Validator | undefined {
-  const version = String(doc.openapi);
-  if (/^3\.0(\.|$)/.test(version)) return validator30();
-  if (!/^3\.1(\.|$)/.test(version)) return undefined;
+  if (isOpenApi30(doc)) return validator30();
+  if (!/^3\.1(\.|$)/.test(String(doc.openapi))) return undefined;
   const dialect: unknown = Reflect.get(doc, "jsonSchemaDialect");
   const foreign = typeof dialect === "string" && dialect !== JSON_SCHEMA_2020_12 && !new RegExp(OAS_31_DIALECT).test(dialect);
   return foreign ? validator31ForeignDialect() : validator31();

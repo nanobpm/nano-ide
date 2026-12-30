@@ -34,7 +34,7 @@ interface RunResult {
 }
 
 /**
- * Spawn `cli.ts <args>` with a preload that records every module URL the process resolves.
+ * Spawn `<entry> <args>` (default: `cli.ts`) with a preload that records every module URL the process resolves.
  * The preload registers a resolve hook (via `module.register`) on a loader thread that
  * appends each resolved URL to a file; the parent then reads that file.
  */
@@ -42,6 +42,7 @@ async function runCliRecordingModules(
   dir: string,
   args: string[],
   stdin: string,
+  entry = cli,
 ): Promise<RunResult> {
   const resolvedFile = join(dir, "resolved.txt");
   await writeFile(resolvedFile, "");
@@ -76,7 +77,7 @@ async function runCliRecordingModules(
   }>((resolve, reject) => {
     const child = spawn(
       process.execPath,
-      ["--experimental-strip-types", `--import=${pathToFileURL(preload).href}`, cli, ...args],
+      ["--experimental-strip-types", `--import=${pathToFileURL(preload).href}`, entry, ...args],
       { stdio: ["pipe", "pipe", "pipe"] },
     );
     const out: Buffer[] = [];
@@ -166,6 +167,23 @@ test("urban --version loads neither the toolkit nor the runtime modules", {
       [],
       `urban --version eagerly loaded toolkit/runtime modules:\n${heavy.join("\n")}`,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// `@nanobpm/urban/runtime` serves an app; only `urban check` and editors need the document gate.
+test("the runtime entry point does not load the OpenAPI meta-schemas or their validator", {
+  skip: runtimeIsNode ? false : "Node-only: spawns the entry via process.execPath (Deno's execPath is not Node)",
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "urban-runtime-lazy-"));
+  try {
+    const entry = fileURLToPath(new URL("./runtime/index.ts", import.meta.url));
+    const { stderr, code, resolved } = await runCliRecordingModules(dir, [], "", entry);
+    assert.equal(code, 0, `entry exited ${code}, expected 0. stderr:\n${stderr}`);
+    assert.ok(resolved.some((u) => u.endsWith("/src/openapi/spec.ts")), "the recorder saw the module graph");
+    const heavy = resolved.filter((u) => /\/openapi\/(validate|oas-schemas)\.ts$|\/@cfworker\//.test(u));
+    assert.deepEqual(heavy, [], `the runtime loaded the document gate:\n${heavy.join("\n")}`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

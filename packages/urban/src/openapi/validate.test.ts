@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { parseSpec, unresolvedLocalRefs } from "./spec.ts";
+import { OAS_31_DIALECT_SCHEMAS } from "./oas-schemas.ts";
 import { specIssues, specStructureIssues } from "./validate.ts";
 
 /** A one-operation spec, with `op` / `extra` spliced in as JSON (which is valid YAML). */
@@ -191,6 +192,56 @@ test("unresolvedLocalRefs rejects near misses", () => {
   const refs = ["#/components/schemas/a", "#/components/schemas/A/allOf/1", "#/components/schemas/A/allOf/length", "#/components/schemas/toString", "#nope", "#/%zz"];
   const doc = parseSpec(JSON.stringify({ openapi: "3.1.0", components: { schemas: { A: { allOf: [{}] }, Refs: { anyOf: refs.map(($ref) => ({ $ref })) } } } }));
   assert.deepEqual(unresolvedLocalRefs(doc).map((r) => r.ref), refs);
+});
+
+test("unresolvedLocalRefs looks inside every keyword the 3.1 meta-schema defines as holding schemas", () => {
+  const gone = { $ref: "#/gone" };
+  const keywords = OAS_31_DIALECT_SCHEMAS.flatMap((s) => Object.entries<unknown>(s.properties ?? {}))
+    .filter(([, value]) => /"\$dynamicRef":"#meta"|#\/\$defs\/schemaArray/.test(JSON.stringify(value)))
+    .map(([keyword]) => keyword);
+  for (const known of ["properties", "allOf", "not", "contentSchema", "definitions", "dependencies"]) assert.ok(keywords.includes(known), known);
+  // The keyword takes a schema, a list or a map of them: try each form.
+  const missed = keywords.filter((keyword) =>
+    [gone, [gone], { a: gone }].every((value) => unresolvedLocalRefs(withSchema("3.1.0", { [keyword]: value })).every((r) => !r.location.startsWith(`${SCHEMA}/${keyword}/`))),
+  );
+  assert.deepEqual(missed, []);
+});
+
+test("legacy definitions and dependencies hold anchors, and a property-name dependency is not a schema", () => {
+  const legacy = {
+    $id: "https://example.com/legacy",
+    definitions: { B: { $anchor: "b" } },
+    dependencies: { x: { $anchor: "x" }, y: ["x"] },
+    properties: { b: { $ref: "#b" }, x: { $ref: "#x" } },
+  };
+  const doc = withSchema("3.1.0", legacy);
+  assert.deepEqual(messages(doc), []);
+  assert.deepEqual(unresolvedLocalRefs(doc), []);
+});
+
+test("the ignored siblings of a Reference Object are not checked", () => {
+  const good = { $ref: "#/components/x" };
+  const gone = { $ref: "#/gone" };
+  const media = { "a/b": { schema: gone } };
+  const reference = (siblings: object) => ({ ...good, ...siblings });
+  const components = {
+    x: {},
+    parameters: { p: reference({ schema: gone }) },
+    headers: { h: reference({ content: media }) },
+    requestBodies: { b: reference({ content: media }) },
+    responses: { r: reference({ content: media, headers: { h: gone } }) },
+    callbacks: { c: reference({ "{$url}": { post: { requestBody: gone } } }) },
+    schemas: { s: reference({ properties: { p: gone } }) },
+  };
+  const found = (version: string, extra: object) => unresolvedLocalRefs(spec(version, {}, extra)).map((r) => r.location);
+  assert.deepEqual(found("3.0.3", { components }), []);
+  // In 3.1 a Schema Object applies its siblings; a Path Item is never a Reference Object.
+  assert.deepEqual(found("3.1.0", { components }), ["#/components/schemas/s/properties/p/$ref"]);
+  for (const version of ["3.0.3", "3.1.0"]) {
+    assert.deepEqual(found(version, { components: { x: {} }, paths: { "/a": reference({ parameters: [gone] }) } }), ["#/paths/~1a/parameters/0/$ref"]);
+  }
+  // The reference itself is still checked.
+  assert.deepEqual(found("3.0.3", { components: { parameters: { p: { ...gone, schema: gone } } } }), ["#/components/parameters/p/$ref"]);
 });
 
 // ADR 0059: an editor runs the same gate in a browser.

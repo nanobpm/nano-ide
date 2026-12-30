@@ -1085,15 +1085,15 @@ const REF_GRAMMAR: Record<string, Record<string, string>> = {
   Components: {
     schemas: "Schema{}", responses: "Response{}", parameters: "Parameter{}", examples: "Reference{}",
     requestBodies: "RequestBody{}", headers: "Parameter{}", securitySchemes: "Reference{}",
-    links: "Reference{}", callbacks: "Paths{}", pathItems: "PathItem{}",
+    links: "Reference{}", callbacks: "Callback{}", pathItems: "PathItem{}",
   },
-  // Also a Callback Object, which maps expressions to path items the same way.
   Paths: { "*": "PathItem" },
+  Callback: { "*": "PathItem" },
   PathItem: {
     ...Object.fromEntries([...HTTP_METHODS, "trace"].map((method) => [method, "Operation"])),
     parameters: "Parameter[]",
   },
-  Operation: { parameters: "Parameter[]", requestBody: "RequestBody", responses: "Responses", callbacks: "Paths{}" },
+  Operation: { parameters: "Parameter[]", requestBody: "RequestBody", responses: "Responses", callbacks: "Callback{}" },
   // Also a Header Object.
   Parameter: { schema: "Schema", content: "MediaType{}", examples: "Reference{}" },
   RequestBody: { content: "MediaType{}" },
@@ -1105,12 +1105,22 @@ const REF_GRAMMAR: Record<string, Record<string, string>> = {
   Reference: {},
   Schema: {
     properties: "Schema{}", patternProperties: "Schema{}", dependentSchemas: "Schema{}", $defs: "Schema{}",
+    // Superseded, but still in the 2020-12 meta-schema. A `dependencies` value may also be a list of names.
+    definitions: "Schema{}", dependencies: "Schema{}",
     allOf: "Schema[]", anyOf: "Schema[]", oneOf: "Schema[]", prefixItems: "Schema[]",
     items: "Schema", additionalProperties: "Schema", not: "Schema", if: "Schema", then: "Schema",
     else: "Schema", contains: "Schema", propertyNames: "Schema", contentSchema: "Schema",
     unevaluatedItems: "Schema", unevaluatedProperties: "Schema",
   },
 };
+
+/** The kinds a Reference Object may stand in for. OpenAPI ignores everything beside its `$ref`. */
+const REFERENCEABLE: ReadonlySet<string> = new Set(["Callback", "Parameter", "Reference", "RequestBody", "Response"]);
+
+/** Whether the document declares OpenAPI 3.0, rather than 3.1 or an unsupported version. */
+export function isOpenApi30(doc: OpenApiDoc): boolean {
+  return /^3\.0(\.|$)/.test(String(doc.openapi));
+}
 
 /** Whether a `#…` reference resolves inside `root`: a JSON Pointer, or an `$anchor` name. */
 function resolvesWithin(root: unknown, anchors: ReadonlySet<string> | undefined, ref: string): boolean {
@@ -1137,6 +1147,8 @@ function resolvesWithin(root: unknown, anchors: ReadonlySet<string> | undefined,
 export function unresolvedLocalRefs(doc: OpenApiDoc): { location: string; ref: string }[] {
   const refs: { location: string; ref: string; root: unknown }[] = [];
   const anchors = new Map<unknown, Set<string>>();
+  // A 3.0 schema with a `$ref` is a Reference Object too; a 3.1 one applies its other keywords.
+  const schemaIsReferenceable = isOpenApi30(doc);
   const visit = (node: unknown, kind: string, location: string, parentRoot: unknown): void => {
     const at = (key: string): string => `${location}/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`;
     if (kind.endsWith("[]")) {
@@ -1156,6 +1168,7 @@ export function unresolvedLocalRefs(doc: OpenApiDoc): { location: string; ref: s
       }
     }
     if (typeof node.$ref === "string" && node.$ref.startsWith("#")) refs.push({ location: at("$ref"), ref: node.$ref, root });
+    if (typeof node.$ref === "string" && (REFERENCEABLE.has(kind) || (kind === "Schema" && schemaIsReferenceable))) return;
     const fields = REF_GRAMMAR[kind];
     for (const [key, v] of Object.entries(node)) {
       const child = Object.hasOwn(fields, key) ? fields[key] : key.startsWith("x-") ? undefined : fields["*"];

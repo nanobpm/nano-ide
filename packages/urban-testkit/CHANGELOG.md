@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.15.4](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.15.3...@nanobpm/urban-testkit-1.15.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* **urban:** pass per-turn reasoning and cache token counts through ([#815](https://github.com/nanobpm/nano-ide/issues/815)) ([7456397](https://github.com/nanobpm/nano-ide/commit/74563974761715cb23ddb3e308c28d6431f05f92))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^1.2.1 to ^1.2.2
+
 ## [1.15.3](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.15.2...@nanobpm/urban-testkit-1.15.3) (2026-12-30)
 
 

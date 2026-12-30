@@ -15,7 +15,6 @@
 // The whole point is determinism: no ports, no wall clock, no polling races — the exact
 // class of flakiness that made "converging all day" reconcile bugs so hard to pin down.
 
-import * as urbanRuntime from "@nanobpm/urban/runtime";
 import { createUrbanApp, type UrbanApp } from "@nanobpm/urban/runtime";
 import type { DataLayer, HttpResponse } from "@nanobpm/urban/runtime";
 import { createHash, randomUUID } from "node:crypto";
@@ -23,7 +22,7 @@ import { constants as fsConstants, rmSync } from "node:fs";
 import { copyFile, link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { applyMigrations, openSqliteSource, resolveAppPath, resolveSqlitePath } from "@nanobpm/urban/runtime";
+import { applyMigrations, openSqliteSource, readApiBinding, resolveAppPath, resolveSqlitePath } from "@nanobpm/urban/runtime";
 import type { AppManifest, HostContext } from "@nanobpm/urban/runtime";
 import { createManualScheduler, type ManualScheduler } from "./manual-scheduler.ts";
 import {
@@ -353,27 +352,6 @@ export function operationsForSpec(text: string): readonly ApiOperation[] {
   return ops;
 }
 
-/** The `api` spec path for a manifest — read through urban's own `readApiBinding` (defaults
- *  included, e.g. `api: { enabled: true }` → `openapi.yaml`) so the testkit can't drift from the
- *  runtime. Returns undefined when the app declares no api surface. */
-function readApiSpecPath(manifest: unknown): string | undefined {
-  // Feature-detect: the testkit's peer range still admits urban releases that predate
-  // `readApiBinding`. A namespace lookup (not a named import) keeps the testkit importable
-  // against those; they only understand the explicit `api.spec` form, so mirror exactly that.
-  // Remove the fallback once the peer range requires a release that ships `readApiBinding`.
-  const read: unknown = Reflect.get(urbanRuntime, "readApiBinding");
-  if (typeof read === "function") {
-    const binding: unknown = read(manifest);
-    const spec = binding && typeof binding === "object" ? Reflect.get(binding, "spec") : undefined;
-    return typeof spec === "string" ? spec : undefined;
-  }
-  if (!manifest || typeof manifest !== "object") return undefined;
-  const api = Reflect.get(manifest, "api");
-  if (!api || typeof api !== "object") return undefined;
-  const spec = Reflect.get(api, "spec");
-  return typeof spec === "string" && spec.trim().length > 0 ? spec.trim() : undefined;
-}
-
 /** Derive the declared worker job types from a manifest — the `taskType` of each `workers[]`
  *  entry (schema key `taskType`, mirroring urban's `workerJobType`). Read guardedly rather than
  *  via the typed `AppManifest` so the testkit stays decoupled from a specific schema version
@@ -527,10 +505,11 @@ export async function bootTestApp(root: string, opts: BootTestAppOptions = {}): 
     // Build the OpenAPI driver from the app's OWN spec (ADR 0059's single HTTP surface). Reading the
     // spec through the same host the runtime used guarantees the driver enumerates exactly the
     // operations the app mounted — no second source of truth (AGENTS.md "Derivation Over Duplication").
+    // Whether there is a spec, and where, is urban's own `readApiBinding` (convention defaults included).
     // With no `api` binding the driver still backs `callRoute` (which needs no operations), but
     // `api` itself is left undefined so a generic harness can detect the absence of an API surface.
     let operations: readonly ApiOperation[] = [];
-    const specPath = readApiSpecPath(app.manifest);
+    const specPath = readApiBinding(app.manifest)?.spec;
     if (specPath) {
       const text = await testHost.host.readTextFile(resolveSpecPath(app.root, specPath));
       operations = operationsForSpec(text);

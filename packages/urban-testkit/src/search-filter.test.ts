@@ -23,7 +23,7 @@ test("matchesSearchFilter: bare values and every advanced operator of the genera
   assert.throws(() => matchesSearchFilter(row, { type: { $regex: "w" } }), /unsupported operator/);
 });
 
-test("sortSearchRows: ASC/DESC by one or more fields, absent values last, stable (#636)", () => {
+test("sortSearchRows: ASC/DESC by one or more fields, absent values smallest, stable (#636, #797)", () => {
   const rows = [{ k: "2", n: 1 }, { k: "10", n: 2 }, { k: "1" }, { k: "2", n: 0 }];
   // `k` is plain text (not a key, not a date-time): ordered lexically, as the engine does.
   assert.deepEqual(sortSearchRows(rows, [{ field: "k" }]).map((r) => r.k), ["1", "10", "2", "2"]);
@@ -31,6 +31,7 @@ test("sortSearchRows: ASC/DESC by one or more fields, absent values last, stable
     sortSearchRows(rows, [{ field: "n", order: "DESC" }]).map((r) => r.k),
     ["10", "2", "2", "1"],
   );
+  assert.deepEqual(sortSearchRows(rows, [{ field: "n" }]).map((r) => r.n), [undefined, 0, 1, 2]);
   assert.deepEqual(sortSearchRows(rows, undefined), rows);
 });
 

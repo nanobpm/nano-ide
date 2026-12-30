@@ -174,18 +174,37 @@ function decodeOffsetCursor(cursor: unknown): number | undefined {
   return Number(m[1]);
 }
 
+/** The page size the engine applies when a search names no `page.limit` (the REST spec's default).
+ *  Pinned against the real engine by the differential case in `engine-client-conformance.test.ts`. */
+export const SPEC_DEFAULT_PAGE_LIMIT = 100;
+
+/** The largest `page.limit` the engine accepts; it rejects a larger (or negative, or fractional) one. */
+const SPEC_MAX_PAGE_LIMIT = 10_000;
+
+/** The effective size of a caller's page: the engine's default when absent, and a loud failure for a
+ *  limit the engine would reject. */
+function pageLimit(limit: unknown): number {
+  if (limit === undefined || limit === null) return SPEC_DEFAULT_PAGE_LIMIT;
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0 || limit > SPEC_MAX_PAGE_LIMIT) {
+    throw new RangeError(`page.limit must be an integer from 0 to ${SPEC_MAX_PAGE_LIMIT}, got ${String(limit)}`);
+  }
+  return limit;
+}
+
 /** Apply a caller's page to an already-filtered, complete result, so a client-side-filtered `*Page`
  *  read honours the page it was asked for: an offset page (`from`/`limit`), or a cursor page
  *  (`after`/`before`) using the opaque `offset:<n>` cursors this function issues as
- *  `endCursor`/`startCursor` — so the result walks with `paginate()` like an engine page does. */
+ *  `endCursor`/`startCursor` — so the result walks with `paginate()` like an engine page does.
+ *  Without a `limit` the page holds {@link SPEC_DEFAULT_PAGE_LIMIT} items, as the engine's does;
+ *  `"all"` returns every item (the non-paged `search*` reads). */
 export function paginateFiltered<T>(
   items: readonly T[],
-  page: Record<string, unknown> | undefined,
+  callerPage: Record<string, unknown> | "all" | undefined,
 ): SearchPage<T> {
+  const page = callerPage === "all" ? undefined : callerPage;
   const after = decodeOffsetCursor(page?.after);
   const before = decodeOffsetCursor(page?.before);
-  const limit =
-    typeof page?.limit === "number" && page.limit >= 0 ? Math.floor(page.limit) : items.length;
+  const limit = callerPage === "all" ? items.length : pageLimit(page?.limit);
   let start: number;
   let end: number;
   if (before !== undefined) {
@@ -763,7 +782,7 @@ export class WasmEngineClient implements EngineClient {
     const items = mapSearchPage({ items: searchAll<unknown>(call, unpaged) }, mapRow).items.filter(
       (item) => keep === undefined || keep(item),
     );
-    return paginateFiltered(items, allPages ? undefined : callerPage);
+    return paginateFiltered(items, allPages ? "all" : callerPage);
   }
 
   /** The open (answerable) user tasks — `searchUserTasks` pinned to `state: "CREATED"`.
@@ -2224,7 +2243,7 @@ export function clientSidePage<T extends object, R>(
 ): SearchPage<R> {
   assertSearchRequestSupported(request, schema);
   const matched = sortSearchRows(rows.filter((r) => matchesSearchFilter(r, request.filter, schema)), request.sort, schema);
-  const page = paginateFiltered(matched, allPages ? undefined : request.page);
+  const page = paginateFiltered(matched, allPages ? "all" : request.page);
   return { items: page.items.map(project), page: page.page };
 }
 

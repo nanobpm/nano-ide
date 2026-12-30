@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.2.2...@nanobpm/urban-1.3.0) (2026-12-30)
+
+
+### Features
+
+* **urban:** validate specs against the OpenAPI meta-schema and lint dangling local $refs ([#816](https://github.com/nanobpm/nano-ide/issues/816)) ([5f8d71a](https://github.com/nanobpm/nano-ide/commit/5f8d71a0938e77902324cb37a61e061d770e35c8))
+
 ## [1.2.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.2.1...@nanobpm/urban-1.2.2) (2026-12-30)
 
 

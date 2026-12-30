@@ -671,19 +671,17 @@ function mapAgentToolCall(value: unknown): TranscriptToolCall | undefined {
 }
 
 /** Map one engine `AgentInstanceHistoryItemMetrics` onto per-turn {@link TranscriptTurnMetrics},
- *  or `undefined` when the engine recorded none (a `null` metrics object). The engine's per-item
- *  metrics carry only `inputTokens`/`outputTokens`/`durationMs` (each nullable); the transcript
- *  shape additionally models reasoning/cache token counts the engine does not report per item, so
- *  those default to `0` (the "none reported" count) — a coercion, not a second projection. */
+ *  or `undefined` when the engine recorded none (a `null` metrics object). Each engine metric is
+ *  nullable ("not provided"); the transcript shape is not, so a `null` count maps to `0`. */
 function mapAgentHistoryMetrics(value: unknown): TranscriptTurnMetrics | undefined {
   if (!isRecord(value)) return undefined;
   const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
   return {
     inputTokens: num(value.inputTokens),
     outputTokens: num(value.outputTokens),
-    reasoningTokenCount: 0,
-    cacheCreationTokenCount: 0,
-    cacheReadTokenCount: 0,
+    reasoningTokenCount: num(value.reasoningTokenCount),
+    cacheCreationTokenCount: num(value.cacheCreationTokenCount),
+    cacheReadTokenCount: num(value.cacheReadTokenCount),
     durationMs: num(value.durationMs),
   };
 }

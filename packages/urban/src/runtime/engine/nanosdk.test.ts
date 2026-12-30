@@ -1970,7 +1970,7 @@ async function generatedTypeProperties(typeName: string): Promise<string[]> {
   const start = source.indexOf(`export type ${typeName} = {`);
   assert.notEqual(start, -1, `generated type ${typeName} not found`);
   const body = source.slice(start, source.indexOf("\n};", start));
-  const props = [...body.matchAll(/^ {4}(\w+)\?:/gm)].map((m) => m[1] ?? "");
+  const props = [...body.matchAll(/^ {4}(\w+)\??:/gm)].map((m) => m[1] ?? "");
   assert.ok(props.length > 0, `generated type ${typeName} has no properties`);
   return props;
 }
@@ -2011,6 +2011,34 @@ test("spec-coverage guard: searchAgentInstanceHistoryPage forwards every generat
   const filter = Object.fromEntries(props.map((p) => [p, { $exists: true }]));
   await engine.searchAgentInstanceHistoryPage("ai-1", { filter });
   assert.deepEqual(Object.keys(seen ?? {}).sort(), [...props].sort());
+});
+
+test("spec-coverage guard: searchAgentInstanceHistory reads back every generated per-turn metric (#806)", async () => {
+  const props = await generatedTypeProperties("AgentInstanceHistoryItemMetrics");
+  for (const expected of ["reasoningTokenCount", "cacheCreationTokenCount", "cacheReadTokenCount"]) {
+    assert.ok(props.includes(expected), `spec metrics list ${expected}`);
+  }
+  // A distinct non-zero value per property, so a dropped, zeroed or crossed-over metric fails.
+  const reported = Object.fromEntries(props.map((p, i) => [p, i + 1]));
+  const unreported = Object.fromEntries(props.map((p) => [p, null]));
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchAgentInstanceHistory: async () => ({
+        items: [reported, unreported].map((metrics, i) => ({
+          historyItemKey: `h-${i}`,
+          agentInstanceKey: "ai-1",
+          role: "ASSISTANT",
+          metrics,
+        })),
+      }),
+    }),
+  );
+  const out = await engine.searchAgentInstanceHistory("ai-1");
+  assert.deepEqual(
+    out.map((r) => r.metrics),
+    [reported, Object.fromEntries(props.map((p) => [p, 0]))],
+    "every engine metric is passed through; null maps to 0",
+  );
 });
 
 /** Every property of a generated filter type — fields AND the logical-OR `$or` member — following

@@ -672,8 +672,9 @@ test("EngineClient seam: a failed attempt's transcript is readable with commitSt
   }
 });
 
-// e2e (issue #806): per-turn metrics written to the real engine read back unchanged through the seam.
-test("EngineClient seam: per-turn reasoning and cache token counts read back from the engine (#806)", async () => {
+// e2e (issues #806, #814): per-turn metrics written to the real engine read back unchanged through the
+// seam, and the engine's instance-level totals carry the same reasoning/cache counts summed over turns.
+test("EngineClient seam: per-turn and aggregate reasoning and cache token counts read back from the engine (#806, #814)", async () => {
   const engine = await createWasmEngineClient();
   try {
     await engine.deployResources([
@@ -702,15 +703,31 @@ test("EngineClient seam: per-turn reasoning and cache token counts read back fro
     };
     engine.updateAgentInstance(agentInstanceKey, {
       ...lease,
-      history: [{ ...historyItem("h3", "ASSISTANT", "ok"), metrics }],
+      history: [
+        { ...historyItem("h3", "ASSISTANT", "ok"), metrics },
+        { ...historyItem("h4", "ASSISTANT", "done"), metrics },
+      ],
     });
     await engine.completeLeasedJob(job);
 
     const turns = await engine.searchAgentInstanceHistory(agentInstanceKey, { role: "ASSISTANT" });
     assert.deepEqual(
       turns.map((r) => r.metrics),
-      [metrics],
+      [metrics, metrics],
     );
+
+    const totals = {
+      inputTokens: 200,
+      outputTokens: 40,
+      reasoningTokenCount: 14,
+      cacheCreationTokenCount: 6,
+      cacheReadTokenCount: 120,
+      modelCalls: 2,
+      toolCalls: 0,
+    };
+    assert.deepEqual((await engine.getAgentInstance(agentInstanceKey))?.metrics, totals);
+    const found = await engine.searchAgentInstances({ elementId: "agent" });
+    assert.deepEqual(found.map((a) => a.metrics), [totals]);
   } finally {
     await engine.close();
   }

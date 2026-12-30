@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { WaitStateTypeFilterProperty } from "@nanobpm/engine-wasm/readmodel-types";
-import { type CompleteFailure, ENGINE_CLIENT_METHODS, PROCESS_INSTANCE_STATES } from "../core/host.ts";
+import { type AgentInstanceMetrics, type CompleteFailure, ENGINE_CLIENT_METHODS, PROCESS_INSTANCE_STATES } from "../core/host.ts";
 import { isRecord } from "../core/guards.ts";
 import { measuringFetch } from "./transport-metrics.ts";
 import type { HttpResponseMetrics } from "./transport-metrics.ts";
@@ -1710,7 +1710,15 @@ test("searchAgentInstances normalizes selectors, reads zero-wait, and maps rows"
             processDefinitionKey: "pd-1",
             processDefinitionId: "proc",
             elementInstanceKeys: ["ei-1", "", 42],
-            metrics: { inputTokens: 5, outputTokens: 7, modelCalls: 2, toolCalls: 1 },
+            metrics: {
+              inputTokens: 5,
+              outputTokens: 7,
+              reasoningTokenCount: 3,
+              cacheCreationTokenCount: 4,
+              cacheReadTokenCount: 6,
+              modelCalls: 2,
+              toolCalls: 1,
+            },
             creationDate: "2024-01-01T00:00:00Z",
             lastUpdatedDate: "2024-01-02T00:00:00Z",
             completionDate: null,
@@ -1741,7 +1749,15 @@ test("searchAgentInstances normalizes selectors, reads zero-wait, and maps rows"
       rootProcessInstanceKey: "30",
       processDefinitionKey: "pd-1",
       processDefinitionId: "proc",
-      metrics: { inputTokens: 5, outputTokens: 7, modelCalls: 2, toolCalls: 1 },
+      metrics: {
+        inputTokens: 5,
+        outputTokens: 7,
+        reasoningTokenCount: 3,
+        cacheCreationTokenCount: 4,
+        cacheReadTokenCount: 6,
+        modelCalls: 2,
+        toolCalls: 1,
+      },
       creationDate: "2024-01-01T00:00:00Z",
       lastUpdatedDate: "2024-01-02T00:00:00Z",
     },
@@ -2039,6 +2055,39 @@ test("spec-coverage guard: searchAgentInstanceHistory reads back every generated
     [reported, Object.fromEntries(props.map((p) => [p, 0]))],
     "every engine metric is passed through; null maps to 0",
   );
+});
+
+test("spec-coverage guard: searchAgentInstances and getAgentInstance read back every generated aggregate metric (#814)", async () => {
+  const props = await generatedTypeProperties("AgentInstanceMetrics");
+  for (const expected of ["reasoningTokenCount", "cacheCreationTokenCount", "cacheReadTokenCount"]) {
+    assert.ok(props.includes(expected), `spec metrics list ${expected}`);
+  }
+  // A distinct non-zero value per property, so a dropped, zeroed or crossed-over total fails.
+  const metrics = Object.fromEntries(props.map((p, i) => [p, i + 1]));
+  const row = { agentInstanceKey: "ai-1", processInstanceKey: "10", status: "COMPLETED", metrics };
+  const engine = new SdkEngineClient(
+    fakeSdkClient({
+      searchAgentInstances: async () => ({ items: [row] }),
+      getAgentInstance: async () => row,
+    }),
+  );
+  const found = await engine.searchAgentInstances();
+  assert.deepEqual(found.map((r) => r.metrics), [metrics]);
+  assert.deepEqual((await engine.getAgentInstance("ai-1"))?.metrics, metrics);
+});
+
+test("source-compat guard: an AgentInstanceMetrics built without the #814 totals still typechecks", async () => {
+  // Enforced by `npm run typecheck`: a new REQUIRED field on this public type breaks this literal.
+  const legacy: AgentInstanceMetrics = { inputTokens: 1, outputTokens: 2, modelCalls: 1, toolCalls: 0 };
+  // The engine client itself always fills the totals, so its readers see 0 for an older engine.
+  const row = { agentInstanceKey: "ai-1", processInstanceKey: "10", status: "COMPLETED", metrics: legacy };
+  const engine = new SdkEngineClient(fakeSdkClient({ getAgentInstance: async () => row }));
+  assert.deepEqual((await engine.getAgentInstance("ai-1"))?.metrics, {
+    ...legacy,
+    reasoningTokenCount: 0,
+    cacheCreationTokenCount: 0,
+    cacheReadTokenCount: 0,
+  });
 });
 
 /** Every property of a generated filter type — fields AND the logical-OR `$or` member — following

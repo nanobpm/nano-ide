@@ -814,11 +814,17 @@ export interface JobSummary {
  * Aggregated metrics for an agent instance across all of its model calls — the
  * `AgentInstanceMetrics` the engine rolls up on the instance itself (distinct from the
  * per-turn {@link TranscriptTurnMetrics} carried on an {@link AgentHistoryRecord}). Total
- * `inputTokens`/`outputTokens` consumed, and the count of `modelCalls`/`toolCalls` made.
+ * `inputTokens`/`outputTokens`, `reasoningTokenCount` and prompt-cache
+ * `cacheCreationTokenCount`/`cacheReadTokenCount`, and the count of `modelCalls`/`toolCalls` made.
+ * The reasoning/cache totals are optional so a value built before they existed still typechecks;
+ * the engine client always sets them (`0` when the engine reports none).
  */
 export interface AgentInstanceMetrics {
   readonly inputTokens: number;
   readonly outputTokens: number;
+  readonly reasoningTokenCount?: number;
+  readonly cacheCreationTokenCount?: number;
+  readonly cacheReadTokenCount?: number;
   readonly modelCalls: number;
   readonly toolCalls: number;
 }

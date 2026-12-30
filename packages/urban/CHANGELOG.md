@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.3.0...@nanobpm/urban-1.4.0) (2026-12-30)
+
+
+### Features
+
+* **urban:** expose reasoning and cache token totals on AgentInstanceMetrics ([#818](https://github.com/nanobpm/nano-ide/issues/818)) ([347a0e7](https://github.com/nanobpm/nano-ide/commit/347a0e7382c4bc25ca2f3ed8b85461903deb17a6))
+
 ## [1.3.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.2.2...@nanobpm/urban-1.3.0) (2026-12-30)
 
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.16.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.15.5...@nanobpm/urban-testkit-1.16.0) (2026-12-30)
+
+
+### Features
+
+* **urban:** expose reasoning and cache token totals on AgentInstanceMetrics ([#818](https://github.com/nanobpm/nano-ide/issues/818)) ([347a0e7](https://github.com/nanobpm/nano-ide/commit/347a0e7382c4bc25ca2f3ed8b85461903deb17a6))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^1.3.0 to ^1.4.0
+
 ## [1.15.5](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.15.4...@nanobpm/urban-testkit-1.15.5) (2026-12-30)
 
 

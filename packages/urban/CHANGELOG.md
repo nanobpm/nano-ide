@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.4.0...@nanobpm/urban-1.5.0) (2026-12-30)
+
+
+### Features
+
+* **urban:** expose element-instance startDate/endDate in EngineClient ([#821](https://github.com/nanobpm/nano-ide/issues/821)) ([a498f72](https://github.com/nanobpm/nano-ide/commit/a498f72ef36134d601028c4bcd71550fbc0de308))
+
 ## [1.4.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.3.0...@nanobpm/urban-1.4.0) (2026-12-30)
 
 

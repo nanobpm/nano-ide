@@ -882,11 +882,25 @@ export class WasmEngineClient implements EngineClient {
    * `"TERMINATED"` gets an empty result here (unlike the gateway-backed `SdkEngineClient`,
    * which the engine serves those from server-side). `elementType` is likewise absent — the
    * snapshot does not carry the BPMN type — matching `ElementInstanceSummary`'s optional field.
+   * `startDate` is the virtual-clock instant the engine's event log records for the element's
+   * activation; `endDate` is always absent, since every row is still active.
    */
   async searchElementInstances(
     filter?: ElementInstanceFilter,
   ): Promise<ElementInstanceSummary[]> {
-    return deriveElementInstances(this.#snapshot(), filter);
+    return deriveElementInstances(this.#snapshot(), filter, this.#elementStartDates());
+  }
+
+  /** Each element instance's start instant (ISO 8601), by element-instance key. The snapshot
+   *  carries no element dates, so they are read from the event log's `ElementActivating` records. */
+  #elementStartDates(): ReadonlyMap<string, string> {
+    const dates = new Map<string, string>();
+    for (const ev of this.#parseArray(this.#liveEngine.events())) {
+      if (ev.type !== "ElementActivating") continue;
+      const key = presentKey(ev.element_instance_key);
+      if (key !== undefined && typeof ev.now === "number") dates.set(key, new Date(ev.now).toISOString());
+    }
+    return dates;
   }
 
   /** The paged form of {@link searchElementInstances}: the generated query is built by urban's
@@ -897,7 +911,7 @@ export class WasmEngineClient implements EngineClient {
     query?: ElementInstanceSearchQuery,
   ): Promise<SearchPage<ElementInstanceSummary>> {
     return clientSidePage(
-      deriveElementInstanceRows(this.#snapshot()),
+      deriveElementInstanceRows(this.#snapshot(), this.#elementStartDates()),
       elementInstanceSearchRequest(query),
       ELEMENT_INSTANCE_ROW_SCHEMA,
       false,
@@ -949,7 +963,7 @@ export class WasmEngineClient implements EngineClient {
       return null;
     }
     const key = elementInstanceKey.trim();
-    const match = deriveElementInstances(this.#snapshot(), undefined)
+    const match = deriveElementInstances(this.#snapshot(), undefined, this.#elementStartDates())
       .find((e) => e.elementInstanceKey === key);
     return match ?? null;
   }
@@ -2153,11 +2167,12 @@ function activeElementKeyIndex(snapshot: Record<string, unknown>): Map<string, s
 export function deriveElementInstances(
   snapshot: Record<string, unknown>,
   filter?: ElementInstanceFilter,
+  startDates: ReadonlyMap<string, string> = new Map(),
 ): ElementInstanceSummary[] {
   // Validate + normalize the filter through urban's shared request builder (No Drift Surfaces).
   const wire = elementInstanceSearchRequest(filter ? { filter } : undefined).filter;
   assertSearchRequestSupported({ filter: wire }, ELEMENT_INSTANCE_ROW_SCHEMA);
-  return deriveElementInstanceRows(snapshot)
+  return deriveElementInstanceRows(snapshot, startDates)
     .filter((row) => matchesSearchFilter(row, wire, ELEMENT_INSTANCE_ROW_SCHEMA))
     .map(projectElementInstance);
 }
@@ -2178,13 +2193,19 @@ export const ELEMENT_INSTANCE_ROW_SCHEMA: SearchRowSchema = {
   operation: "searchElementInstances",
   fields: new Set([
     "elementInstanceKey", "processInstanceKey", "elementId", "state", "hasIncident", "incidentKey", "processDefinitionId",
+    // `endDate` is answerable although no row carries it: an active element really has none.
+    "startDate", "endDate",
   ]),
 };
 
 /** Element instances with ALL their derivable selector fields (see {@link ElementInstanceRow}).
  *  Only ACTIVE element instances are retained (with keys) in the snapshot, so a request for any
- *  other lifecycle state matches nothing rather than a wrong row. */
-export function deriveElementInstanceRows(snapshot: Record<string, unknown>): ElementInstanceRow[] {
+ *  other lifecycle state matches nothing rather than a wrong row. The snapshot has no element
+ *  dates; `startDates` (by element-instance key) supplies each row's `startDate`. */
+export function deriveElementInstanceRows(
+  snapshot: Record<string, unknown>,
+  startDates: ReadonlyMap<string, string> = new Map(),
+): ElementInstanceRow[] {
   // An incident is raised on (instance, elementId); index the first one per active element.
   const incidentByElement = new Map<string, string>();
   for (const inc of records(snapshot.incidents)) {
@@ -2205,11 +2226,13 @@ export function deriveElementInstanceRows(snapshot: Record<string, unknown>): El
       const elementId = presentString(el.elementId);
       if (elementInstanceKey === undefined || elementId === undefined) continue;
       const incidentKey = incidentByElement.get(`${processInstanceKey}\u0000${elementId}`);
+      const startDate = startDates.get(elementInstanceKey);
       out.push({
         elementInstanceKey,
         processInstanceKey,
         elementId,
         state: "ACTIVE",
+        ...(startDate ? { startDate } : {}),
         hasIncident: incidentKey !== undefined,
         ...(incidentKey ? { incidentKey } : {}),
         ...(processDefinitionId ? { processDefinitionId } : {}),
@@ -2226,6 +2249,7 @@ export function projectElementInstance(row: ElementInstanceRow): ElementInstance
     processInstanceKey: row.processInstanceKey,
     elementId: row.elementId,
     state: row.state,
+    ...(row.startDate ? { startDate: row.startDate } : {}),
   };
 }
 

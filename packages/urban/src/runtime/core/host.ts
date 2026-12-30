@@ -494,7 +494,8 @@ export type ElementInstanceState = "ACTIVE" | "COMPLETED" | "TERMINATED";
  * ({@link UserTaskSummary}). It surfaces active *non-user-task* elements (a service task, a
  * gateway, a catch event) a user-task search cannot see — "the furthest element reached".
  * Carries the element instance's own key, its identity (`elementId`, its BPMN `elementType`
- * when the engine reports it), the owning process instance, and its lifecycle `state`.
+ * when the engine reports it), the owning process instance, its lifecycle `state`, and when it
+ * started and ended (when the engine reports it).
  */
 export interface ElementInstanceSummary {
   readonly elementInstanceKey: string;
@@ -506,6 +507,12 @@ export interface ElementInstanceSummary {
    *  enumerated here. Absent when the adapter's read model does not carry it. */
   readonly elementType?: string;
   readonly state: ElementInstanceState;
+  /** When the element instance started (ISO 8601). Absent when the engine does not serve it (an
+   *  older engine). */
+  readonly startDate?: string;
+  /** When the element instance completed or was terminated (ISO 8601). Absent while it is still
+   *  active, and when the engine does not serve it (an older engine). */
+  readonly endDate?: string;
 }
 
 /**
@@ -1029,7 +1036,7 @@ export interface EngineClient {
    * *non-user-task* elements (a service task, a gateway, a catch event) that a user-task
    * search cannot see, i.e. "the furthest element reached". An eventually consistent
    * (zero-wait) read; each {@link ElementInstanceSummary} carries the element instance's key,
-   * its `elementId`/`elementType`, the owning process instance, and its `state`.
+   * its `elementId`/`elementType`, the owning process instance, its `state`, and its start/end dates.
    */
   searchElementInstances(
     filter?: ElementInstanceFilter,

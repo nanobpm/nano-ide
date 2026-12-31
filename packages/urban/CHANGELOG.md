@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.5.1...@nanobpm/urban-1.6.0) (2026-12-31)
+
+
+### Features
+
+* **urban:** export the OpenAPI spec validator from a browser-safe entry ([#828](https://github.com/nanobpm/nano-ide/issues/828)) ([28bd69c](https://github.com/nanobpm/nano-ide/commit/28bd69c1d159782c6d0a66ef58941e3f073cdbd6))
+
 ## [1.5.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.5.0...@nanobpm/urban-1.5.1) (2026-12-31)
 
 

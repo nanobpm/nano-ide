@@ -1,12 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MOBILE_MAX_WIDTH } from "@nanobpm/nano-app-schema";
+import { NANO_PALETTE, TOKEN_KEYS, tokenCssVar } from "@nanobpm/nano-app-schema/tokens";
 import type { EngineClient, HttpRequest, HttpResponse } from "../host.ts";
 import { makeRouter } from "../router.ts";
 import { createPagesRoutes, type GridLayout, type PagesDataSource, type PagesDeps, parseGridLayout, RUNTIME_JS_PATH } from "./pages.ts";
+
+/** The shell's mobile `@media` block, located by the schema's breakpoint ("" when absent). */
+function mobileMedia(html: string): string {
+  const start = html.indexOf(`@media (max-width:${MOBILE_MAX_WIDTH}) {`);
+  return start < 0 ? "" : (html.slice(start).match(/^[\s\S]*?\n\}/) ?? [""])[0];
+}
 
 function req(
   method: string,
@@ -161,9 +169,40 @@ test("the shell styles the app through the shared --nano-* token contract", asyn
   assert.match(html, /--pc-accent:var\(--nano-accent\)/);
   // Self-contained defaults for standalone (CLI) runs: dark base + a light
   // palette gated on data-appearance, and prefers-color-scheme only until themed.
-  assert.match(html, /--nano-accent:#8b5cf6/);
+  assert.ok(html.includes(`${tokenCssVar("accent")}: ${NANO_PALETTE.dark.accent};`));
   assert.match(html, /\[data-appearance="light"\]/);
   assert.match(html, /:root:not\(\[data-appearance\]\)/);
+});
+
+test("the served shell defines every --nano-* token with the schema palette's value (#484)", async () => {
+  const css = ((await dispatch("GET", "/")).body ?? "").replace(/\/\*[\s\S]*?\*\//g, "");
+  const blocks: [string, keyof typeof NANO_PALETTE, RegExp][] = [
+    ["dark", "dark", /(?:^|[\s,]):root(?:,\s*:root\[data-appearance="dark"\])?\s*\{([^{}]*)\}/],
+    ["light", "light", /:root\[data-appearance="light"\]\s*\{([^{}]*)\}/],
+    [
+      "standalone fallback",
+      "light",
+      /@media \(prefers-color-scheme: light\)\s*\{\s*:root:not\(\[data-appearance\]\)\s*\{([^{}]*)\}/,
+    ],
+  ];
+  for (const [label, appearance, pattern] of blocks) {
+    const body = css.match(pattern)?.[1] ?? "";
+    assert.match(body, new RegExp(`color-scheme:\\s*${appearance};`), `${label}: color-scheme`);
+    const defined = Object.fromEntries(
+      [...body.matchAll(/(--nano-[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2]?.trim()]),
+    );
+    const expected = Object.fromEntries(TOKEN_KEYS.map((key) => [tokenCssVar(key), NANO_PALETTE[appearance][key]]));
+    assert.deepEqual(defined, expected, `${label}: tokens`);
+  }
+  // Those three blocks are the only definitions, so no later rule can override the palette.
+  const definitions = [...css.matchAll(/[{;]\s*--nano-[\w-]+\s*:/g)].length;
+  assert.equal(definitions, blocks.length * TOKEN_KEYS.length);
+});
+
+test("pages.ts carries no palette or breakpoint literal of its own (#484)", () => {
+  const source = readFileSync(new URL("./pages.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /--nano-[\w-]+\s*:\s*#[0-9a-f]{3,8}/i);
+  assert.ok(!source.includes(MOBILE_MAX_WIDTH), "the breakpoint must come from the schema");
 });
 
 test("the warn badge stays legible in light appearance", async () => {
@@ -1259,7 +1298,7 @@ test("the shell ships a mobile @media block that flips a dataGrid into a card li
   // reflows every app for a phone. The dense dataGrid — the one primitive CSS
   // alone can't reflow — flips from a wide <table> to a stacked card list purely
   // from the per-cell data-label the renderer stamps on (no JS branching).
-  const media = (html.match(/@media \(max-width:640px\) \{[\s\S]*?\n\}/) ?? [""])[0];
+  const media = mobileMedia(html);
   assert.ok(media, "a (max-width) media block must be present");
   // thead hidden, rows/cells become blocks (the card flip).
   assert.match(media, /table\.pc-grid colgroup, table\.pc-grid thead \{ display:none; \}/);
@@ -1280,7 +1319,7 @@ test("the shell ships a mobile @media block that flips a dataGrid into a card li
 test("the shell mobile block collapses the nav and stacks buttons/form actions (#268)", async () => {
   const res = await dispatch("GET", "/");
   const html = res.body ?? "";
-  const media = (html.match(/@media \(max-width:640px\) \{[\s\S]*?\n\}/) ?? [""])[0];
+  const media = mobileMedia(html);
   // nav → scrollable bottom-ish bar (bar) / inline stack (rail); buttons and
   // modal/form actions go full-width single column; text reflows on its own.
   assert.match(media, /\.pc-bar \{ flex-wrap:nowrap; overflow-x:auto; \}/);
@@ -1298,12 +1337,18 @@ test("the shell mobile block collapses the nav and stacks buttons/form actions (
 test("the mobile breakpoint has one source of truth shared by CSS and matchMedia (#268)", async () => {
   // AGENTS.md: no drift surfaces. The breakpoint must appear identically in the
   // shell CSS @media and the runtime's matchMedia — both interpolated from the
-  // single MOBILE_MAX_WIDTH constant — so "narrow" can never diverge between the
+  // schema's MOBILE_MAX_WIDTH constant — so "narrow" can never diverge between the
   // pure-CSS card flip and the Tier-2 JS mode-switch.
   const shell = (await dispatch("GET", "/")).body ?? "";
   const js = (await dispatch("GET", "/app/runtime.js")).body ?? "";
-  assert.match(shell, /@media \(max-width:640px\)/);
-  assert.match(js, /window\.matchMedia\("\(max-width:640px\)"\)/);
+  assert.deepEqual(
+    [...shell.matchAll(/@media \(max-width:([^)]*)\)/g)].map((m) => m[1]),
+    [MOBILE_MAX_WIDTH],
+  );
+  assert.deepEqual(
+    [...js.matchAll(/window\.matchMedia\("\(max-width:([^)]*)\)"\)/g)].map((m) => m[1]),
+    [MOBILE_MAX_WIDTH],
+  );
 });
 
 test("the renderer classifies grid columns into mobile card regions by convention (#268)", async () => {
@@ -2149,7 +2194,7 @@ test("#572: the default (and \"auto\") keep today's table-on-desktop layout", as
 
 test("#572: the always-cards rules are DERIVED from the mobile card rules — identical, just scoped", async () => {
   const html = (await shellFor("cards")).body ?? "";
-  const media = (html.match(/@media \(max-width:640px\) \{[\s\S]*?\n\}/) ?? [""])[0];
+  const media = mobileMedia(html);
   const gridRules = (css: string) =>
     css
       .split("\n")

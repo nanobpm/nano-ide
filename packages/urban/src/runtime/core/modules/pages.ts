@@ -25,6 +25,8 @@
 // reaches start/cancel/message above, an OpenAPI operation under /app/api, or any app route
 // uniformly by naming its path.
 
+import { MOBILE_MAX_WIDTH } from "@nanobpm/nano-app-schema";
+import { renderPaletteCss } from "@nanobpm/nano-app-schema/tokens";
 import type { AppApi, RuntimeContext } from "../context.ts";
 import { errorMessage, isRecord } from "../guards.ts";
 import type { EngineClient, HttpResponse } from "../host.ts";
@@ -849,21 +851,6 @@ function rendererShell(
 </html>`;
 }
 
-// The app's stylesheet resolves every colour through the Nano console's
-// semantic `--nano-*` token contract (see the nanobpm/nano-bpm repo's
-// `console/src/theme/tokens.css` — MIRROR: keep the palettes below in sync). When the app is embedded in the
-// console it inherits nothing across the iframe boundary, so the console
-// postMessages its resolved tokens + appearance and the runtime lays them onto
-// this document's :root (see RENDERER_JS). Standalone (CLI on :3000) there is no
-// console, so the defaults below stand on their own: dark by default, light when
-// the OS asks for it and nothing has themed us. `--pc-*` are kept as thin
-// aliases so existing class rules re-resolve through the shared tokens.
-// The single mobile breakpoint (max-width) for the urban responsive primitive
-// (#268). ONE source of truth: it is interpolated into both the shell CSS
-// `@media` query (which drives the pure-CSS card flip / nav collapse / button
-// stacking) AND the runtime's `matchMedia` mode-switch (which only Tier-2's
-// optional page-level `mobile` layout variant needs), so the two can never
-// drift apart on where "narrow" begins.
 /**
  * The dataGrid → card-list rules (#268), in ONE place. They are emitted twice from this single source:
  * unscoped inside the mobile `@media` block (every app, narrow viewports) and scoped to
@@ -930,37 +917,26 @@ function gridCardRules(scope: string): string {
     .concat("\n");
 }
 
-const MOBILE_MAX_WIDTH = "640px";
+// The single mobile breakpoint (max-width) for the urban responsive primitive
+// (#268), owned by `@nanobpm/nano-app-schema` so every host of the page contract
+// agrees on where "narrow" begins. It is interpolated into the shell CSS `@media`
+// query below (the pure-CSS card flip / nav collapse / button stacking), and
+// `scripts/gen-runtime.mjs` substitutes the same schema constant into the
+// runtime's `matchMedia` mode-switch, so the two can never drift apart.
+export { MOBILE_MAX_WIDTH };
 
+// The app's stylesheet resolves every colour through the semantic `--nano-*`
+// token contract, whose palette is owned by `@nanobpm/nano-app-schema/tokens` and
+// rendered from there: never write a `--nano-*` value here. When the app is
+// embedded in the console it inherits nothing across the iframe boundary, so the
+// console postMessages its resolved tokens + appearance and the runtime lays them
+// onto this document's :root (see RENDERER_JS). Standalone (CLI on :3000) there is
+// no console, so the palette stands on its own: dark by default, and (via
+// `standaloneFallback`) light when the OS asks for it and nothing has themed us.
+// `--pc-*` are kept as thin aliases so existing class rules re-resolve through the
+// shared tokens.
 export const RENDERER_CSS = `
-:root {
-  color-scheme: dark;
-  --nano-app:#0b0b10; --nano-panel:#10101a; --nano-raised:#16161f; --nano-inset:#08080c; --nano-hover:#1e1e2a;
-  --nano-edge:#24242f; --nano-edge-strong:#383848;
-  --nano-text:#f2f2f7; --nano-text-muted:#a3a3b2; --nano-text-faint:#6e6e80;
-  --nano-accent:#8b5cf6; --nano-accent-strong:#a78bfa; --nano-accent-2:#22d3ee; --nano-on-accent:#ffffff;
-  --nano-ok:#34d399; --nano-warn:#fbbf24; --nano-danger:#fb7185; --nano-info:#38bdf8;
-}
-:root[data-appearance="light"] {
-  color-scheme: light;
-  --nano-app:#f5f5f9; --nano-panel:#fdfdfe; --nano-raised:#ffffff; --nano-inset:#ededf3; --nano-hover:#e8e8f0;
-  --nano-edge:#e2e2ea; --nano-edge-strong:#c5c5d4;
-  --nano-text:#1a1a22; --nano-text-muted:#565664; --nano-text-faint:#8c8c9c;
-  --nano-accent:#7c3aed; --nano-accent-strong:#6d28d9; --nano-accent-2:#0891b2; --nano-on-accent:#ffffff;
-  --nano-ok:#059669; --nano-warn:#b45309; --nano-danger:#e11d48; --nano-info:#0369a1;
-}
-@media (prefers-color-scheme: light) {
-  /* Standalone only: follow the OS until the console (which sets data-appearance) themes us. */
-  :root:not([data-appearance]) {
-    color-scheme: light;
-    --nano-app:#f5f5f9; --nano-panel:#fdfdfe; --nano-raised:#ffffff; --nano-inset:#ededf3; --nano-hover:#e8e8f0;
-    --nano-edge:#e2e2ea; --nano-edge-strong:#c5c5d4;
-    --nano-text:#1a1a22; --nano-text-muted:#565664; --nano-text-faint:#8c8c9c;
-    --nano-accent:#7c3aed; --nano-accent-strong:#6d28d9; --nano-accent-2:#0891b2; --nano-on-accent:#ffffff;
-    --nano-ok:#059669; --nano-warn:#b45309; --nano-danger:#e11d48; --nano-info:#0369a1;
-  }
-}
-:root { --pc-edge:var(--nano-edge); --pc-accent:var(--nano-accent); }
+${renderPaletteCss({ standaloneFallback: true })}:root { --pc-edge:var(--nano-edge); --pc-accent:var(--nano-accent); }
 * { box-sizing: border-box; }
 body { margin:0; font:15px/1.5 system-ui,sans-serif; padding:2rem; max-width:64rem; margin-inline:auto; background:var(--nano-app); color:var(--nano-text); }
 /* Page width (nano-ide#699): page layout.width / surfaces.pages.pageWidth. narrow = the 64rem
@@ -1189,7 +1165,7 @@ table.pc-grid th { font-weight:600; color:var(--nano-text-muted); }
    label:value line whose label is the column header. The nav collapses to a
    thumb-reachable scrollable bottom bar, buttons/form actions go full-width
    single column, and text reflows on its own. The breakpoint is interpolated
-   from the shared MOBILE_MAX_WIDTH constant so it can't drift from the runtime's
+   from the schema's MOBILE_MAX_WIDTH constant so it can't drift from the runtime's
    matchMedia. */
 @media (max-width:${MOBILE_MAX_WIDTH}) {
   body { padding:1rem; }

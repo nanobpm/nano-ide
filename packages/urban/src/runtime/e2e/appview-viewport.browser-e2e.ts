@@ -10,15 +10,15 @@
 //   - no painted frame shows the collapsed 6rem floor or an overflowing (clipped/scrollbar) embed
 //     between two sized states — sampled every animation frame (scrollbar flicker check).
 //
-// Run with `npm run test:browser -w packages/urban` (CI: the `urban-browser` job). It needs a
-// Playwright Chromium: `npx playwright-core install chromium`, or point URBAN_E2E_CHROMIUM at a
-// local Chromium/Chrome executable.
+// Run with `npm run test:browser -w packages/urban` (CI: the `urban-browser` job). See
+// chromium.test-utils.ts for the Chromium it needs.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { type Browser, type Page } from "playwright-core";
+import { launchChromium } from "../browser/chromium.test-utils.ts";
 import { RENDERER_CSS } from "../core/modules/pages.ts";
 
 const RUNTIME_SRC = readFileSync(new URL("../browser/runtime.browser.js", import.meta.url), "utf8");
@@ -103,7 +103,7 @@ before(async () => {
   const addr: string | AddressInfo | null = server.address();
   assert.ok(addr && typeof addr === "object", "the server listens on a TCP port");
   const { port } = addr;
-  browser = await chromium.launch({ executablePath: process.env.URBAN_E2E_CHROMIUM || undefined });
+  browser = await launchChromium();
   page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
   page.on("console", (m) => {
     if (m.type() === "error") consoleErrors.push(m.text());

@@ -7,7 +7,7 @@
 // `group`, grids with no `mobile` block, and an app-wide `gridLayout: "cards"`. They must become a
 // phone UI without a page-file change. `annotated` alone opts into the new vocabulary.
 //
-// Run with `npm run test:browser -w packages/urban`; see appview-viewport.browser-e2e.ts for the
+// Run with `npm run test:browser -w packages/urban`; see chromium.test-utils.ts for the
 // Chromium it needs.
 import { after, before, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -16,8 +16,9 @@ import { createServer, request, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { chromium, type Browser, type Frame, type Locator, type Page } from "playwright-core";
+import { type Browser, type Frame, type Locator, type Page } from "playwright-core";
 import { createNodeHost } from "../adapters/node.ts";
+import { launchChromium } from "../browser/chromium.test-utils.ts";
 import type { EngineClient } from "../core/host.ts";
 import { createUrbanApp, type UrbanApp } from "../core/runtime.ts";
 
@@ -311,7 +312,7 @@ before(async () => {
     req.pipe(upstream);
   });
   proxyBase = `http://127.0.0.1:${await listen(proxy)}`;
-  browser = await chromium.launch({ executablePath: process.env.URBAN_E2E_CHROMIUM || undefined });
+  browser = await launchChromium();
 });
 
 after(async () => {

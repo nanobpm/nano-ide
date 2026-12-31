@@ -8,15 +8,15 @@
 // mounts renderAppView in headless Chromium, with the shipped renderer CSS, against real
 // same-origin and cross-origin embeds served over HTTP.
 //
-// Run: `npm run test:browser -w packages/urban`. It needs a Chromium for playwright-core
-// (`npx playwright-core install chromium`), or set URBAN_BROWSER_EXECUTABLE to a
-// Chromium/Chrome binary.
+// Run: `npm run test:browser -w packages/urban`. See chromium.test-utils.ts
+// for the Chromium it needs.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { chromium, type Browser, type Frame, type Page } from "playwright-core";
+import { type Browser, type Frame, type Page } from "playwright-core";
+import { launchChromium } from "./chromium.test-utils.ts";
 import { RENDERER_CSS } from "../core/modules/pages.ts";
 
 const RUNTIME_SRC = readFileSync(new URL("./runtime.browser.js", import.meta.url), "utf8");
@@ -84,8 +84,7 @@ before(async () => {
   const addr: AddressInfo | string | null = server.address();
   assert.ok(addr && typeof addr === "object");
   port = addr.port;
-  const executablePath = process.env.URBAN_BROWSER_EXECUTABLE || undefined;
-  browser = await chromium.launch({ executablePath });
+  browser = await launchChromium();
 });
 
 after(async () => {

@@ -6,10 +6,10 @@
 // from this file by `scripts/gen-runtime.mjs` — the same "generated derived
 // artifact + `git diff --exit-code` in CI" pattern AGENTS.md uses elsewhere, so
 // a forgotten regeneration fails CI instead of shipping drift. The lone
-// `__MOBILE_MAX_WIDTH__` placeholder is substituted from the shared MOBILE
-// breakpoint (the single source of truth) at generation time, so the JS
-// mode-switch and the shell CSS @media can never drift. Regenerate with
-// `npm run gen:runtime`.
+// `__MOBILE_MAX_WIDTH__` placeholder is substituted at generation time from
+// `MOBILE_MAX_WIDTH` in @nanobpm/nano-app-schema (the single source of truth; this
+// unbundled module cannot import it at run time), so the JS mode-switch and the
+// shell CSS @media can never drift. Regenerate with `npm run gen:runtime`.
 //
 // The module is import-safe under Node/Deno: it performs NO DOM access at load —
 // every bootstrap side-effect lives in boot(), gated on a real <main id="page">.
@@ -35,8 +35,8 @@ let MOBILE_MQ;
 /** True when this app runs inside the Nano console's same-origin iframe. Assigned in boot(). @type {boolean} */
 let NANO_EMBEDDED = false;
 
-// Single mobile breakpoint, interpolated from the same MOBILE_MAX_WIDTH constant
-// as the shell CSS @media so the JS mode-switch and the pure-CSS card flip can
+// Single mobile breakpoint, interpolated from the same schema MOBILE_MAX_WIDTH
+// constant as the shell CSS @media so the JS mode-switch and the pure-CSS card flip can
 // never drift on where "narrow" begins (#268). Only Tier-2 (an optional
 // page-level 'mobile' layout variant) needs this JS switch — the dataGrid card
 // flip, nav collapse and button/form stacking are all pure CSS + data-label.

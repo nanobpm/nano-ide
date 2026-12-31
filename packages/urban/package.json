@@ -110,7 +110,7 @@
 		"@modelcontextprotocol/sdk": "^1.30.0",
 		"@nanobpm/agentic": "^0.16.2",
 		"@nanobpm/engine-wasm": "^0.28.0",
-		"@nanobpm/nano-app-schema": "^0.11.0",
+		"@nanobpm/nano-app-schema": "^0.12.0",
 		"@nanobpm/workflow": "^0.20.1",
 		"bpmn-auto-layout": "^2.0.0-alpha.2",
 		"create-urban-app": "^0.15.4",

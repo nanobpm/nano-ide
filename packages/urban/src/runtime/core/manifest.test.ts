@@ -14,8 +14,10 @@ import {
   NETWORK_KEYS,
   AGENTIC_KEYS,
   type AgenticConfig,
+  type AppManifest,
   type NetworkConfig,
 } from "./manifest.ts";
+import { DEFAULT_API_SPEC, readApiBinding } from "../../openapi/binding.ts";
 
 test("expandEnvString: var, default, and empty fallback", () => {
   const env: Record<string, string> = { FOO: "bar" };
@@ -100,4 +102,10 @@ test("isBindMode / bindModeToHost", () => {
   assert.equal(isBindMode(undefined), false);
   assert.equal(bindModeToHost("loopback"), "127.0.0.1");
   assert.equal(bindModeToHost("all"), "0.0.0.0");
+});
+
+test("the AppManifest type accepts api: { enabled: true } without a spec (ADR 0059)", () => {
+  // The guard is the annotation: `npm run typecheck` fails if the manifest type demands `spec` again.
+  const manifest: AppManifest = { schemaVersion: 1, id: "x", name: "X", api: { enabled: true } };
+  assert.equal(readApiBinding(manifest)?.spec, DEFAULT_API_SPEC);
 });

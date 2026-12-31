@@ -854,8 +854,11 @@ function rendererShell(
 /**
  * The dataGrid → card-list rules (#268), in ONE place. They are emitted twice from this single source:
  * unscoped inside the mobile `@media` block (every app, narrow viewports) and scoped to
- * `[data-grid-layout="cards"]` at top level (apps that opt into cards at every width, nano-ide#572).
- * `scope` is prefixed onto every selector of every rule, so the two copies can never drift.
+ * `[data-grid-layout="cards"]` above the breakpoint (apps that opt into cards at every width,
+ * nano-ide#572). `scope` is prefixed onto every selector of every rule, so the two copies can never
+ * drift. The narrow copy alone skips a grid that asked for `mobile.presentation:"table"` (#484);
+ * `:where()` keeps the exemption out of the specificity, and every rule starts at `table.pc-grid`
+ * so none of them can miss it.
  */
 function gridCardRules(scope: string): string {
   const css = `
@@ -865,8 +868,12 @@ function gridCardRules(scope: string): string {
   table.pc-grid { table-layout:auto; }
   table.pc-grid, table.pc-grid tbody, table.pc-grid tr, table.pc-grid td { display:block; width:auto; }
   table.pc-grid colgroup, table.pc-grid thead { display:none; }
+  /* display:block above would otherwise un-hide a closed detail row. */
+  table.pc-grid tr[hidden] { display:none; }
   table.pc-grid tr { border:1px solid var(--nano-edge); border-radius:.6rem; padding:.55rem .75rem; margin:.6rem 0; background:var(--nano-panel); }
-  table.pc-grid td { border-bottom:0; padding:.15rem 0; display:flex; gap:.75rem; justify-content:space-between; align-items:baseline; }
+  /* overflow-wrap:anywhere (not break-word) also lowers a flex item's minimum
+     width, so a long unbroken identifier wraps instead of widening the page. */
+  table.pc-grid td { border-bottom:0; padding:.15rem 0; display:flex; gap:.75rem; justify-content:space-between; align-items:baseline; overflow-wrap:anywhere; }
   /* label:value — the column header (data-label) prefixes the value as a muted
      caption on the same line. Suppressed for the title, chip, actions and any
      colspan (group/empty/error) cells below. */
@@ -886,8 +893,8 @@ function gridCardRules(scope: string): string {
      row's "More" toggle opens them; on desktop they render as normal columns. */
   table.pc-grid td.pc-mcell-hidden { display:none; }
   table.pc-grid tr.pc-open td.pc-mcell-hidden { display:flex; }
-  .pc-mcard-toggle { display:block; padding:.3rem 0 0; }
-  .pc-mcard-toggle .pc-more { width:100%; margin-right:0; }
+  table.pc-grid .pc-mcard-toggle { display:block; padding:.3rem 0 0; }
+  table.pc-grid .pc-mcard-toggle .pc-more { width:100%; margin-right:0; }
   /* Row actions stack full-width under the card body. */
   table.pc-grid td.pc-row-actions { display:flex; flex-wrap:wrap; gap:.4rem; text-align:left; padding-top:.45rem; white-space:normal; }
   table.pc-grid td.pc-row-actions::before { content:none; }
@@ -895,9 +902,11 @@ function gridCardRules(scope: string): string {
   /* Group-header + empty/error rows span the full card width with no caption. */
   table.pc-grid td[colspan] { display:block; }
   table.pc-grid td[colspan]::before { content:none; }
-  .pc-group-header td { padding:0; }
+  table.pc-grid .pc-group-header td { padding:0; }
 `;
-  if (scope === "") return css.replace(/^\n/, "");
+  if (scope === "") {
+    return css.replace(/^\n/, "").replaceAll("table.pc-grid", "table.pc-grid:where(:not(.pc-grid-table))");
+  }
   // The scoped copy drops the comments (they document the mobile copy) and scopes each rule line.
   return css
     .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -917,10 +926,23 @@ function gridCardRules(scope: string): string {
     .concat("\n");
 }
 
+/**
+ * The nav → launcher-card rules (#484), in ONE place: emitted for `.pc-cards` at every width
+ * (`variant:"cards"`) and for every `.pc-nav` inside the mobile `@media` block.
+ */
+function navCardRules(scope: string): string {
+  return `${scope} .pc-nav-items, ${scope} .pc-nav-secondary { display:grid; grid-template-columns:repeat(auto-fill,minmax(9rem,1fr)); gap:.6rem; }
+${scope} .pc-nav-link { min-width:0; min-height:3.25rem; padding:.6rem .8rem; border:1px solid var(--nano-edge); border-radius:.6rem; background:var(--nano-panel); color:var(--nano-text); font-weight:600; overflow-wrap:anywhere; }
+${scope} .pc-nav-link:hover { background:var(--nano-hover); }
+${scope} .pc-nav-link.active { background:var(--nano-accent); color:var(--nano-on-accent); border-color:var(--nano-accent); }
+${scope} .pc-nav-badge { margin-left:auto; flex:0 0 auto; }
+`;
+}
+
 // The single mobile breakpoint (max-width) for the urban responsive primitive
 // (#268), owned by `@nanobpm/nano-app-schema` so every host of the page contract
 // agrees on where "narrow" begins. It is interpolated into the shell CSS `@media`
-// query below (the pure-CSS card flip / nav collapse / button stacking), and
+// query below (the pure-CSS card flip / nav cards / button stacking), and
 // `scripts/gen-runtime.mjs` substitutes the same schema constant into the
 // runtime's `matchMedia` mode-switch, so the two can never drift apart.
 export { MOBILE_MAX_WIDTH };
@@ -1125,7 +1147,8 @@ table.pc-grid th { font-weight:600; color:var(--nano-text-muted); }
 .pc-modal-desc { color:var(--nano-text-muted); margin:0 0 .75rem; font-size:.9rem; white-space:pre-wrap; }
 .pc-modal-code { white-space:pre-wrap; word-break:break-word; background:var(--nano-inset); border:1px solid var(--nano-edge); border-radius:.4rem; padding:.75rem; font:.82rem/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; max-height:45vh; overflow:auto; margin:0 0 .85rem; color:var(--nano-text); }
 .pc-modal-actions { display:flex; gap:.5rem; justify-content:flex-end; }
-/* Multi-page navigation: a horizontal menu bar or a vertical side rail. */
+/* Multi-page navigation: a horizontal menu bar, a vertical side rail, or a launcher
+   grid of cards. Below the mobile breakpoint all three are the card grid. */
 .pc-layout { display:flex; gap:1.5rem; align-items:flex-start; }
 .pc-rail-wrap { flex:0 0 12rem; position:sticky; top:1rem; align-self:flex-start; }
 .pc-main-col { flex:1 1 auto; min-width:0; }
@@ -1137,10 +1160,10 @@ table.pc-grid th { font-weight:600; color:var(--nano-text-muted); }
    solid app-colored background hides content passing underneath. */
 .pc-bar.pc-sticky { position:sticky; top:0; z-index:20; background:var(--nano-app); margin-inline:-2rem; padding-inline:2rem; padding-top:.6rem; }
 .pc-bar .pc-nav-title { margin-right:.5rem; }
-.pc-bar .pc-nav-items { display:flex; gap:.25rem; flex-wrap:wrap; }
+.pc-bar .pc-nav-items, .pc-bar .pc-nav-secondary { display:flex; gap:.25rem; flex-wrap:wrap; }
 .pc-rail { display:flex; flex-direction:column; gap:.5rem; }
 .pc-rail .pc-nav-title { margin-bottom:.25rem; padding:0 .7rem; }
-.pc-rail .pc-nav-items { display:flex; flex-direction:column; gap:.15rem; }
+.pc-rail .pc-nav-items, .pc-rail .pc-nav-secondary { display:flex; flex-direction:column; gap:.15rem; }
 .pc-nav-link { display:flex; align-items:center; gap:.4rem; padding:.4rem .7rem; border-radius:.4rem; color:var(--nano-text-muted); text-decoration:none; font-size:.9rem; }
 .pc-nav-link:hover { background:var(--nano-hover); color:var(--nano-text); }
 .pc-nav-link.active { background:var(--nano-accent); color:var(--nano-on-accent); }
@@ -1151,6 +1174,12 @@ table.pc-grid th { font-weight:600; color:var(--nano-text-muted); }
 .pc-nav-badge { min-width:1.1rem; height:1.1rem; font-size:.68rem; padding:0 .35rem; margin-left:.1rem; }
 .pc-nav-badge[hidden] { display:none; }
 .pc-nav-empty { color:var(--nano-text-faint); font-size:.85rem; padding:.4rem .7rem; }
+/* variant:"cards" — the card grid at every width. */
+.pc-cards { margin-bottom:1.25rem; }
+.pc-cards .pc-nav-title { margin-bottom:.6rem; }
+.pc-cards .pc-nav-items + .pc-nav-secondary { margin-top:.6rem; }
+${navCardRules(".pc-cards")}/* Narrow-only controls: the nav's menu / hamburger buttons and a row detail's back bar. */
+.pc-nav-toggles, .pc-detail-bar { display:none; }
 /* The per-row mobile "More" toggle (revealing mobile:{priority:"hidden"} columns)
    only exists for the card view — hidden on the desktop table, shown by the
    mobile @media below. Base-hidden here so a grid renders byte-for-byte
@@ -1162,24 +1191,56 @@ table.pc-grid th { font-weight:600; color:var(--nano-text-muted); }
    from a wide <table> to a stacked card list purely from the per-cell
    'data-label' the renderer already stamps on (no JS branching): thead is
    hidden, each <tr> becomes a bordered card and each <td> a full-width
-   label:value line whose label is the column header. The nav collapses to a
-   thumb-reachable scrollable bottom bar, buttons/form actions go full-width
+   label:value line whose label is the column header. The nav becomes a launcher
+   grid of cards (open on the home page, behind a "Menu" button elsewhere), an
+   opened row detail goes full-screen, buttons/form actions go full-width
    single column, and text reflows on its own. The breakpoint is interpolated
    from the schema's MOBILE_MAX_WIDTH constant so it can't drift from the runtime's
    matchMedia. */
 @media (max-width:${MOBILE_MAX_WIDTH}) {
-  body { padding:1rem; }
-${gridCardRules("")}  /* Nav → horizontally-scrollable bar (bar) / inline stack (rail). The bar keeps
-     its normal top-of-flow position and scrolls sideways when the pages overflow;
-     an opt-in sticky bar stays pinned to the top via the desktop .pc-sticky rule
-     (top:0). A rail drops its fixed side column and flows inline. */
+  /* A long URL or key in text/prose wraps rather than widening the page. */
+  body { padding:1rem; overflow-wrap:anywhere; }
+${gridCardRules("")}  /* Nav → launcher cards (#484), for every variant. On the home page the grid is open in
+     the page flow; elsewhere it is a sheet behind the "Menu" button, and the secondary
+     items are always a sheet behind the hamburger. A rail drops its fixed side column. */
   .pc-layout { display:block; }
   .pc-rail-wrap { position:static; flex-basis:auto; width:auto; margin:0 0 1rem; }
-  .pc-rail .pc-nav-items { flex-direction:row; flex-wrap:wrap; }
-  .pc-bar { flex-wrap:nowrap; overflow-x:auto; }
-  .pc-bar.pc-sticky { position:sticky; }
-  .pc-bar .pc-nav-items { flex-wrap:nowrap; }
-  .pc-nav-link { white-space:nowrap; }
+  .pc-nav { display:block; }
+  .pc-nav .pc-nav-title { margin:0 0 .5rem; padding:0; }
+${navCardRules("  .pc-nav")}  .pc-nav-toggles { display:flex; gap:.5rem; }
+  .pc-nav-home .pc-nav-toggles { margin-bottom:.6rem; }
+  .pc-nav-toggle, .pc-back { min-height:44px; min-width:44px; padding:.5rem .9rem; border:1px solid var(--nano-edge); border-radius:.6rem; background:var(--nano-panel); color:var(--nano-text); font:inherit; font-weight:600; cursor:pointer; }
+  .pc-nav .pc-nav-sheet:not(.pc-nav-open) { display:none; }
+  .pc-nav .pc-nav-sheet.pc-nav-open { position:fixed; inset:auto 0 0 0; z-index:60; margin:0; padding:1rem; max-height:75vh; overflow-y:auto; overscroll-behavior:contain; background:var(--nano-app); border-top:1px solid var(--nano-edge-strong); box-shadow:0 -12px 40px rgba(0,0,0,.4); }
+  /* Sticky pins only the compact menu row, never an open card grid. The inline margins
+     match the narrow body padding, so the bar doesn't widen the page. */
+  .pc-bar.pc-sticky { margin-inline:-1rem; padding-inline:1rem; }
+  .pc-bar.pc-sticky.pc-nav-home, body[data-drill] .pc-bar.pc-sticky { position:static; }
+  /* Floating chrome scrolls away with the page and gets its own strip, so it never sits
+     over a card. Embedded, the console already shows the app title and docs (#484). */
+  .pc-apidocs, .pc-user { position:absolute; }
+  html:not([data-embedded]) body:not([data-drill]) .pc-apidocs ~ #page, body:not([data-drill]) .pc-user:not([hidden]) ~ #page { padding-top:2rem; }
+  html[data-embedded] .pc-nav .pc-nav-title, html[data-embedded] .pc-apidocs, body[data-drill] .pc-apidocs, body[data-drill] .pc-user { display:none; }
+  /* Drill-down: the back bar of a "#/<page>/<param>" route, and of a full-screen detail. */
+  .pc-drill-bar, .pc-detail-bar { display:block; position:sticky; top:0; z-index:30; margin:0 -1rem .75rem; padding:.5rem 1rem; background:var(--nano-app); border-bottom:1px solid var(--nano-edge); }
+  .pc-drill-bar { margin-top:-1rem; }
+  table.pc-grid tr.pc-detail-row:not([hidden]) { display:block; position:fixed; inset:0; z-index:50; margin:0; padding:0 1rem 1rem; border:0; border-radius:0; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain; background:var(--nano-app); }
+  table.pc-grid tr.pc-detail-row > td { display:block; max-width:none; padding:0; border:0; }
+  /* The whole card is the tap target: the row's real link/button stretches over it, and
+     every other control is lifted above so it stays independently tappable. */
+  table.pc-grid:where(:not(.pc-grid-table)) tr.pc-tappable { position:relative; isolation:isolate; cursor:pointer; }
+  table.pc-grid:where(:not(.pc-grid-table)) tr.pc-tappable:active { border-color:var(--nano-accent); }
+  table.pc-grid:where(:not(.pc-grid-table)) tr.pc-tappable .pc-stretch::after { content:""; position:absolute; inset:0; border-radius:.6rem; }
+  table.pc-grid:where(:not(.pc-grid-table)) tr.pc-tappable .pc-stretch:focus-visible::after { outline:2px solid var(--nano-accent); }
+  table.pc-grid:where(:not(.pc-grid-table)) tr.pc-tappable :is(a, button, input, select, textarea, summary, label):not(.pc-stretch) { position:relative; z-index:1; }
+  table.pc-grid a.pc-link:not(.pc-stretch) { padding-block:.5rem; }
+  table.pc-grid .pc-btn { min-height:44px; }
+  /* Child rows read as cards nested in their parent. */
+  .pc-child table.pc-grid tr:not(.pc-detail-row) { background:var(--nano-inset); border-left:3px solid var(--nano-accent); }
+  /* mobile.presentation:"table" — stays tabular and scrolls inside its own container. */
+  .pc-grid-scroll { overflow-x:auto; }
+  .pc-grid-scroll > table.pc-grid { width:max-content; min-width:100%; table-layout:auto; }
+  .pc-grid-scroll > table.pc-grid > tbody > tr:not(.pc-detail-row) > td { max-width:16rem; }
   .pc-tabs { overflow-x:auto; }
   /* Buttons / form actions go full-width single-column. */
   .pc-buttonrow .pc-btn, .pc-card .pc-btn { width:100%; }
@@ -1187,8 +1248,10 @@ ${gridCardRules("")}  /* Nav → horizontally-scrollable bar (bar) / inline stac
   .pc-modal-actions { flex-direction:column; }
   .pc-modal-actions .pc-btn { width:100%; }
 }
-/* App-wide card layout (nano-ide#572): the same card rules, at every width. */
-${gridCardRules('[data-grid-layout="cards"]')}`;
+/* App-wide card layout (nano-ide#572): the same card rules above the breakpoint too. Below
+   it the block above already applies, minus any grid that asked to stay a table there. */
+@media not all and (max-width:${MOBILE_MAX_WIDTH}) {
+${gridCardRules('[data-grid-layout="cards"]')}}`;
 
 // The schema-driven browser renderer (ADR 0042 §3). Plain ES module string served at
 // /app/runtime.js — it does NOT ship Craft.js (authoring is console-side only). It

@@ -45,6 +45,7 @@ export class FakeElement {
   setAttribute(k: string, v: unknown): void {
     this.attributes[k] = String(v);
     if (k === "class") this.className = String(v);
+    if (k === "hidden") this.hidden = true;
   }
   getAttribute(k: string): string | null {
     return k in this.attributes ? this.attributes[k] : null;
@@ -54,6 +55,31 @@ export class FakeElement {
   }
   removeEventListener(type: string, fn: (ev: unknown) => unknown): void {
     this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn);
+  }
+  readonly classList = {
+    contains: (c: string): boolean => this.className.split(/\s+/).includes(c),
+    add: (c: string): void => {
+      if (!this.classList.contains(c)) this.className = `${this.className} ${c}`.trim();
+    },
+    remove: (c: string): void => {
+      this.className = this.className.split(/\s+/).filter((x) => x !== c).join(" ");
+    },
+    toggle: (c: string): boolean => {
+      const on = !this.classList.contains(c);
+      if (on) this.classList.add(c);
+      else this.classList.remove(c);
+      return on;
+    },
+  };
+  /** Every descendant element, in document order. */
+  descendants(): FakeElement[] {
+    return this.children.flatMap((k) => (k instanceof FakeElement ? [k, ...k.descendants()] : []));
+  }
+  contains(node: unknown): boolean {
+    return node === this || this.descendants().some((d) => d === node);
+  }
+  focus(): void {
+    Reflect.set(document, "activeElement", this);
   }
   /** Total live listeners across every event type (a teardown-leak probe). */
   listenerCount(): number {

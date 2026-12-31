@@ -37,10 +37,24 @@ let NANO_EMBEDDED = false;
 
 // Single mobile breakpoint, interpolated from the same schema MOBILE_MAX_WIDTH
 // constant as the shell CSS @media so the JS mode-switch and the pure-CSS card flip can
-// never drift on where "narrow" begins (#268). Only Tier-2 (an optional
-// page-level 'mobile' layout variant) needs this JS switch — the dataGrid card
-// flip, nav collapse and button/form stacking are all pure CSS + data-label.
-function isNarrow() { return MOBILE_MQ.matches; }
+// never drift on where "narrow" begins (#268). The JS switch is for behaviour CSS
+// cannot express: the Tier-2 page-level 'mobile' layout variant, the back bar of a
+// drill-down route and the focus/seed rules of a full-screen row detail (#484). The
+// dataGrid card flip, nav cards and button/form stacking are pure CSS. False until
+// boot() has resolved the query (a renderer imported on its own is not narrow).
+function isNarrow() { return !!MOBILE_MQ && MOBILE_MQ.matches; }
+
+// ── Responsive presentation vocabulary (#484) ────────────────────────────
+// The values the page contract's presentation hints accept. The browser module can't
+// import @nanobpm/nano-app-schema at run time, so a test locks each of these to the
+// schema's exported constants. A missing or unknown value takes the default, so an
+// un-annotated page needs no change.
+/** @param {any} v @returns {"bar"|"rail"|"cards"} */
+function navVariant(v) { return v === "rail" || v === "cards" ? v : "bar"; }
+/** @param {any} item @returns {"primary"|"secondary"} */
+function navItemGroup(item) { return item && item.group === "secondary" ? "secondary" : "primary"; }
+/** @param {any} mobile a dataGrid's `props.mobile` @returns {"cards"|"table"} */
+function gridMobilePresentation(mobile) { return mobile && mobile.presentation === "table" ? "table" : "cards"; }
 
 // ── Multi-page routing (hash-based, reverse-proxy safe) ──────────────────
 // Pages are selected by the URL fragment (#/<page>) so navigation never hits
@@ -87,6 +101,39 @@ let PARAM = "";
 // bumped to; after its await it only touches the DOM if it is still the latest,
 // so a stale navigation/viewport render can't overwrite a newer one.
 let renderSeq = 0;
+
+// Position of the current route in this app's own run of history entries, kept in
+// history.state so it is exact across back/forward and a reload. An entry with no
+// stamp is new: it was pushed from the entry we were last on (or, on a fresh load,
+// opened directly, which makes it 0). Above 0 the previous entry is therefore always
+// one of ours, which is what lets the in-app Back control never leave the app (#484).
+let routeIdx = -1;
+/** Stamp the current history entry. Returns true when this is a newly pushed route. */
+function trackRoute() {
+  try {
+    const st = history.state;
+    if (st && typeof st.pcIdx === "number") { routeIdx = st.pcIdx; return false; }
+    routeIdx += 1;
+    history.replaceState({ ...(st || {}), pcIdx: routeIdx }, "");
+    return true;
+  } catch (e) {
+    // No usable history (or a sandbox refuses replaceState): treat every route as
+    // directly opened, so Back goes to the home page.
+    routeIdx = 0;
+    return false;
+  }
+}
+/** Leave a drill-down: the previous in-app page, else the home page. */
+function navigateBack() {
+  if (routeIdx > 0) history.back();
+  else location.hash = "#/" + encodeURIComponent(HOME);
+}
+/** The one back affordance, shared by drill-down routes and full-screen row details.
+ * @param {string} label accessible name
+ * @returns {any} */
+function backButton(label) {
+  return el("button", { class: "pc-back", type: "button", "aria-label": label }, "‹ Back");
+}
 
 // Per-render teardown. Each dataGrid registers its poll interval + pc:refresh
 // listener here; navigating to another page runs every disposer before the new
@@ -726,6 +773,8 @@ function pageHashHref(page, key) {
   return "#/" + encodeURIComponent(page) + "/" + encodeURIComponent(keyStr);
 }
 
+const EXPLORER_PATH = "/console/explorer";
+
 // SINGLE source of truth for a console process-explorer link. The grid link cell
 // (link kind "processExplorer") and the pipeline locus link (issue #347) both
 // route here so they can't drift on the href or the embedded-vs-standalone
@@ -744,7 +793,7 @@ function pageHashHref(page, key) {
 function explorerAnchor(label, key, cls) {
   const keyStr = key == null ? "" : String(key).trim();
   if (keyStr === "") return null;
-  const href = "/console/explorer?instance=" + encodeURIComponent(keyStr);
+  const href = EXPLORER_PATH + "?instance=" + encodeURIComponent(keyStr);
   return el("a", {
     class: cls,
     href,
@@ -967,6 +1016,58 @@ function mobileMoreCell(tr) {
     moreBtn.setAttribute("aria-expanded", String(open));
   });
   return el("td", { class: "pc-mcard-toggle" }, moreBtn);
+}
+
+/** First matching anchor inside a cell. @param {any} node
+ * @param {(href: string) => boolean} [accept] @returns {any} */
+function firstAnchor(node, accept) {
+  for (const kid of (node && node.children) || []) {
+    if (kid.tagName === "A" && (!accept || accept(String(kid.getAttribute("href") || "")))) return kid;
+    const found = firstAnchor(kid, accept);
+    if (found) return found;
+  }
+  return null;
+}
+// Pick the row's drill-in and make it the whole card's tap target (#484): the chosen
+// real <a>/<button> gets .pc-stretch, whose ::after the narrow CSS stretches over the
+// card, so native link semantics (new tab, long-press, keyboard) survive and there is no
+// second click handler to double-fire. Order: the link in the primary cell; else the
+// first in-app page / processExplorer link in the row; else the detail toggle. A column
+// hidden behind "More" is skipped (its link isn't rendered). A row with none of these is
+// left alone, so it doesn't look tappable. No-op visually outside the narrow card list.
+/** @param {any} tr @param {any[]} cells the column cells, in column order
+ * @param {string[]} roles @param {any} toggle the row's detail toggle, if any */
+function markRowTarget(tr, cells, roles, toggle) {
+  let target = null;
+  for (let i = 0; i < roles.length && !target; i++) {
+    if (roles[i] === "primary") target = firstAnchor(cells[i]);
+  }
+  for (let i = 0; i < roles.length && !target; i++) {
+    if (roles[i] === "hidden") continue;
+    target = firstAnchor(cells[i], (href) => href.startsWith("#/") || href.startsWith(EXPLORER_PATH + "?"));
+  }
+  target = target || toggle;
+  if (!target) return;
+  target.className += " pc-stretch";
+  tr.className = (tr.className ? tr.className + " " : "") + "pc-tappable";
+}
+
+// The back bar at the top of an opened row detail. Below the breakpoint the detail row is
+// presented full-screen purely by CSS (tr.pc-detail-row is position:fixed), so the node
+// never moves: the poll's reuse of it, and a row vanishing on refresh, need no special
+// handling and there is no scroll lock to leak. On desktop the bar is display:none and the
+// detail stays an inline expansion. `close` dismisses the detail and refocuses the row.
+/** @param {any} dtr @param {() => void} close @returns {any} */
+function detailBackBar(dtr, close) {
+  const back = backButton("Back to list");
+  back.addEventListener("click", /** @param {any} ev */ (ev) => { ev.stopPropagation(); close(); });
+  dtr.addEventListener("keydown", /** @param {KeyboardEvent} ev */ (ev) => {
+    if (ev.key !== "Escape" || !isNarrow()) return;
+    // Innermost only: a nested child-row detail closes without closing its parent.
+    ev.stopPropagation();
+    close();
+  });
+  return el("div", { class: "pc-detail-bar" }, back);
 }
 
 // Pipeline / stepper cell (issue #265) — a dataGrid column with kind:"pipeline"
@@ -2139,10 +2240,14 @@ function renderDataGrid(node) {
   // columns so table-layout:fixed stops splitting width equally; it must precede
   // <thead> in the table.
   const colgroup = buildColgroup(cols, hasExtra ? 1 : 0);
+  // mobile:{presentation:"table"} keeps this grid tabular below the breakpoint, scrolling
+  // inside its own container; anything else is the card list (#484).
+  const asTable = gridMobilePresentation(p.mobile) === "table";
+  const tableClass = asTable ? "pc-grid pc-grid-table" : "pc-grid";
   const table = colgroup
-    ? el("table", { class: "pc-grid" }, colgroup, thead, tbody)
-    : el("table", { class: "pc-grid" }, thead, tbody);
-  card.append(table);
+    ? el("table", { class: tableClass }, colgroup, thead, tbody)
+    : el("table", { class: tableClass }, thead, tbody);
+  card.append(asTable ? el("div", { class: "pc-grid-scroll" }, table) : table);
   const span = String((cols.length || 1) + (hasExtra ? 1 : 0));
 
   // Expansion state has to outlive the poll: refresh() rebuilds the whole tbody
@@ -2307,29 +2412,45 @@ function renderDataGrid(node) {
         // and aria-expanded stay in lock-step for assistive tech.
         /** @type {any} */
         let cdtr = null;
+        /** @type {any} */
+        let ctarget = null;
         if (chasExpand) {
           const crk = crowKeyOf(cr);
           const cskey = ckeyBase && crk != null ? ckeyBase + crk : null;
-          const collapsed = cskey ? readCollapsed(cskey, cdefaultCollapsed) : cdefaultCollapsed;
+          // On a narrow viewport an open detail covers the screen, so it only opens on a tap:
+          // the default/persisted state is an inline-expansion preference and is neither
+          // applied nor overwritten there.
+          const narrow = isNarrow();
+          const collapsed = narrow || (cskey ? readCollapsed(cskey, cdefaultCollapsed) : cdefaultCollapsed);
           const ctoggle = chevronToggle("Toggle row details");
           setChevronOpen(ctoggle, !collapsed);
           cells.push(el("td", { class: "pc-row-actions" }, ctoggle));
-          cdtr = el("tr", { hidden: collapsed ? "" : null }, el("td", { colspan: cspan }));
+          ctarget = ctoggle;
+          cdtr = el("tr", { class: "pc-detail-row", hidden: collapsed ? "" : null }, el("td", { colspan: cspan }));
           let built = false;
+          /** @type {any} */
+          let cbar = null;
           const build = () => {
             // Return the reload promise (don't swallow it) so buildDetailForm can
             // surface a failed re-fetch and re-enable its submit button instead of
             // leaving the operator stuck on a false "Sent".
-            if (!built) { built = true; cdtr.firstChild.append(detailPanel(cr, cdetail, () => load())); }
+            if (built) return;
+            built = true;
+            cbar = detailBackBar(cdtr, () => { setOpen(false); ctoggle.focus(); });
+            cdtr.firstChild.append(cbar, detailPanel(cr, cdetail, () => load()));
+          };
+          /** @param {boolean} open */
+          const setOpen = (open) => {
+            cdtr.hidden = !open;
+            setChevronOpen(ctoggle, open);
+            if (open) build();
+            if (cskey && !narrow) writeCollapsed(cskey, !open);
           };
           if (!collapsed) build();
           ctoggle.addEventListener("click", /** @param {MouseEvent} ev */ (ev) => {
             ev.stopPropagation();
-            const open = cdtr.hidden;
-            cdtr.hidden = !open;
-            setChevronOpen(ctoggle, open);
-            if (open) build();
-            if (cskey) writeCollapsed(cskey, !open);
+            setOpen(cdtr.hidden);
+            if (narrow && !cdtr.hidden) cbar.firstChild.focus();
           });
         }
         // Child grids classify columns into the same mobile roles (including
@@ -2337,6 +2458,7 @@ function renderDataGrid(node) {
         // toggle — without it a mobile:{priority:"hidden"} child column would be
         // permanently unreachable on a narrow viewport (#268).
         const ctr = el("tr", {}, ...cells);
+        markRowTarget(ctr, cells, croles, ctarget);
         if (chasHidden) ctr.append(mobileMoreCell(ctr));
         cbody.append(ctr);
         if (cdtr) cbody.append(cdtr);
@@ -2419,6 +2541,7 @@ function renderDataGrid(node) {
     // click against its own row) and shared with child grids via mobileMoreCell so
     // the reveal affordance and its aria state can't drift (#268).
     const tr = el("tr", {}, ...cells);
+    markRowTarget(tr, cells, roles, toggle);
     if (hasHidden) tr.append(mobileMoreCell(tr));
     tbody.append(tr);
     // When grouping, the caller collects every <tr> this row produced (the data
@@ -2431,24 +2554,34 @@ function renderDataGrid(node) {
       // the poll. A closed (or keyless) row always gets a fresh, lazily-built panel.
       let entry = key != null ? detailNodes.get(key) : null;
       if (!(isOpen && entry && entry.built)) {
-        const dtr = el("tr", { hidden: isOpen ? null : "" }, el("td", { colspan: span }));
-        entry = { dtr, built: false };
+        const dtr = el("tr", { class: "pc-detail-row", hidden: isOpen ? null : "" }, el("td", { colspan: span }));
+        entry = { dtr, built: false, bar: null, close: () => {} };
         if (key != null) detailNodes.set(key, entry);
-        if (isOpen) { entry.built = true; dtr.firstChild.append(detailPanel(row)); }
       }
       const dtr = entry.dtr;
+      const build = () => {
+        if (entry.built) return;
+        entry.built = true;
+        // Through entry.close: this node outlives the row it was opened from (the poll
+        // rebuilds the row), and back must act on the row that is on screen now.
+        entry.bar = detailBackBar(dtr, () => entry.close());
+        dtr.firstChild.append(entry.bar, detailPanel(row));
+      };
+      /** @param {boolean} open */
+      const setOpen = (open) => {
+        dtr.hidden = !open;
+        setChevronOpen(toggle, open);
+        if (open) build();
+        if (key == null) return;
+        if (open) expanded.add(key); else expanded.delete(key);
+      };
+      entry.close = () => { setOpen(false); toggle.focus(); };
+      if (isOpen) build();
       setChevronOpen(toggle, !dtr.hidden);
       toggle.addEventListener("click", /** @param {MouseEvent} ev */ (ev) => {
         ev.stopPropagation();
-        const open = dtr.hidden;
-        dtr.hidden = !open;
-        setChevronOpen(toggle, open);
-        if (open) {
-          if (key != null) expanded.add(key);
-          if (!entry.built) { entry.built = true; dtr.firstChild.append(detailPanel(row)); }
-        } else if (key != null) {
-          expanded.delete(key);
-        }
+        setOpen(dtr.hidden);
+        if (isNarrow() && !dtr.hidden) entry.bar.firstChild.focus();
       });
       tbody.append(dtr);
       if (sink) sink.push({ tr: dtr, isDetail: true, key });
@@ -2577,7 +2710,8 @@ function renderDataGrid(node) {
       const scrollSaved = [];
       for (const entry of detailNodes.values()) {
         if (!entry.built) continue;
-        for (const sc of entry.dtr.querySelectorAll("*")) {
+        // The row itself too: full-screen on a narrow viewport, it is the scroll container.
+        for (const sc of [entry.dtr, ...entry.dtr.querySelectorAll("*")]) {
           if (sc.scrollTop || sc.scrollLeft) scrollSaved.push([sc, sc.scrollTop, sc.scrollLeft]);
         }
       }
@@ -2614,9 +2748,14 @@ function renderDataGrid(node) {
   return card;
 }
 
-// A navigation node — a horizontal menu bar (variant "bar", default) or a
-// vertical side rail (variant "rail"). Each item links to one of three targets,
-// in precedence order:
+// A navigation node — a horizontal menu bar (variant "bar", default), a vertical side
+// rail (variant "rail") or a launcher grid of cards (variant "cards"). At or below the
+// mobile breakpoint every variant is the card grid (#484), from the same DOM: on the home
+// page the grid is open in the page flow; elsewhere it sits behind a compact "Menu"
+// disclosure so it doesn't push the content off screen. Items with group:"secondary"
+// follow the primary ones on desktop and move into a hamburger sheet on a phone. Each
+// item is ONE link (and one badge poller) at every width; only CSS moves it. Each item
+// links to one of three targets, in precedence order:
 //   1. { label, page }  → an in-app #/<page> hash link within THIS (pages)
 //      surface, highlighted when it's the current page.
 //   2. { label, path }  → a same-origin, same-tab link to another mounted
@@ -2748,42 +2887,121 @@ function applyNavBadge(link, pill, baseLabel, hideWhenZero, count) {
   pill.setAttribute("title", aria);
   link.setAttribute("aria-label", aria);
 }
-/** @param {HTMLElement} list
+let navSeq = 0;
+// A labelled button that opens one nav panel as a sheet on a narrow viewport. The button
+// is display:none on desktop, where the panel is always laid out and the open state means
+// nothing. Escape or a tap outside closes it and returns focus to the button; following a
+// link closes it too (a link to the current page causes no re-render that would). The
+// document listeners live only while the sheet is open, and are disposed on a page switch.
+/** @param {string} cls @param {string} glyph @param {string} text @param {string} label
+ * @param {any} panel @returns {any} */
+function navDisclosure(cls, glyph, text, label, panel) {
+  const id = "pc-nav-sheet-" + (++navSeq);
+  panel.setAttribute("id", id);
+  panel.className += " pc-nav-sheet";
+  const btn = el("button", {
+    class: "pc-nav-toggle " + cls, type: "button",
+    "aria-label": label, "aria-expanded": "false", "aria-controls": id,
+  }, el("span", { "aria-hidden": "true" }, glyph), " " + text);
+  let open = false;
+  /** @param {KeyboardEvent} ev */
+  const onKey = (ev) => { if (ev.key === "Escape") close(true); };
+  // Capture phase, and the tap is consumed: dismissing the sheet must not also follow
+  // whatever sits under the finger.
+  /** @param {any} ev */
+  const onOutside = (ev) => {
+    if (panel.contains(ev.target) || btn.contains(ev.target)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    close(true);
+  };
+  /** @param {boolean} refocus */
+  function close(refocus) {
+    if (!open) return;
+    open = false;
+    panel.classList.remove("pc-nav-open");
+    btn.setAttribute("aria-expanded", "false");
+    document.removeEventListener("keydown", onKey);
+    document.removeEventListener("click", onOutside, true);
+    const i = disposers.indexOf(dispose);
+    if (i !== -1) disposers.splice(i, 1);
+    if (refocus) btn.focus();
+  }
+  const dispose = () => close(false);
+  btn.addEventListener("click", () => {
+    if (open) { close(true); return; }
+    open = true;
+    panel.classList.add("pc-nav-open");
+    btn.setAttribute("aria-expanded", "true");
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("click", onOutside, true);
+    disposers.push(dispose);
+  });
+  panel.addEventListener("click", /** @param {any} ev */ (ev) => {
+    if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("a")) close(false);
+  });
+  return btn;
+}
+/** Fill a nav with its item links, split into the primary list and, when there are any,
+ * the secondary list with its hamburger.
+ * @param {any} nav
+ * @param {any} list
  * @param {any[]} items
  */
-function fillNav(list, items) {
+function fillNav(nav, list, items) {
   list.replaceChildren();
-  let n = 0;
+  const secondary = el("div", { class: "pc-nav-secondary" });
+  let n = 0, m = 0;
   for (const item of items || []) {
     if (!item || typeof item !== "object") continue;
     const a = navLink(item);
-    if (a) { list.append(a); n++; }
+    if (!a) continue;
+    if (navItemGroup(item) === "secondary") { secondary.append(a); m++; }
+    else { list.append(a); n++; }
   }
-  if (!n) list.append(el("span", { class: "pc-nav-empty" }, "No pages"));
+  if (!n && !m) list.append(el("span", { class: "pc-nav-empty" }, "No pages"));
+  /** @type {any[]} */
+  const parts = [];
+  // Only the app's home page shows the grid open; a drill-down on it does not.
+  const home = CURRENT === HOME && PARAM === "";
+  if (n && !home) parts.push(navDisclosure("pc-nav-menu", "▦", "Menu", "Menu: all pages", list));
+  if (m) parts.push(navDisclosure("pc-nav-more", "☰", "More", "More pages", secondary));
+  if (parts.length) nav.append(el("div", { class: "pc-nav-toggles" }, ...parts));
+  if (n || !m) nav.append(list);
+  if (m) nav.append(secondary);
 }
 /** @param {any} node */
 function renderNav(node) {
   const p = node.props || {};
-  const rail = p.variant === "rail";
+  const variant = navVariant(p.variant);
   // A bar nav can opt into staying pinned to the top of the viewport while the
   // page scrolls (sticky) — useful on the long, multi-section operator pages so
-  // the page switcher is always reachable. Rails are already full-height, so the
-  // flag only applies to the bar variant.
-  const barSticky = !rail && p.sticky === true;
+  // the page switcher is always reachable. Rails are already full-height and a
+  // card grid would cover the content, so the flag only applies to the bar variant
+  // (and, on a phone, only while the bar is the compact menu row — see the CSS).
+  const barSticky = variant === "bar" && p.sticky === true;
+  const cls = variant === "rail" ? "pc-nav pc-rail" : variant === "cards" ? "pc-nav pc-cards" : "pc-nav pc-bar";
   const nav = el("nav", {
-    class: (rail ? "pc-nav pc-rail" : "pc-nav pc-bar") + (barSticky ? " pc-sticky" : ""),
+    class: cls + (barSticky ? " pc-sticky" : ""),
+    // Named independently of the visible title, which is hidden when embedded (#484).
+    "aria-label": p.title != null && String(p.title).trim() !== "" ? String(p.title) : "Pages",
   });
+  if (CURRENT === HOME && PARAM === "") nav.className += " pc-nav-home";
   if (p.title != null) nav.append(el("div", { class: "pc-nav-title" }, String(p.title)));
   const list = el("div", { class: "pc-nav-items" });
-  nav.append(list);
   const items = p.items;
   if (Array.isArray(items)) {
-    fillNav(list, items);
+    fillNav(nav, list, items);
   } else {
     // "auto" (or unspecified): enumerate every page and link to each.
+    const seq = renderSeq;
     getJSON("/app/pages")
-      .then((res) => fillNav(list, (res.pages || []).map(/** @param {any} pg */ (pg) => ({ label: pg.title || pg.id, page: pg.id }))))
-      .catch(() => list.append(el("span", { class: "pc-nav-empty" }, "No pages")));
+      .then((res) => {
+        // A page switched away from must not start pollers its teardown already missed.
+        if (seq !== renderSeq) return;
+        fillNav(nav, list, (res.pages || []).map(/** @param {any} pg */ (pg) => ({ label: pg.title || pg.id, page: pg.id })));
+      })
+      .catch(() => nav.append(el("span", { class: "pc-nav-empty" }, "No pages")));
   }
   return nav;
 }
@@ -3246,6 +3464,29 @@ function applyPageWidth(body, doc) {
   body.dataset.pageWidth = own || body.dataset.pageWidthDefault || "narrow";
 }
 
+// On a narrow viewport a "#/<page>/<param>" route is a drill-down: a full-screen view
+// with a back bar pinned at the top (#484). body[data-drill] lets the CSS drop the
+// floating chrome and unpin the nav. Null on desktop and for a plain page.
+/** @param {boolean} fresh true when this route was just navigated to
+ * @returns {any} */
+function drillBar(fresh) {
+  const drill = PARAM !== "" && isNarrow();
+  if (document.body && document.body.dataset) {
+    if (drill) document.body.dataset.drill = "true";
+    else delete document.body.dataset.drill;
+  }
+  if (!drill) return null;
+  if (fresh) window.scrollTo(0, 0);
+  const back = backButton("Back");
+  back.addEventListener("click", () => {
+    // Once per view: a double tap must not step back twice and out of the app.
+    if (back.disabled) return;
+    back.disabled = true;
+    navigateBack();
+  });
+  return el("div", { class: "pc-drill-bar" }, back);
+}
+
 // Render the page named by the current hash route. A rail nav is lifted into a
 // left <aside> and the rest of the nodes flow into a content column; otherwise
 // (bar nav or none) nodes render in document order. Re-runs on every hashchange,
@@ -3256,6 +3497,7 @@ async function renderPage() {
   const route = parseRoute();
   CURRENT = route.page;
   PARAM = route.param;
+  const fresh = trackRoute();
   try {
     const doc = await getJSON("/app/pages/" + encodeURIComponent(CURRENT));
     if (mySeq !== renderSeq) return;
@@ -3263,17 +3505,20 @@ async function renderPage() {
     applyPageWidth(document.body, doc);
     const nodes = pickNodes(doc);
     const built = nodes.map((n) => ({ n, node: makeCollapsible(n, (/** @type {Record<string, Renderer>} */ (RENDERERS)[n.type] || (() => el("div")))(n)) }));
+    const bar = drillBar(fresh);
+    const lead = bar ? [bar] : [];
     const rail = built.find((b) => b.n.type === "nav" && b.n.props && b.n.props.variant === "rail");
     if (rail) {
       const col = el("div", { class: "pc-main-col" });
       for (const b of built) if (b !== rail) col.append(b.node);
-      root.replaceChildren(el("div", { class: "pc-layout" }, el("aside", { class: "pc-rail-wrap" }, rail.node), col));
+      root.replaceChildren(...lead, el("div", { class: "pc-layout" }, el("aside", { class: "pc-rail-wrap" }, rail.node), col));
     } else {
-      root.replaceChildren(...built.map((b) => b.node));
+      root.replaceChildren(...lead, ...built.map((b) => b.node));
     }
   } catch (e) {
     if (mySeq !== renderSeq) return;
-    root.replaceChildren(el("p", { class: "pc-msg err" }, "Failed to load page: " + String((e && e.message) || e)));
+    const bar = drillBar(fresh);
+    root.replaceChildren(...(bar ? [bar] : []), el("p", { class: "pc-msg err" }, "Failed to load page: " + String((e && e.message) || e)));
   }
 }
 // ── Bootstrap ─────────────────────────────────────────────────────────────
@@ -3287,12 +3532,14 @@ function boot() {
   CURRENT = currentPage();
   PARAM = parseRoute().param;
   NANO_EMBEDDED = computeEmbedded();
+  // Lets the narrow CSS drop the chrome the console already shows (#484).
+  if (NANO_EMBEDDED) document.documentElement.dataset.embedded = "true";
   installThemeBridge();
   installAppViewBridge();
   window.addEventListener("hashchange", renderPage);
   // Re-render when the viewport crosses the mobile breakpoint so a Tier-2 'mobile'
-  // variant swaps in/out on rotation or a window resize (the grid card flip, nav
-  // collapse and button stacking are pure CSS and need no re-render). teardown()
+  // variant and a drill-down's back bar swap in/out on rotation or a window resize (the
+  // grid card flip, nav cards and button stacking are pure CSS and need no re-render). teardown()
   // inside renderPage stops the outgoing page's grid polls first. Prefer the modern
   // addEventListener but fall back to the deprecated addListener so older Safari/iOS
   // (< 14), where MediaQueryList.addEventListener is unimplemented, still swaps the
@@ -3308,4 +3555,4 @@ function boot() {
 // renderer functions / RENDERERS registry can be imported directly.
 if (typeof document !== "undefined" && document.getElementById("page")) boot();
 
-export { VIEWER_TIMEZONE_HEADER, withViewerTimeZone, getJSON, RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, applyAppViewResize, autoSizeAppView, applyPageWidth, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen };
+export { VIEWER_TIMEZONE_HEADER, withViewerTimeZone, getJSON, RENDERERS, renderText, renderButton, renderProse, renderNav, renderAppView, relayAppViewMessage, applyAppViewResize, autoSizeAppView, applyPageWidth, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, buildDetailForm, buildEngineForm, evalDetailCondition, normalizeDetailOptions, chevronToggle, setChevronOpen, navVariant, navItemGroup, gridMobilePresentation };

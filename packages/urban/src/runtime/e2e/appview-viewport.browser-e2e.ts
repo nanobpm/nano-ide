@@ -68,11 +68,15 @@ const embed = (px: number) => `<!doctype html>
 <html><head><meta charset="utf-8"><style>html,body{margin:0}#box{height:${px}px;background:#345}</style></head>
 <body><div id="box"></div><script>window.addEventListener("error",(e)=>parent.__errors.push("embed: "+e.message))</script></body></html>`;
 
+const PIXEL_GIF = Buffer.from("R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==", "base64");
+
 const ROUTES: Record<string, [string, string]> = {
   "/": ["text/html", HOST_HTML],
   "/runtime.js": ["text/javascript", RUNTIME_SRC],
   "/embed-a.html": ["text/html", embed(200)],
   "/embed-b.html": ["text/html", embed(700)],
+  // Painted long before its `load`, which waits for the image the server holds back.
+  "/embed-slow.html": ["text/html", embed(700).replace("</body>", '<img src="./held.png" hidden></body>')],
   "/favicon.ico": ["image/x-icon", ""],
 };
 
@@ -80,9 +84,14 @@ let server: Server;
 let browser: Browser;
 let page: Page;
 const consoleErrors: string[] = [];
+let releaseHeldImage: (() => void) | undefined;
 
 before(async () => {
   server = createServer((req, res) => {
+    if (req.url === "/held.png") {
+      releaseHeldImage = () => res.writeHead(200, { "content-type": "image/gif" }).end(PIXEL_GIF);
+      return;
+    }
     const route = ROUTES[(req.url ?? "/").split("?")[0]];
     if (!route) {
       res.writeHead(404).end();
@@ -187,5 +196,20 @@ test("#702: in-frame navigation re-attaches and re-sizes (taller, then shorter)"
   // The re-attached observer still follows the new document.
   const grown = await sampled(`document.querySelector("iframe").contentDocument.getElementById("box").style.height = "450px"`, 450);
   assertNoFlicker(grown, 200, 450);
+  assert.deepEqual(await errors(), []);
+});
+
+test("in-frame navigation: a document that paints before its load is scrollable, never clipped", async () => {
+  await page.evaluate(`document.querySelector("iframe").contentWindow.location.href = "./embed-slow.html"`);
+  await page.waitForFunction(
+    `(() => { const f = document.querySelector("iframe"); return f.contentWindow.location.pathname === "/embed-slow.html" && f.contentDocument.readyState !== "loading"; })()`,
+  );
+  const loading = await page.evaluate(
+    `(() => { const f = document.querySelector("iframe"); const d = f.contentDocument.documentElement; return JSON.stringify([f.contentDocument.readyState, d.scrollHeight > d.clientHeight, f.getAttribute("scrolling")]); })()`,
+  );
+  assert.equal(loading, JSON.stringify(["interactive", true, "auto"]), "overflows while loading, so it keeps the inner scrollbar");
+  while (!releaseHeldImage) await new Promise((r) => setTimeout(r, 10));
+  releaseHeldImage();
+  await settleAt(700);
   assert.deepEqual(await errors(), []);
 });

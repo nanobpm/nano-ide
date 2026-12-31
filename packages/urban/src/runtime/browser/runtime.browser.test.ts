@@ -6,9 +6,17 @@
 // a real import, and adds the first true renderer-level unit coverage.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import {
+  DATA_GRID_MOBILE_PRESENTATION_DEFAULT,
+  DATA_GRID_MOBILE_PRESENTATIONS,
+  NAV_ITEM_GROUP_DEFAULT,
+  NAV_ITEM_GROUPS,
+  NAV_VARIANTS,
+} from "@nanobpm/nano-app-schema";
 import { PAGE_NODE_TYPES } from "../core/page-nodes.ts";
 import { VIEWER_TIMEZONE_HEADER } from "../core/timezone.ts";
-import { VIEWER_TIMEZONE_HEADER as BROWSER_TZ_HEADER, withViewerTimeZone, getJSON, RENDERERS, renderText, renderAppView, relayAppViewMessage, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell } from "./runtime.browser.js";
+import { VIEWER_TIMEZONE_HEADER as BROWSER_TZ_HEADER, withViewerTimeZone, getJSON, RENDERERS, renderText, renderAppView, relayAppViewMessage, navLink, sameOriginPath, wireNavBadge, applyNavBadge, teardown, fmtCellValue, gridCell, renderNav, navVariant, navItemGroup, gridMobilePresentation } from "./runtime.browser.js";
+import { FakeElement as DomElement } from "./fake-dom.test-utils.ts";
 
 // ── Minimal fake DOM ────────────────────────────────────────────────────────
 // Just enough of the Element/Document surface that el()/renderText touch:
@@ -733,4 +741,201 @@ test("#705: getJSON (every datasource read) sends the viewer timezone header", a
   await getJSON("https://example.com/app/data/app/tasks");
   assert.equal(sent.length, 1);
   assert.equal(sent[0].get(VIEWER_TIMEZONE_HEADER), new Intl.DateTimeFormat().resolvedOptions().timeZone);
+});
+
+// ── nano-ide#484: mobile nav cards, card tap targets, full-screen row detail ─────────────────
+// Presentation (what is a card, what is full-screen) is CSS and is asserted in a real browser by
+// e2e/mobile-nav.browser-e2e.ts; these cover the DOM and behaviour that CSS relies on.
+
+/** A document with working listeners, and a fetch that answers a grid's rows / a badge's count. */
+function installLiveDom(t: { after(fn: () => void): void }, rows: () => unknown[] = () => []) {
+  const doc = new DomElement("#document");
+  Reflect.set(doc, "createElement", (tag: string) => new DomElement(tag));
+  Reflect.set(doc, "getElementById", () => null);
+  const priorDoc = Reflect.getOwnPropertyDescriptor(globalThis, "document");
+  Reflect.set(globalThis, "document", doc);
+  const priorFetch = globalThis.fetch;
+  let fetches = 0;
+  globalThis.fetch = async () => {
+    fetches++;
+    return new Response(JSON.stringify({ rows: rows(), count: rows().length }), { headers: { "content-type": "application/json" } });
+  };
+  t.after(() => {
+    teardown();
+    globalThis.fetch = priorFetch;
+    if (priorDoc) Reflect.defineProperty(globalThis, "document", priorDoc);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  return { doc, fetches: () => fetches };
+}
+function dom(node: unknown): InstanceType<typeof DomElement> {
+  if (!(node instanceof DomElement)) throw new Error("expected a fake element");
+  return node;
+}
+const byClass = (root: InstanceType<typeof DomElement>, cls: string) => root.descendants().filter((n) => n.classList.contains(cls));
+async function until(what: string, ok: () => boolean): Promise<void> {
+  for (let i = 0; i < 1000; i++) {
+    if (ok()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`never happened: ${what}`);
+}
+
+test("#484: the accepted presentation values are exactly the schema's vocabulary", () => {
+  assert.deepEqual(NAV_VARIANTS.map((v) => navVariant(v)), [...NAV_VARIANTS]);
+  assert.deepEqual(NAV_ITEM_GROUPS.map((group) => navItemGroup({ group })), [...NAV_ITEM_GROUPS]);
+  assert.deepEqual(
+    DATA_GRID_MOBILE_PRESENTATIONS.map((presentation) => gridMobilePresentation({ presentation })),
+    [...DATA_GRID_MOBILE_PRESENTATIONS],
+  );
+  for (const bad of [undefined, null, "nope", 1]) {
+    assert.equal(navVariant(bad), "bar");
+    assert.equal(navItemGroup({ group: bad }), NAV_ITEM_GROUP_DEFAULT);
+    assert.equal(gridMobilePresentation({ presentation: bad }), DATA_GRID_MOBILE_PRESENTATION_DEFAULT);
+  }
+  assert.equal(gridMobilePresentation(undefined), DATA_GRID_MOBILE_PRESENTATION_DEFAULT);
+});
+
+test("#484: a nav without secondary items has no hamburger; each variant keeps its class", (t) => {
+  installLiveDom(t);
+  const items = [{ label: "A", page: "a" }, { label: "B", page: "b", group: "unknown" }];
+  for (const [variant, cls] of [["bar", "pc-bar"], ["rail", "pc-rail"], ["cards", "pc-cards"], ["x", "pc-bar"]]) {
+    const nav = dom(renderNav({ props: { variant, title: "App", items, sticky: true } }));
+    assert.ok(nav.classList.contains(cls), variant);
+    assert.equal(nav.classList.contains("pc-sticky"), cls === "pc-bar", "only a bar is sticky");
+    assert.equal(nav.getAttribute("aria-label"), "App");
+    assert.equal(byClass(nav, "pc-nav-more").length, 0);
+    assert.equal(byClass(nav, "pc-nav-secondary").length, 0);
+    assert.equal(byClass(byClass(nav, "pc-nav-items")[0], "pc-nav-link").length, 2);
+  }
+});
+
+test("#484: a secondary item is one link with one badge poller, in the hamburger's sheet", async (t) => {
+  const live = installLiveDom(t, () => [{}, {}]);
+  const nav = dom(renderNav({
+    props: {
+      items: [
+        { label: "A", page: "a" },
+        { label: "Tasks", page: "tasks", icon: "!", group: "secondary", badge: { source: "app", table: "t" } },
+      ],
+    },
+  }));
+  assert.equal(byClass(nav, "pc-nav-link").length, 2);
+  const [link] = byClass(byClass(nav, "pc-nav-secondary")[0], "pc-nav-link");
+  await until("the badge count", () => link.getAttribute("aria-label") === "Tasks (2 open)");
+  assert.equal(byClass(link, "pc-nav-icon").length, 1);
+  assert.equal(live.fetches(), 1);
+});
+
+test("#484: the sheet closes on Escape and outside tap with focus return, and leaks no listener", async (t) => {
+  const { doc } = installLiveDom(t);
+  const nav = dom(renderNav({ props: { items: [{ label: "A", page: "a" }, { label: "B", page: "b", group: "secondary" }] } }));
+  const [btn] = byClass(nav, "pc-nav-more");
+  const [panel] = byClass(nav, "pc-nav-secondary");
+  assert.equal(btn.getAttribute("aria-label"), "More pages");
+  assert.equal(btn.getAttribute("aria-controls"), panel.getAttribute("id"));
+  const isOpen = () => panel.classList.contains("pc-nav-open");
+  const state = () => [isOpen(), btn.getAttribute("aria-expanded"), doc.listenerCount()];
+  const closed = [false, "false", 0];
+
+  assert.deepEqual(state(), closed);
+  await btn.fire("click");
+  assert.deepEqual(state(), [true, "true", 2]);
+  await doc.fire("keydown", { key: "a" });
+  assert.equal(isOpen(), true);
+  await doc.fire("keydown", { key: "Escape" });
+  assert.deepEqual(state(), closed);
+  assert.equal(Reflect.get(doc, "activeElement"), btn);
+
+  await btn.fire("click");
+  let consumed = 0;
+  const tap = (target: unknown) => ({ target, preventDefault: () => consumed++, stopPropagation: () => consumed++ });
+  await doc.fire("click", tap(panel.children[0]));
+  assert.deepEqual([isOpen(), consumed], [true, 0], "a tap inside is left alone");
+  await doc.fire("click", tap(new DomElement("a")));
+  assert.deepEqual(state(), closed);
+  assert.equal(consumed, 2, "the outside tap does not also activate what is under it");
+
+  await btn.fire("click");
+  const [link] = byClass(panel, "pc-nav-link");
+  link.focus();
+  await panel.fire("click", { target: { closest: () => link } });
+  assert.deepEqual(state(), closed);
+  assert.equal(Reflect.get(doc, "activeElement"), btn, "following a link must not leave focus on a hidden link");
+
+  await btn.fire("click");
+  for (const [shiftKey, expected] of [[false, link], [false, btn], [true, link], [true, btn]]) {
+    await doc.fire("keydown", { key: "Tab", shiftKey, preventDefault() {} });
+    assert.equal(Reflect.get(doc, "activeElement"), expected, "Tab stays with the button and its sheet");
+  }
+  await btn.fire("click");
+
+  await btn.fire("click");
+  teardown();
+  assert.deepEqual(state(), closed, "a page switch drops the document listeners");
+});
+
+const EXPLORER = { kind: "processExplorer", keyField: "pk" };
+const PAGE_LINK = { kind: "page", page: "epic", keyField: "id" };
+async function renderGrid(t: { after(fn: () => void): void }, props: Record<string, unknown>) {
+  installLiveDom(t, () => [{ id: "7", name: "Seven", phase: "build", pk: "a/b" }]);
+  const card = dom(RENDERERS.dataGrid({ type: "dataGrid", props: { rowKey: "id", data: { source: "app", table: "t" }, ...props } }));
+  const tbody = card.descendants().find((n) => n.tagName === "TBODY");
+  assert.ok(tbody);
+  await until("the grid's row", () => tbody.textContent.includes("Seven"));
+  const rows = tbody.children.filter((n) => n instanceof DomElement);
+  return { card, row: dom(rows[0]), detail: rows[1] };
+}
+
+test("#484: a card's one tap target is the primary link, else the first in-app link, else the toggle", async (t) => {
+  const detail = { fields: [{ field: "phase" }] };
+  const locus = { field: "phase", kind: "pipeline", activeField: "phase", stages: [{ key: "build", label: "Build" }], locus: { field: "pk", link: { kind: "processExplorer" } } };
+  const explorerHref = "/console/explorer?instance=a%2Fb";
+  const cases: [string, Record<string, unknown>, string | null][] = [
+    ["primary page link wins over an explorer link", { columns: [{ field: "name", link: PAGE_LINK }, { field: "phase", link: EXPLORER }], detail }, "#/epic/7"],
+    ["explorer link in the primary cell", { columns: [{ field: "name", link: EXPLORER }] }, explorerHref],
+    ["explorer link in another cell", { columns: [{ field: "name" }, { field: "phase", link: EXPLORER }], detail }, explorerHref],
+    ["pipeline locus link", { columns: [{ field: "name" }, locus] }, explorerHref],
+    ["a link hidden behind More is not the target", { columns: [{ field: "name" }, { field: "phase", link: EXPLORER, mobile: { priority: "hidden" } }] }, null],
+    ["no drill-in", { columns: [{ field: "name" }] }, null],
+  ];
+  for (const [what, props, href] of cases) {
+    await t.test(what, async (t) => {
+      const { row } = await renderGrid(t, props);
+      const targets = byClass(row, "pc-stretch");
+      assert.deepEqual(targets.map((n) => n.getAttribute("href")), href === null ? [] : [href]);
+      assert.equal(row.classList.contains("pc-tappable"), href !== null);
+      if (href === explorerHref) assert.equal(targets[0].getAttribute("target"), "_blank");
+    });
+  }
+  await t.test("detail toggle", async (t) => {
+    const { row } = await renderGrid(t, { columns: [{ field: "name" }], detail });
+    assert.deepEqual(byClass(row, "pc-stretch").map((n) => n.classList.contains("pc-chevron")), [true]);
+  });
+});
+
+test("#484: the back button of an opened detail closes it and returns focus to the row", async (t) => {
+  const { row, detail } = await renderGrid(t, { columns: [{ field: "name" }], detail: { fields: [{ field: "phase" }] } });
+  const dtr = dom(detail);
+  assert.ok(dtr.classList.contains("pc-detail-row"));
+  assert.equal(dtr.hidden, true);
+  const [toggle] = byClass(row, "pc-chevron");
+  await toggle.fire("click");
+  assert.equal(dtr.hidden, false);
+  const [back] = byClass(dtr, "pc-back");
+  assert.equal(back.getAttribute("aria-label"), "Back to list");
+  await back.fire("click");
+  assert.equal(dtr.hidden, true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(Reflect.get(document, "activeElement"), toggle);
+});
+
+test('#484: only mobile.presentation "table" marks a grid and wraps it in a scroll container', async (t) => {
+  for (const [presentation, expected] of [["table", 1], ["cards", 0], ["nope", 0], [undefined, 0]]) {
+    await t.test(String(presentation), async (t) => {
+      const { card } = await renderGrid(t, { columns: [{ field: "name" }], mobile: { presentation } });
+      assert.equal(byClass(card, "pc-grid-table").length, expected);
+      assert.equal(byClass(card, "pc-grid-scroll").length, expected);
+    });
+  }
 });

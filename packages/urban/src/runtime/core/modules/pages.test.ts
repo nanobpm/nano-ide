@@ -16,6 +16,11 @@ function mobileMedia(html: string): string {
   return start < 0 ? "" : (html.slice(start).match(/^[\s\S]*?\n\}/) ?? [""])[0];
 }
 
+/** The narrow card rules exempt a grid that asked to stay a table (#484); drop the exemption to
+ * compare them with the plain rules. */
+const NOT_TABLE = ":where(:not(.pc-grid-table))";
+const unexempt = (css: string): string => css.replaceAll(NOT_TABLE, "");
+
 function req(
   method: string,
   path: string,
@@ -513,7 +518,7 @@ test("renderer emits a <colgroup> sizing columns by width/weight (#257)", async 
   assert.match(js, /if \(!hasExplicitWidth\(c\) && typeof c\.weight === "number" && c\.weight > 0\) weightTotal \+= c\.weight;/);
   assert.match(js, /function colWidthPct\(width\)/);
   // The colgroup precedes <thead> in the table, and only when sizing is present.
-  assert.match(js, /\? el\("table", \{ class: "pc-grid" \}, colgroup, thead, tbody\)/);
+  assert.match(js, /\? el\("table", \{ class: tableClass \}, colgroup, thead, tbody\)/);
 });
 
 test("the shell styles the subtitle line muted and the truncate clamp to one line (#257)", async () => {
@@ -544,7 +549,8 @@ test("renderer wires a column's processExplorer link to the console explorer", a
   // opens in a new tab with a hardened rel.
   assert.match(js, /col\.link && col\.link\.kind === "processExplorer" && col\.link\.keyField/);
   assert.match(js, /String\(key\)\.trim\(\)/);
-  assert.match(js, /"\/console\/explorer\?instance="\s*\+\s*encodeURIComponent\(keyStr\)/);
+  assert.match(js, /const EXPLORER_PATH = "\/console\/explorer";/);
+  assert.match(js, /EXPLORER_PATH \+ "\?instance="\s*\+\s*encodeURIComponent\(keyStr\)/);
   assert.match(js, /target:\s*"_blank"/);
   assert.match(js, /rel:\s*"noopener noreferrer"/);
   // Embedded in the console, a plain click routes the host explorer in place via
@@ -633,8 +639,8 @@ test("renderer supports an opt-in sticky nav bar", async () => {
   const res = await dispatch("GET", "/app/runtime.js");
   const js = res.body ?? "";
   const css = (await dispatch("GET", "/")).body ?? "";
-  // A bar nav with { sticky: true } gets the pc-sticky class (rails are excluded).
-  assert.match(js, /const barSticky = !rail && p\.sticky === true/);
+  // A bar nav with { sticky: true } gets the pc-sticky class (rails and card grids are excluded).
+  assert.match(js, /const barSticky = variant === "bar" && p\.sticky === true/);
   assert.match(js, /\(barSticky \? " pc-sticky" : ""\)/);
   // The CSS pins it to the viewport top with a solid background.
   assert.match(css, /\.pc-bar\.pc-sticky \{[^}]*position:sticky[^}]*top:0/);
@@ -893,8 +899,9 @@ test("the renderer ships a nav node (menu bar / rail) with in-app + external lin
   // nav is a first-class node type.
   assert.match(js, /nav: renderNav/);
   assert.match(js, /function renderNav\(node\)/);
-  // "rail" variant renders a side rail; anything else is a horizontal bar.
-  assert.match(js, /p\.variant === "rail"/);
+  // "rail" renders a side rail, "cards" a card grid; anything else is a horizontal bar.
+  assert.match(js, /const variant = navVariant\(p\.variant\)/);
+  assert.match(js, /"pc-nav pc-cards"/);
   assert.match(js, /"pc-nav pc-rail"/);
   assert.match(js, /"pc-nav pc-bar"/);
   // A page item becomes an in-app hash link, active-highlighted on the current page.
@@ -1298,7 +1305,7 @@ test("the shell ships a mobile @media block that flips a dataGrid into a card li
   // reflows every app for a phone. The dense dataGrid — the one primitive CSS
   // alone can't reflow — flips from a wide <table> to a stacked card list purely
   // from the per-cell data-label the renderer stamps on (no JS branching).
-  const media = mobileMedia(html);
+  const media = unexempt(mobileMedia(html));
   assert.ok(media, "a (max-width) media block must be present");
   // thead hidden, rows/cells become blocks (the card flip).
   assert.match(media, /table\.pc-grid colgroup, table\.pc-grid thead \{ display:none; \}/);
@@ -1316,18 +1323,31 @@ test("the shell ships a mobile @media block that flips a dataGrid into a card li
   assert.match(media, /tr\.pc-open td\.pc-mcell-hidden \{ display:flex; \}/);
 });
 
-test("the shell mobile block collapses the nav and stacks buttons/form actions (#268)", async () => {
+test("the shell mobile block turns the nav into cards and stacks buttons/form actions (#268, #484)", async () => {
   const res = await dispatch("GET", "/");
   const html = res.body ?? "";
   const media = mobileMedia(html);
-  // nav → scrollable bottom-ish bar (bar) / inline stack (rail); buttons and
-  // modal/form actions go full-width single column; text reflows on its own.
-  assert.match(media, /\.pc-bar \{ flex-wrap:nowrap; overflow-x:auto; \}/);
-  assert.match(media, /\.pc-rail \.pc-nav-items \{ flex-direction:row/);
+  const desktop = html.slice(0, html.indexOf(media));
+  // Every nav variant becomes the launcher card grid; nothing scrolls sideways any more.
+  assert.match(media, /\.pc-nav \.pc-nav-items, \s*\.pc-nav \.pc-nav-secondary \{ display:grid/);
+  assert.doesNotMatch(media, /\.pc-bar[^{]*\{[^}]*overflow-x:auto/);
+  // The same card rules apply to variant:"cards" at every width.
+  assert.match(desktop, /\n\.pc-cards \.pc-nav-items, \.pc-cards \.pc-nav-secondary \{ display:grid/);
+  // Sticky pins the compact menu row only: never the open home grid, never in a drill-down.
+  assert.match(media, /\.pc-bar\.pc-sticky\.pc-nav-home, body\[data-drill\] \.pc-bar\.pc-sticky \{ position:static; \}/);
+  // Desktop: bar and rail keep their layout and the narrow-only controls don't exist.
+  assert.match(desktop, /\.pc-bar \.pc-nav-items, \.pc-bar \.pc-nav-secondary \{ display:flex; gap:\.25rem; flex-wrap:wrap; \}/);
+  assert.match(desktop, /\.pc-rail \.pc-nav-items, \.pc-rail \.pc-nav-secondary \{ display:flex; flex-direction:column/);
+  assert.match(desktop, /\.pc-nav-toggles, \.pc-detail-bar \{ display:none; \}/);
   assert.match(media, /\.pc-buttonrow \.pc-btn, \.pc-card \.pc-btn \{ width:100%; \}/);
   assert.match(media, /\.pc-modal-actions \{ flex-direction:column; \}/);
   // Row actions stack full-width under the card body.
   assert.match(media, /td\.pc-row-actions \{ display:flex/);
+  // A stretched tap target exists on narrow card lists only.
+  assert.match(media, /tr\.pc-tappable \.pc-stretch::after \{ content:""; position:absolute; inset:0/);
+  assert.equal(html.split(".pc-stretch::after {").length, 2, "only the mobile block stretches");
+  // Embedded, the duplicated title and docs badge go; standalone keeps them.
+  assert.match(media, /html\[data-embedded\] \.pc-nav \.pc-nav-title, html\[data-embedded\] \.pc-apidocs/);
   // The per-row "More" toggle is base-hidden (outside the media block) so a grid
   // with hidden-column hints renders unchanged on desktop, shown only on mobile.
   assert.match(html, /\.pc-mcard-toggle \{ display:none; \}/);
@@ -1435,7 +1455,7 @@ test("child grids support per-row detail expansion, collapsed by default (#332)"
   // answering it re-fetches only this child grid (load()), not the whole page (#333).
   assert.match(js, /const ctoggle = chevronToggle\("Toggle row details"\);\s*setChevronOpen\(ctoggle, !collapsed\);/);
   assert.match(js, /cells\.push\(el\("td", \{ class: "pc-row-actions" \}, ctoggle\)\);/);
-  assert.match(js, /cdtr\.firstChild\.append\(detailPanel\(cr, cdetail, \(\) => load\(\)\)\)/);
+  assert.match(js, /cdtr\.firstChild\.append\(cbar, detailPanel\(cr, cdetail, \(\) => load\(\)\)\)/);
   // Rows are collapsed by default; detail.defaultCollapsed/detail.collapsed (both
   // defaulting to true) seed the initial state.
   assert.match(js, /cdetail\.defaultCollapsed != null/);
@@ -1458,7 +1478,7 @@ test("child-grid per-row collapse state is persisted across the refresh poll (#3
   // reload.
   assert.match(js, /const cskey = ckeyBase && crk != null \? ckeyBase \+ crk : null;/);
   assert.match(js, /readCollapsed\(cskey, cdefaultCollapsed\)/);
-  assert.match(js, /if \(cskey\) writeCollapsed\(cskey, !open\);/);
+  assert.match(js, /if \(cskey && !narrow\) writeCollapsed\(cskey, !open\);/);
   assert.match(js, /"pc:collapsed:" \+ CURRENT \+ ":" \+ cnodeId \+ ":" \+ cchildId/);
 });
 
@@ -1649,7 +1669,8 @@ test("pipeline locus supports a processExplorer link routing to the console expl
   // the SAME single-source explorerAnchor builder the grid link cell uses, so the
   // href and the embedded-in-place / standalone-new-tab navigation can't drift.
   assert.match(js, /function explorerAnchor\(label, key, cls\)/);
-  assert.match(js, /"\/console\/explorer\?instance="\s*\+\s*encodeURIComponent\(keyStr\)/);
+  assert.match(js, /const EXPLORER_PATH = "\/console\/explorer";/);
+  assert.match(js, /EXPLORER_PATH \+ "\?instance="\s*\+\s*encodeURIComponent\(keyStr\)/);
   assert.match(js, /hostNavigate\("processExplorer",\s*\{\s*instance:\s*keyStr\s*\}\)/);
   // The pipeline locus branches to it on the processExplorer kind, reusing the
   // .pc-pipe-label class; the grid link cell routes through the same builder.
@@ -2194,7 +2215,8 @@ test("#572: the default (and \"auto\") keep today's table-on-desktop layout", as
 
 test("#572: the always-cards rules are DERIVED from the mobile card rules — identical, just scoped", async () => {
   const html = (await shellFor("cards")).body ?? "";
-  const media = mobileMedia(html);
+  // Only the card rules: they end where the nav rules start.
+  const media = unexempt(mobileMedia(html).split("/* Nav → launcher cards")[0]);
   const gridRules = (css: string) =>
     css
       .split("\n")
@@ -2205,6 +2227,14 @@ test("#572: the always-cards rules are DERIVED from the mobile card rules — id
   const scoped = gridRules(html).filter((l) => l.startsWith('[data-grid-layout="cards"]'));
   const unscoped = scoped.map((l) => l.replace(/\[data-grid-layout="cards"\] /g, ""));
   assert.deepEqual(unscoped, mobile, "every card rule appears once, scoped to the cards layout, byte-identical");
+  // Above the breakpoint only: below it a mobile.presentation:"table" grid must win (#484).
+  assert.match(html, new RegExp(`@media not all and \\(max-width:${MOBILE_MAX_WIDTH}\\) \\{\\s*\\[data-grid-layout="cards"\\]`));
+  // display:block on every <tr> must not un-hide a collapsed detail row.
+  assert.ok(mobile.includes("table.pc-grid tr[hidden] { display:none; }"));
+  // Every narrow rule carries the exemption, so none leaks onto a table-presented grid.
+  for (const l of gridRules(mobileMedia(html).split("/* Nav → launcher cards")[0])) {
+    for (const sel of l.slice(0, l.indexOf("{")).split(",")) assert.ok(sel.trim().startsWith(`table.pc-grid${NOT_TABLE}`), sel);
+  }
   // Every selector in a comma list is scoped, so no rule leaks onto the "auto" layout.
   for (const l of scoped) {
     const selectors = l.slice(0, l.indexOf("{")).split(",");

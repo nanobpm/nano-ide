@@ -939,6 +939,9 @@ ${scope} .pc-nav-badge { margin-left:auto; flex:0 0 auto; }
 `;
 }
 
+/** A row detail that is on screen: open, and not inside anything hidden. */
+const OPEN_DETAIL = "tr.pc-detail-row:not([hidden], [hidden] *)";
+
 // The single mobile breakpoint (max-width) for the urban responsive primitive
 // (#268), owned by `@nanobpm/nano-app-schema` so every host of the page contract
 // agrees on where "narrow" begins. It is interpolated into the shell CSS `@media`
@@ -1226,6 +1229,12 @@ ${navCardRules("  .pc-nav")}  .pc-nav-toggles { display:flex; gap:.5rem; }
   .pc-drill-bar { margin-top:-1rem; }
   table.pc-grid tr.pc-detail-row:not([hidden]) { display:block; position:fixed; inset:0; z-index:50; margin:0; padding:0 1rem 1rem; border:0; border-radius:0; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain; background:var(--nano-app); }
   table.pc-grid tr.pc-detail-row > td { display:block; max-width:none; padding:0; border:0; }
+  /* What an open detail covers is also out of the tab order and the accessibility tree: the
+     page chrome, and a detail with another one open inside it. A detail inside something
+     hidden (a collapsed group) covers nothing. Being CSS, this ends with the detail, however
+     it goes. */
+  body:has(${OPEN_DETAIL}) :is(#page, .pc-apidocs, .pc-user), ${OPEN_DETAIL}:has(${OPEN_DETAIL}) { visibility:hidden; }
+  ${OPEN_DETAIL}:not(:has(${OPEN_DETAIL})) { visibility:visible; }
   /* The whole card is the tap target: the row's real link/button stretches over it, and
      every other control is lifted above so it stays independently tappable. */
   table.pc-grid:where(:not(.pc-grid-table)) tr.pc-tappable { position:relative; isolation:isolate; cursor:pointer; }

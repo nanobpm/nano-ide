@@ -1070,6 +1070,22 @@ function detailBackBar(dtr, close) {
   return el("div", { class: "pc-detail-bar" }, back);
 }
 
+// Replace a grid's rows. While a detail is full-screen the narrow CSS hides everything it
+// covers, so focus can only be in that detail; if the swap dismisses it (its row went away
+// or moved into a collapsed group), focus would drop to <body>, so hand it to `home`.
+/** @param {any} tbody @param {any} home @param {() => void} swap */
+function swapRows(tbody, home, swap) {
+  const covered = () => isNarrow()
+    && Array.from(tbody.children).some((tr) => tr.classList.contains("pc-detail-row") && !tr.hidden);
+  const wasCovered = covered();
+  swap();
+  if (!wasCovered || covered()) return;
+  const active = document.activeElement;
+  if (active && active !== document.body) return;
+  home.setAttribute("tabindex", "-1");
+  home.focus({ preventScroll: true });
+}
+
 // Pipeline / stepper cell (issue #265) — a dataGrid column with kind:"pipeline"
 // renders a per-row, multi-stage horizontal progress track. It is RENDER-ONLY:
 // stage state is read straight from the row fields the app supplies; no
@@ -2380,6 +2396,10 @@ function renderDataGrid(node) {
       /** @type {{ rows: Array<Record<string, any>> }} */
       const { rows } = await getJSON(dataUrl(cg.source || "app", cg.table,
         [{ field: cg.childField, eq: row[cg.parentField] }], cg.orderBy));
+      swapRows(cbody, wrap, () => paint(rows));
+    }
+    /** @param {Array<Record<string, any>>} rows */
+    function paint(rows) {
       cbody.replaceChildren();
       if (!rows.length) {
         cbody.append(el("tr", {}, el("td", { colspan: cspan }, "None")));
@@ -2715,9 +2735,11 @@ function renderDataGrid(node) {
           if (sc.scrollTop || sc.scrollLeft) scrollSaved.push([sc, sc.scrollTop, sc.scrollLeft]);
         }
       }
-      tbody.replaceChildren();
-      appendRows(rows);
-      if (!rows.length) tbody.append(el("tr", {}, el("td", { colspan: span }, "No rows")));
+      swapRows(tbody, card, () => {
+        tbody.replaceChildren();
+        appendRows(rows);
+        if (!rows.length) tbody.append(el("tr", {}, el("td", { colspan: span }, "No rows")));
+      });
       if (keepFocus && active.isConnected) {
         active.focus();
         if (savedRange) {
@@ -2731,7 +2753,7 @@ function renderDataGrid(node) {
         if (sc.isConnected) { sc.scrollTop = top; sc.scrollLeft = left; }
       }
     } catch (e) {
-      tbody.replaceChildren(el("tr", {}, el("td", { colspan: span }, String(e.message || e))));
+      swapRows(tbody, card, () => tbody.replaceChildren(el("tr", {}, el("td", { colspan: span }, String(e.message || e)))));
     }
   }
   document.addEventListener("pc:refresh", refresh);
@@ -2890,8 +2912,9 @@ function applyNavBadge(link, pill, baseLabel, hideWhenZero, count) {
 let navSeq = 0;
 // A labelled button that opens one nav panel as a sheet on a narrow viewport. The button
 // is display:none on desktop, where the panel is always laid out and the open state means
-// nothing. Escape or a tap outside closes it and returns focus to the button; following a
-// link closes it too (a link to the current page causes no re-render that would). The
+// nothing. Escape, a tap outside or following a link closes it and returns focus to the
+// button (a link to the current page or a new tab causes no re-render that would), and Tab
+// cycles through the button and the links, never into the page the sheet covers. The
 // document listeners live only while the sheet is open, and are disposed on a page switch.
 /** @param {string} cls @param {string} glyph @param {string} text @param {string} label
  * @param {any} panel @returns {any} */
@@ -2905,7 +2928,14 @@ function navDisclosure(cls, glyph, text, label, panel) {
   }, el("span", { "aria-hidden": "true" }, glyph), " " + text);
   let open = false;
   /** @param {KeyboardEvent} ev */
-  const onKey = (ev) => { if (ev.key === "Escape") close(true); };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") { close(); btn.focus(); return; }
+    if (ev.key !== "Tab") return;
+    ev.preventDefault();
+    const stops = [btn, ...Array.from(panel.children).filter((k) => k.tagName === "A")];
+    const at = Math.max(0, stops.indexOf(document.activeElement));
+    stops[(at + (ev.shiftKey ? stops.length - 1 : 1)) % stops.length].focus();
+  };
   // Capture phase, and the tap is consumed: dismissing the sheet must not also follow
   // whatever sits under the finger.
   /** @param {any} ev */
@@ -2913,32 +2943,30 @@ function navDisclosure(cls, glyph, text, label, panel) {
     if (panel.contains(ev.target) || btn.contains(ev.target)) return;
     ev.preventDefault();
     ev.stopPropagation();
-    close(true);
+    close();
+    btn.focus();
   };
-  /** @param {boolean} refocus */
-  function close(refocus) {
+  function close() {
     if (!open) return;
     open = false;
     panel.classList.remove("pc-nav-open");
     btn.setAttribute("aria-expanded", "false");
     document.removeEventListener("keydown", onKey);
     document.removeEventListener("click", onOutside, true);
-    const i = disposers.indexOf(dispose);
+    const i = disposers.indexOf(close);
     if (i !== -1) disposers.splice(i, 1);
-    if (refocus) btn.focus();
   }
-  const dispose = () => close(false);
   btn.addEventListener("click", () => {
-    if (open) { close(true); return; }
+    if (open) { close(); btn.focus(); return; }
     open = true;
     panel.classList.add("pc-nav-open");
     btn.setAttribute("aria-expanded", "true");
     document.addEventListener("keydown", onKey);
     document.addEventListener("click", onOutside, true);
-    disposers.push(dispose);
+    disposers.push(close);
   });
   panel.addEventListener("click", /** @param {any} ev */ (ev) => {
-    if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("a")) close(false);
+    if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("a") && open) { close(); btn.focus(); }
   });
   return btn;
 }

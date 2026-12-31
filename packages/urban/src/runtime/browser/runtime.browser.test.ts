@@ -857,6 +857,20 @@ test("#484: the sheet closes on Escape and outside tap with focus return, and le
   assert.equal(consumed, 2, "the outside tap does not also activate what is under it");
 
   await btn.fire("click");
+  const [link] = byClass(panel, "pc-nav-link");
+  link.focus();
+  await panel.fire("click", { target: { closest: () => link } });
+  assert.deepEqual(state(), closed);
+  assert.equal(Reflect.get(doc, "activeElement"), btn, "following a link must not leave focus on a hidden link");
+
+  await btn.fire("click");
+  for (const [shiftKey, expected] of [[false, link], [false, btn], [true, link], [true, btn]]) {
+    await doc.fire("keydown", { key: "Tab", shiftKey, preventDefault() {} });
+    assert.equal(Reflect.get(doc, "activeElement"), expected, "Tab stays with the button and its sheet");
+  }
+  await btn.fire("click");
+
+  await btn.fire("click");
   teardown();
   assert.deepEqual(state(), closed, "a page switch drops the document listeners");
 });

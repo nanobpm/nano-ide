@@ -57,6 +57,45 @@ const grid = (id: string, table: string, props: Record<string, unknown>) => ({
 });
 const explorer = { kind: "processExplorer", keyField: "process_key" };
 
+const TASK_GRID = {
+  rowKey: "task_key",
+  refreshMs: POLL_MS,
+  columns: [{ field: "title", header: "Item" }, { field: "note", header: "Note" }],
+  detail: {
+    fields: [{ field: "question", label: "Question" }],
+    children: [
+      {
+        title: "Rounds",
+        table: "rounds",
+        rowKey: "id",
+        parentField: "task_key",
+        childField: "task_key",
+        columns: [{ field: "label", header: "Round" }, { field: "outcome", header: "Outcome" }],
+        detail: {
+          fields: [{ field: "log", label: "Log" }],
+          form: {
+            showWhenField: "log",
+            inputKey: "comment",
+            inputLabel: "Comment",
+            submitLabel: "Send comment",
+            action: { path: "/app/actions/message", body: { name: "commented", correlationKey: "{{row.id}}", variables: "{{form}}" } },
+          },
+        },
+      },
+    ],
+    form: {
+      showWhenField: "question",
+      inputKey: "answer",
+      inputLabel: "Your answer",
+      submitLabel: "Send answer",
+      action: {
+        path: "/app/actions/message",
+        body: { name: "answered", correlationKey: "{{row.task_key}}", variables: "{{form}}" },
+      },
+    },
+  },
+};
+
 const PAGES: Record<string, unknown> = {
   overview: { title: "Overview", nodes: [nav, heading("Overview")] },
   epic: {
@@ -108,37 +147,10 @@ const PAGES: Record<string, unknown> = {
     nodes: [
       nav,
       heading("Tasks"),
-      grid("tasks", "user_tasks", {
-        rowKey: "task_key",
-        refreshMs: POLL_MS,
-        columns: [{ field: "title", header: "Item" }, { field: "note", header: "Note" }],
-        detail: {
-          fields: [{ field: "question", label: "Question" }],
-          children: [
-            {
-              title: "Rounds",
-              table: "rounds",
-              rowKey: "id",
-              parentField: "task_key",
-              childField: "task_key",
-              columns: [{ field: "label", header: "Round" }, { field: "outcome", header: "Outcome" }],
-              detail: { fields: [{ field: "log", label: "Log" }] },
-            },
-          ],
-          form: {
-            showWhenField: "question",
-            inputKey: "answer",
-            inputLabel: "Your answer",
-            submitLabel: "Send answer",
-            action: {
-              path: "/app/actions/message",
-              body: { name: "answered", correlationKey: "{{row.task_key}}", variables: "{{form}}" },
-            },
-          },
-        },
-      }),
+      grid("tasks", "user_tasks", TASK_GRID),
     ],
   },
+  grouped: { title: "Grouped", nodes: [nav, heading("Grouped"), grid("tasks", "user_tasks", { ...TASK_GRID, groupBy: "note" })] },
   annotated: {
     title: "Annotated",
     nodes: [
@@ -152,7 +164,9 @@ const PAGES: Record<string, unknown> = {
             { label: "Overview", page: "overview" },
             { label: "Epics", page: "epic", group: "primary" },
             { label: "Lineage", page: "lineage", group: "unheard-of" },
+            { label: "Annotated", page: "annotated" },
             { label: "Settings", page: "home", group: "secondary", icon: "⚙" },
+            { label: "Docs", href: "http://localhost:9/docs", group: "secondary" },
             { ...NAV_ITEMS[6], group: "secondary" },
           ],
         },
@@ -193,6 +207,7 @@ const engine: EngineClient = {
   cancelInstance: async () => {},
   publishMessage: async (m) => {
     db.prepare("DELETE FROM user_tasks WHERE task_key = ?").run(String(m.correlationKey));
+    db.prepare("DELETE FROM rounds WHERE id = ?").run(String(m.correlationKey));
   },
   searchUserTasks: async () => [],
   openUserTasks: async () => [],
@@ -233,7 +248,8 @@ const PARENT_HTML = `<!doctype html><html><head><meta name="viewport" content="w
 <iframe name="app"></iframe><script>document.querySelector("iframe").src="${PREFIX}/"+location.hash</script></body></html>`;
 
 function seed(): void {
-  db.exec("DELETE FROM user_tasks");
+  db.exec(`DELETE FROM user_tasks; DELETE FROM rounds;
+    INSERT INTO rounds VALUES ('r1', 't1', 'Round 1', 'red', 'first log'), ('r2', 't1', 'Round 2', 'green', 'second log');`);
   const add = db.prepare("INSERT INTO user_tasks VALUES (?, ?, ?, ?)");
   for (const n of [1, 2, 3]) add.run(`t${n}`, `Task ${n}`, "waiting for a person", `Question ${n}?`);
 }
@@ -269,8 +285,7 @@ before(async () => {
   db.exec(`PRAGMA busy_timeout = 5000;
     CREATE TABLE user_tasks (task_key TEXT PRIMARY KEY, title TEXT, note TEXT, question TEXT);
     CREATE TABLE rounds (id TEXT PRIMARY KEY, task_key TEXT, label TEXT, outcome TEXT, log TEXT);
-    CREATE TABLE epics (plan_key TEXT PRIMARY KEY, title TEXT, note TEXT, phase TEXT, process_key TEXT);
-    INSERT INTO rounds VALUES ('r1', 't1', 'Round 1', 'red', 'first log'), ('r2', 't1', 'Round 2', 'green', 'second log');`);
+    CREATE TABLE epics (plan_key TEXT PRIMARY KEY, title TEXT, note TEXT, phase TEXT, process_key TEXT);`);
   const epic = db.prepare("INSERT INTO epics VALUES (?, ?, ?, ?, ?)");
   epic.run("acme/shop#7", "Checkout", "a reasonably long note about this epic", "build", INSTANCE);
   // Identifiers are often one unbreakable word; a card must wrap it, not widen the page.
@@ -497,6 +512,126 @@ test("nested child rows are cards with their own full-screen detail", async (t) 
   assert.equal(await page.getByLabel("Your answer").isVisible(), true, "the parent detail stays open");
 });
 
+const isFocused = (target: Locator): Promise<boolean> => target.evaluate((n) => n === document.activeElement);
+
+/** Tab all the way round in both directions: focus stays in `inside`, or leaves the document. */
+async function assertFocusContained(page: Page, inside: Locator): Promise<void> {
+  for (const key of ["Shift+Tab", "Tab"]) {
+    let reached = 0;
+    for (let i = 0; i < 25; i++) {
+      await page.keyboard.press(key);
+      const where = await inside.evaluate((n) => {
+        const a = document.activeElement;
+        return !a || a === document.body ? "" : n.contains(a) ? "inside" : a.outerHTML;
+      });
+      if (where === "inside") reached++;
+      else assert.equal(where, "", `${key} reached a covered control`);
+    }
+    assert.ok(reached > 0, `${key} reaches the view's own controls`);
+  }
+}
+
+test("an open detail contains focus, innermost first, and gives the page back when dismissed", async (t) => {
+  seed();
+  const page = await open(t, "#/tasks");
+  const row = card(page, "tasks", "Task 1");
+  await row.waitFor();
+  const rowToggle = row.locator(".pc-chevron");
+  await rowToggle.focus();
+  await page.keyboard.press("Enter");
+  const detail = page.locator("tr.pc-detail-row:not([hidden])").first();
+  assert.equal(await isFocused(detail.locator(".pc-back").first()), true);
+  const childToggle = page.locator(".pc-child tbody > tr:not(.pc-detail-row)", { hasText: "Round 2" }).locator(".pc-chevron");
+  await childToggle.waitFor();
+  await assertFocusContained(page, detail);
+  assert.equal(await page.getByRole("button", { name: "Menu: all pages" }).count(), 0, "covered content is not exposed");
+
+  await childToggle.focus();
+  await page.keyboard.press("Enter");
+  const nested = page.locator(".pc-child tr.pc-detail-row:not([hidden])");
+  await assertFocusContained(page, nested);
+  assert.equal(await page.getByLabel("Your answer").isVisible(), false, "the parent detail is covered too");
+
+  await nested.locator(".pc-back").focus();
+  await page.keyboard.press("Escape");
+  assert.equal(await isFocused(childToggle), true);
+  await assertFocusContained(page, detail);
+  await childToggle.focus();
+  await page.keyboard.press("Escape");
+  assert.equal(await isFocused(rowToggle), true);
+  await page.getByRole("button", { name: "Menu: all pages" }).focus();
+  assert.equal(await isFocused(page.getByRole("button", { name: "Menu: all pages" })), true, "the page is reachable again");
+});
+
+test("a detail that disappears on refresh hands focus and the page back", async (t) => {
+  seed();
+  const page = await open(t, "#/tasks");
+  await card(page, "tasks", "Task 1").waitFor();
+  await tapBody(card(page, "tasks", "Task 1"));
+  // Even with a nested detail open, which goes with it.
+  const child = page.locator(".pc-child tbody > tr:not(.pc-detail-row)", { hasText: "Round 2" });
+  await child.locator(".pc-chevron").click();
+  await page.locator(".pc-child tr.pc-detail-row:not([hidden]) .pc-back").waitFor();
+  db.exec("DELETE FROM user_tasks WHERE task_key = 't1'");
+  await page.clock.fastForward(POLL_MS);
+  await card(page, "tasks", "Task 1").waitFor({ state: "detached" });
+  assert.equal(await isFocused(page.locator("section.pc-card")), true, "focus lands on the grid it came from");
+  assert.equal(await page.getByRole("button", { name: "Menu: all pages" }).isVisible(), true);
+});
+
+test("submitting a nested detail returns focus to the child rows in the open parent", async (t) => {
+  seed();
+  const page = await open(t, "#/tasks");
+  await card(page, "tasks", "Task 1").waitFor();
+  await tapBody(card(page, "tasks", "Task 1"));
+  const child = page.locator(".pc-child tbody > tr:not(.pc-detail-row)", { hasText: "Round 2" });
+  await child.locator(".pc-chevron").click();
+  await page.getByLabel("Comment").fill("ok");
+  await page.getByRole("button", { name: "Send comment" }).tap();
+  await child.waitFor({ state: "detached" });
+  assert.equal(await isFocused(page.locator(".pc-child")), true);
+  await assertFocusContained(page, page.locator("tr.pc-detail-row:not([hidden])").first());
+});
+
+test("a row that moves into a collapsed group does not leave the page hidden", async (t) => {
+  seed();
+  db.exec("UPDATE user_tasks SET note = 'open'");
+  const page = await open(t, "#/grouped");
+  await page.getByRole("button", { name: /^. Note open/ }).waitFor();
+  await page.evaluate(() => localStorage.setItem("pc:collapsed:grouped:tasks:g:done", "1"));
+  await card(page, "tasks", "Task 1").locator(".pc-chevron").click();
+  await page.locator(".pc-child tbody > tr:not(.pc-detail-row)", { hasText: "Round 2" }).locator(".pc-chevron").click();
+  await page.locator(".pc-child tr.pc-detail-row:not([hidden]) .pc-back").waitFor();
+  db.exec("UPDATE user_tasks SET note = 'done' WHERE task_key = 't1'");
+  await page.clock.fastForward(POLL_MS);
+  const group = page.getByRole("button", { name: /Note done/ });
+  await group.waitFor();
+  assert.equal(await group.getAttribute("aria-expanded"), "false");
+  assert.equal(await group.isVisible(), true);
+  assert.equal(await isFocused(page.locator("section.pc-card")), true);
+});
+
+test("a menu link that causes no navigation closes the sheet and returns focus to its button", async (t) => {
+  const page = await open(t, "#/annotated");
+  const menu = page.getByRole("button", { name: "Menu: all pages" });
+  await menu.focus();
+  await page.keyboard.press("Enter");
+  await assertFocusContained(page, page.locator(".pc-nav"));
+  await page.getByRole("link", { name: "Annotated" }).focus();
+  await page.keyboard.press("Enter");
+  await page.locator(".pc-nav-items").waitFor({ state: "hidden" });
+  assert.equal(await isFocused(menu), true, "the current page's own link");
+
+  const more = page.getByRole("button", { name: "More pages" });
+  await more.focus();
+  await page.keyboard.press("Enter");
+  const popup = page.waitForEvent("popup");
+  await page.getByRole("link", { name: "Docs" }).focus();
+  await page.keyboard.press("Enter");
+  await (await popup).close();
+  assert.equal(await isFocused(more), true, "an external link");
+});
+
 test("submitting an answer drops the row and leaves a usable page", async (t) => {
   seed();
   const page = await open(t, "#/tasks");
@@ -506,6 +641,7 @@ test("submitting an answer drops the row and leaves a usable page", async (t) =>
   await page.getByRole("button", { name: "Send answer" }).tap();
   await card(page, "tasks", "Task 1").waitFor({ state: "detached" });
   assert.equal(await page.locator("tr.pc-detail-row:not([hidden])").count(), 0);
+  assert.equal(await isFocused(page.locator("section.pc-card")), true);
   // The page underneath reacts to a tap again: nothing is left covering or locking it.
   await tapBody(card(page, "tasks", "Task 2"));
   await page.getByText("Question 2?").first().waitFor();
@@ -571,20 +707,20 @@ test("secondary items: a hamburger sheet on a phone, inline on desktop", async (
   seed();
   const page = await open(t, "#/annotated");
   await page.getByRole("button", { name: "Menu: all pages" }).tap();
-  await assertCards(page.locator(".pc-nav-items .pc-nav-link"), ["Overview", "Epics", "Lineage"]);
+  await assertCards(page.locator(".pc-nav-items .pc-nav-link"), ["Overview", "Epics", "Lineage", "Annotated"]);
   await page.keyboard.press("Escape");
   const more = page.getByRole("button", { name: "More pages" });
   await more.tap();
   assert.equal(await more.getAttribute("aria-expanded"), "true");
   await page.getByRole("link", { name: "Tasks (3 open)", exact: true }).waitFor();
-  await assertCards(page.locator(".pc-nav-secondary .pc-nav-link"), ["Settings", "Tasks"]);
+  await assertCards(page.locator(".pc-nav-secondary .pc-nav-link"), ["Settings", "Docs", "Tasks"]);
   assert.equal(await page.locator(".pc-nav-secondary .pc-nav-icon").innerText(), "⚙");
   await page.keyboard.press("Escape");
   await page.locator(".pc-nav-secondary").waitFor({ state: "hidden" });
   assert.equal(await more.evaluate((n) => n === document.activeElement), true);
 
   const desktop = await open(t, "#/annotated", DESKTOP);
-  assert.equal(await desktop.locator(".pc-nav-secondary .pc-nav-link:visible").count(), 2);
+  assert.equal(await desktop.locator(".pc-nav-secondary .pc-nav-link:visible").count(), 3);
   assert.equal(await desktop.locator(".pc-nav-toggle:visible").count(), 0);
 });
 

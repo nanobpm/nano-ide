@@ -3014,6 +3014,10 @@ function autoSizeAppView(frame) {
   const onHide = (ev) => {
     const win = embedWindow;
     detach();
+    // The incoming document can paint before its `load` re-attaches sizing (a slow image delays
+    // `load` indefinitely): keep the last height, but restore the inner scrollbar so the
+    // outgoing document's size can never clip it. The next measure switches it off again.
+    frame.setAttribute("scrolling", "auto");
     // A persisted pagehide means the document went into the back/forward cache: restoring
     // it fires `pageshow` (persisted), NOT another iframe `load`, so re-attach from there
     // or sizing would stay disconnected and later growth would clip (nano-ide#702).

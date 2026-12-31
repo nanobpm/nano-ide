@@ -109,8 +109,12 @@ test("#702: the outgoing embed document's pagehide detaches its observer before 
   for (const fn of [...(winListeners.get("pagehide") ?? [])]) fn();
   assert.equal(FakeRO.live.size, 0, "the outgoing document is no longer observed");
   assert.equal(winListeners.get("pagehide")?.size, 0, "the pagehide listener is removed with it");
+  // The incoming document can paint before its `load`: it must not be clipped at the old size.
+  assert.equal(frame.style.height, "500px", "keeps the last height until the next load");
+  assert.equal(frame.getAttribute("scrolling"), "auto", "the loading document gets the inner scrollbar");
   // Teardown on a live document also drops the pagehide listener.
   await frame.fire("load");
+  assert.equal(frame.getAttribute("scrolling"), "no", "sized again on load");
   assert.equal(winListeners.get("pagehide")?.size, 1);
   teardown();
   assert.equal(winListeners.get("pagehide")?.size, 0);
@@ -139,6 +143,7 @@ test("#702: a back/forward-cache pagehide re-attaches sizing on the persisted pa
   // Into the bfcache: detached, but waiting for the restore.
   fire("pagehide", true);
   assert.equal(FakeRO.live.size, 0, "a cached document is not observed");
+  assert.equal(frame.getAttribute("scrolling"), "auto", "the document replacing it is not clipped while loading");
   assert.equal(winListeners.get("pageshow")?.size, 1, "waits for the bfcache restore");
   // A non-persisted pageshow is a fresh load (handled by the iframe load): ignored.
   fire("pageshow", false);
@@ -148,6 +153,7 @@ test("#702: a back/forward-cache pagehide re-attaches sizing on the persisted pa
   fire("pageshow", true);
   assert.equal(FakeRO.live.size, 1, "re-attached on restore");
   assert.equal(frame.style.height, "800px", "re-measured on restore");
+  assert.equal(frame.getAttribute("scrolling"), "no", "sized again on restore");
   assert.equal(winListeners.get("pageshow")?.size, 0, "the restore listener is one-shot");
   assert.equal(winListeners.get("pagehide")?.size, 1);
   // A plain (non-persisted) pagehide does not wait for a restore; teardown while cached

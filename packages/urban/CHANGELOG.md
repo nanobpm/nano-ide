@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.6.0...@nanobpm/urban-1.7.0) (2026-12-31)
+
+
+### Features
+
+* **urban:** mobile nav cards, card-list hardening and full-screen drill-down (Part of [#484](https://github.com/nanobpm/nano-ide/issues/484)) ([#829](https://github.com/nanobpm/nano-ide/issues/829)) ([9a5fc87](https://github.com/nanobpm/nano-ide/commit/9a5fc875d8a87506c651686d2a1fb2aef550b7cb))
+
 ## [1.6.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.5.1...@nanobpm/urban-1.6.0) (2026-12-31)
 
 

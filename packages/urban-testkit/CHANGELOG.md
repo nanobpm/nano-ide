@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.17.3](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.17.2...@nanobpm/urban-testkit-1.17.3) (2026-12-31)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * peerDependencies
+    * @nanobpm/urban bumped from ^1.6.0 to ^1.7.0
+
 ## [1.17.2](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-testkit-1.17.1...@nanobpm/urban-testkit-1.17.2) (2026-12-31)
 
 

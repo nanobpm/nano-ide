@@ -141,6 +141,23 @@ bare `node --test …` `test` script — a guard test fails on it.
   once per file at module load and give each test a private copy, rather than
   rebuilding per test.
 
+### Urban page runtime: also run the browser suite
+
+`npm test` does **not** run `packages/urban/src/**/*.browser-e2e.ts`. When you
+change the page runtime (`runtime.browser.js`) or its shell CSS (`RENDERER_CSS`
+in `pages.ts`), also run `npm run test:browser -w packages/urban`: the fake DOM
+has no layout engine, so it cannot show overflow, covered content or real focus
+order.
+
+- **Chromium:** install the pinned revision with
+  `npx -w packages/urban playwright-core install chromium-headless-shell`, or set
+  `URBAN_E2E_CHROMIUM=<path>` to one already on the machine. New browser tests
+  start it with `launchChromium()` (`chromium.test-utils.ts`); a guard test
+  rejects a direct `chromium.launch`.
+- **Use long, unbroken values in layout fixtures** (branch names, keys, URLs).
+  Short sample data hid sideways page scroll that real pages then showed (epic
+  https://github.com/nanobpm/nano-ide/issues/484).
+
 ## Database Migrations
 
 Migrations live in `db/migrations/NNN_description.sql`, are forward-only and

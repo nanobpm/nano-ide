@@ -1,16 +1,37 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import ts from "typescript";
 import * as openapi from "./index.ts";
 import { collectApiSpecIssues } from "../cli.ts";
 
 const { parseSpec, specFindings, specIssues, unreadableSpecFinding } = openapi;
 const pkgRoot = new URL("../../", import.meta.url);
 
-/** Every module specifier in a source file: import, re-export, side-effect and dynamic import. */
+/**
+ * Every module a source file names, read from its syntax tree: imports, re-exports, `import()`,
+ * `require()`, import types and reference directives. A specifier that is not a string literal is
+ * returned as `non-literal: <source>`, which the allow-list never matches.
+ */
 function specifiers(source: string): string[] {
-  const code = source.replace(/^\s*(\/\/|\/?\*).*$/gm, "");
-  return [...code.matchAll(/(?:\bfrom|\bimport|\bimport\s*\(|\brequire\s*\()\s*["']([^"']+)["']/g)].map((m) => m[1]);
+  const file = ts.createSourceFile("module.ts", source, ts.ScriptTarget.Latest, true);
+  const found = [...file.typeReferenceDirectives, ...file.referencedFiles].map((ref) => ref.fileName);
+  const add = (node: ts.Node | undefined) => {
+    if (node) found.push(ts.isStringLiteralLike(node) ? node.text : `non-literal: ${node.getText(file)}`);
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) add(node.moduleSpecifier);
+    else if (ts.isExternalModuleReference(node)) add(node.expression);
+    else if (ts.isImportTypeNode(node)) add(ts.isLiteralTypeNode(node.argument) ? node.argument.literal : node.argument);
+    else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const isImport = callee.kind === ts.SyntaxKind.ImportKeyword;
+      if (isImport || (ts.isIdentifier(callee) && callee.text === "require")) add(node.arguments[0]);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
 }
 
 // The nano-bpm console bundles this entry for the browser (#825). `tsconfig.openapi.json` typechecks
@@ -34,8 +55,33 @@ test("@nanobpm/urban/openapi reaches only browser-safe modules", async () => {
 });
 
 test("the import walk sees every way to import a module", () => {
-  const source = `import a from "a";\nimport {\n  b,\n} from "b";\nimport "c";\nexport * from "d";\nawait import("e");\nrequire('f');\n// from "comment"\n`;
-  assert.deepEqual(specifiers(source), ["a", "b", "c", "d", "e", "f"]);
+  const cases: [source: string, expected: string[]][] = [
+    [`import a from "a";`, ["a"]],
+    [`import {\n  b,\n} from "b";`, ["b"]],
+    [`import "c";`, ["c"]],
+    [`export * from "d";`, ["d"]],
+    [`await import("e");`, ["e"]],
+    [`require('f');`, ["f"]],
+    [`import f = require("f");`, ["f"]],
+    [`let t: import("t").T;`, ["t"]],
+    ["await import(`e`);", ["e"]],
+    // Comments may sit between any two tokens (#828).
+    [`import /* initialize */ "node:fs";`, ["node:fs"]],
+    [`import // initialize\n  "node:fs";`, ["node:fs"]],
+    [`import a from /* x */ "a";`, ["a"]],
+    [`export * from /* x */ "d";`, ["d"]],
+    [`await import(/* x */ "e");`, ["e"]],
+    [`await import /* x */ ("e");`, ["e"]],
+    [`require(/* x */ "f");`, ["f"]],
+    [`/* x */ import "c";`, ["c"]],
+    // A reference directive would bring Node's types back into the Node-free typecheck.
+    [`/// <reference types="node" />`, ["node"]],
+    // A specifier that is not a literal cannot be followed, even when it is named like an allowed package.
+    [`await import(yaml);`, ["non-literal: yaml"]],
+    // Text that only looks like an import is not one.
+    [`// import "comment"\n/* from "comment" */\nconst s = 'import "string"';`, []],
+  ];
+  for (const [source, expected] of cases) assert.deepEqual(specifiers(source), expected, source);
 });
 
 const INCOHERENT = "openapi: 3.1.0\ninfo: { title: t, version: '1' }\npaths:\n  /a:\n    get:\n      operationId: getA\n";

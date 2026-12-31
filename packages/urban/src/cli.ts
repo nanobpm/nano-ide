@@ -133,7 +133,7 @@ Engine address: $CAMUNDA_REST_ADDRESS (default http://localhost:8080/v2).
 `;
 
 /** The `urban check` findings for an app's OpenAPI binding: an unreadable/unparseable spec, or each
- *  structural or coherence issue from the pure `specIssues`. Empty when the app declares no api. */
+ *  structural or coherence issue, worded by the pure `specFindings`. Empty when the app declares no api. */
 export async function collectApiSpecIssues(
   manifest: unknown,
   readText: (path: string) => Promise<string>,
@@ -141,16 +141,15 @@ export async function collectApiSpecIssues(
   const { readApiBinding } = await import("./openapi/binding.ts");
   const binding = readApiBinding(manifest);
   if (!binding) return [];
-  const { parseSpec } = await import("./openapi/spec.ts");
-  const { specIssues } = await import("./openapi/validate.ts");
+  const { specFindings, unreadableSpecFinding } = await import("./openapi/index.ts");
   const { resolveAppPath } = await import("./runtime/core/modules/datasource.ts");
-  let doc: ReturnType<typeof parseSpec>;
+  let findings: string[];
   try {
-    doc = parseSpec(await readText(resolveAppPath(".", binding.spec)));
+    findings = specFindings(await readText(resolveAppPath(".", binding.spec)));
   } catch (e) {
-    return [{ path: binding.spec, message: `unreadable OpenAPI spec: ${e instanceof Error ? e.message : String(e)}` }];
+    findings = [unreadableSpecFinding(e)];
   }
-  return specIssues(doc).map((i) => ({ path: binding.spec, message: `${i.message} [${i.rule}]` }));
+  return findings.map((message) => ({ path: binding.spec, message }));
 }
 
 export async function cmdCheck(f: Flags): Promise<number> {

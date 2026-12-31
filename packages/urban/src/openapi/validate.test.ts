@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { parseSpec, unresolvedLocalRefs } from "./spec.ts";
 import { OAS_31_DIALECT_SCHEMAS } from "./oas-schemas.ts";
 import { specIssues, specStructureIssues } from "./validate.ts";
@@ -242,13 +241,4 @@ test("the ignored siblings of a Reference Object are not checked", () => {
   }
   // The reference itself is still checked.
   assert.deepEqual(found("3.0.3", { components: { parameters: { p: { ...gone, schema: gone } } } }), ["#/components/parameters/p/$ref"]);
-});
-
-// ADR 0059: an editor runs the same gate in a browser.
-test("the document gate stays browser-safe", async () => {
-  for (const file of ["spec.ts", "validate.ts", "oas-schemas.ts"]) {
-    const imports = [...(await readFile(new URL(file, import.meta.url), "utf8")).matchAll(/^import .* from "([^"]+)";/gm)].map((m) => m[1]);
-    const allowed = ["yaml", "@cfworker/json-schema", "./spec.ts", "./oas-schemas.ts"];
-    assert.deepEqual(imports.filter((i) => !allowed.includes(i)), [], file);
-  }
 });

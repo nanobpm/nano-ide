@@ -4,7 +4,7 @@
 // strict CSP. Kept apart from `spec.ts` so `@nanobpm/urban/runtime` does not load the meta-schemas.
 import { Validator, type OutputUnit, type Schema } from "@cfworker/json-schema";
 import { OAS_30_SCHEMA, OAS_31_DIALECT_SCHEMAS, OAS_31_SCHEMA } from "./oas-schemas.ts";
-import { isOpenApi30, specCoherenceIssues, type OpenApiDoc, type SpecCoherenceIssue } from "./spec.ts";
+import { isOpenApi30, parseSpec, specCoherenceIssues, type OpenApiDoc, type SpecCoherenceIssue } from "./spec.ts";
 
 const JSON_SCHEMA_2020_12 = "https://json-schema.org/draft/2020-12/schema";
 const OAS_31_DIALECT = "^https://spec\\.openapis\\.org/oas/3\\.1/dialect/";
@@ -174,4 +174,20 @@ export function specStructureIssues(doc: OpenApiDoc): SpecCoherenceIssue[] {
 /** Every finding of the pure document gate: structure (2a), then coherence (2b). */
 export function specIssues(doc: OpenApiDoc): SpecCoherenceIssue[] {
   return [...specStructureIssues(doc), ...specCoherenceIssues(doc)];
+}
+
+/** The finding for a spec that could not be read or parsed. */
+export function unreadableSpecFinding(error: unknown): string {
+  return `unreadable OpenAPI spec: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+/** The findings `urban check` reports for a spec's text, as it words them. Empty when it is valid. */
+export function specFindings(text: string): string[] {
+  let doc: OpenApiDoc;
+  try {
+    doc = parseSpec(text);
+  } catch (e) {
+    return [unreadableSpecFinding(e)];
+  }
+  return specIssues(doc).map((i) => `${i.message} [${i.rule}]`);
 }

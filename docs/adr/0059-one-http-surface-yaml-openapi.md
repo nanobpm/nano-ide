@@ -181,7 +181,9 @@ places, so they can never disagree:
 - **Your own IDE** — an `urban check` task/problem-matcher.
 
 The gate is one pure function, `specIssues` (`packages/urban/src/openapi/validate.ts`),
-which `urban check` calls and an editor can call for the same findings:
+which `urban check` calls and an editor can call for the same findings. An in-browser
+editor imports it from `@nanobpm/urban/openapi`, which is kept free of Node modules;
+`specFindings` there also returns the findings as `urban check` words them:
 
 - **2a** — `specStructureIssues` checks the document against the official OpenAPI
   meta-schema for its declared version, 3.0 or 3.1. The schemas are vendored

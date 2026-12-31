@@ -129,6 +129,11 @@ Everything the CLI does is available programmatically. Import the whole surface
 from `@nanobpm/urban`, or the focused subpaths `@nanobpm/urban/runtime`,
 `@nanobpm/urban/toolkit`, and `@nanobpm/urban/effect`.
 
+An editor that runs in a browser can import `@nanobpm/urban/openapi`, which uses no
+Node module. `specFindings(text)` returns the messages `urban check` reports for an
+OpenAPI spec; `parseSpec` and `specIssues` return the parsed document and the
+structured issues.
+
 ### Runtime — run an app
 
 ```ts

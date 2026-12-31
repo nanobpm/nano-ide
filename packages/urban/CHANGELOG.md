@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.1](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.5.0...@nanobpm/urban-1.5.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **urban:** read the api binding through nano-app-schema's readApiBinding ([#824](https://github.com/nanobpm/nano-ide/issues/824)) ([272425d](https://github.com/nanobpm/nano-ide/commit/272425d4bd623752cda472fc48d29a238d226618))
+
 ## [1.5.0](https://github.com/nanobpm/nano-ide/compare/@nanobpm/urban-1.4.0...@nanobpm/urban-1.5.0) (2026-12-30)
 
 
